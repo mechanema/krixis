@@ -25,7 +25,7 @@ futures-util = { version = "0.3.34", optional = true, default-features = false }
 # The wire protocol only: the server feature pulls tokio and axum, which do not build for Wasm.
 krixis-sandbox-agent = { path = "../krixis-sandbox-agent", default-features = false }
 serde = "1.0.229"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 # Wraps the stream of the seed in a JavaScript ReadableStream, the request body of the container: the version that
 # workers-rs v0.9.0 pulls.

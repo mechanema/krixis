@@ -62,7 +62,7 @@ http-body-util = { version = "0.1.5", optional = true }
 # Kills the process group of a command, without unsafe code.
 rustix = { version = "1.1.6", optional = true, features = ["process"] }
 # Reads the JSON report of the secret scanner, gitleaks: the rule and the line of each finding.
-serde_json = { version = "1.0.154", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 # Reads the entries of the tarball of the seed: the agent checks and writes each one itself, never `unpack`. Without
 # its default `xattr` feature: the agent writes no extended attribute.
 tar = { version = "0.4.46", optional = true, default-features = false }
@@ -85,7 +85,7 @@ tracing-subscriber = { version = "0.3.23", optional = true, default-features = f
 
 [dev-dependencies]
 http-body-util = "0.1.5"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 similar-asserts = "2.0.0"
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
