@@ -16,8 +16,8 @@ use krixis_orchestrator::final_diff::{FinalDiff, final_diff};
 use krixis_orchestrator::github::NoGitHub;
 use krixis_orchestrator::layout;
 use krixis_orchestrator::{
-    ArtifactStore as _, Clock as _, CommandError, Orchestrator, Ports, Report, RunStore as _,
-    Sandbox,
+    ArtifactStore as _, Clock as _, CommandError, FixedSwitch, Orchestrator, Ports, Report,
+    RunStore as _, Sandbox,
 };
 
 use crate::local::artifacts::DirArtifacts;
@@ -217,6 +217,7 @@ impl<X: Sandbox> Local<'_, X> {
                 artifacts: self.artifacts,
                 clock: &SystemClock,
                 github: &NoGitHub,
+                switch: &FixedSwitch(KillSwitch::Off),
             },
             &settings,
         );
@@ -229,7 +230,7 @@ impl<X: Sandbox> Local<'_, X> {
         };
         tracing::info!(run = %run_id, "the local run starts");
         let mut report = orchestrator
-            .start(EventId::new(START_EVENT), intent, start, KillSwitch::Off)
+            .start(EventId::new(START_EVENT), intent, start)
             .await?;
         let mut failures = Vec::new();
         let mut wakes: u32 = 0;
@@ -267,7 +268,7 @@ impl<X: Sandbox> Local<'_, X> {
                 let wait = due.saturating_since(SystemClock.now());
                 tokio::time::sleep(Duration::from_millis(wait.0)).await;
             }
-            report = orchestrator.wake(KillSwitch::Off).await?;
+            report = orchestrator.wake().await?;
         }
     }
 

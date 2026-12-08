@@ -7,7 +7,7 @@
 
 use krixis_agent::ReplayClient;
 use krixis_core::gate::HardGate;
-use krixis_core::run::{Agent, Command, DeciderRequest, KillSwitch, Phase, SandboxRequest};
+use krixis_core::run::{Agent, Command, DeciderRequest, Phase, SandboxRequest};
 use similar_asserts::assert_eq;
 
 use super::harness::{Harness, confident_decider, config, happy_replies, submit_plan};
@@ -43,7 +43,7 @@ fn a_model_call_cut_by_a_crash_fails_and_its_retry_is_a_new_attempt() {
     });
 
     // Act: the wake runs the triage, then the Architect call, whose result is not stored.
-    let cut = pollster::block_on(harness.orchestrator().wake(KillSwitch::Off));
+    let cut = pollster::block_on(harness.orchestrator().wake());
 
     // Assert
     assert!(cut.is_err(), "the wake should stop on the failed commit");
@@ -135,7 +135,7 @@ fn a_sandbox_job_cut_by_a_crash_is_looked_up_by_its_job_id_not_run_again() {
     });
 
     // Act
-    let cut = pollster::block_on(harness.orchestrator().wake(KillSwitch::Off));
+    let cut = pollster::block_on(harness.orchestrator().wake());
     harness.run_to_rest();
 
     // Assert
@@ -190,7 +190,7 @@ fn a_file_write_cut_by_a_crash_runs_again_once() {
     });
 
     // Act
-    let cut = pollster::block_on(harness.orchestrator().wake(KillSwitch::Off));
+    let cut = pollster::block_on(harness.orchestrator().wake());
     harness.run_to_rest();
 
     // Assert: a write of a whole file is idempotent, so the resume writes it again.
@@ -267,7 +267,7 @@ fn a_decision_cut_by_a_crash_keeps_its_record_and_the_retry_takes_the_next_seq()
     });
 
     // Act
-    let cut = pollster::block_on(harness.orchestrator().wake(KillSwitch::Off));
+    let cut = pollster::block_on(harness.orchestrator().wake());
     harness.run_to_rest();
 
     // Assert: each attempt reserved its own seq, so the retry never meets the key of the lost

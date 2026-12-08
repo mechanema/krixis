@@ -10,7 +10,6 @@
 //! factory are required: without them, step 5 cannot deny the factory, so the settings are invalid.
 //! An unknown field fails the settings too, so that a misspelt list is not silently empty.
 
-use krixis_core::run::KillSwitch;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -18,9 +17,6 @@ use crate::names::{ListedLogin, Repository};
 
 /// The variable that holds the settings, as JSON text.
 pub const SETTINGS_VAR: &str = "KRIXIS_INGRESS_SETTINGS";
-/// The variable of the kill switch, read as `krixis-worker` reads it, until issue #16 decides where
-/// it lives.
-pub const KILL_SWITCH_VAR: &str = "KRIXIS_KILL_SWITCH";
 
 /// The settings of the ingress.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -102,22 +98,12 @@ fn listed(list: &[ListedLogin], login: &str) -> bool {
     list.iter().any(|listed| listed.matches(login))
 }
 
-/// The kill switch, from the value of its variable. It fails closed: only `off` lets triggers in.
-#[must_use]
-pub fn kill_switch(value: Option<&str>) -> KillSwitch {
-    match value {
-        Some("off") => KillSwitch::Off,
-        _ => KillSwitch::On,
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
-    use krixis_core::run::KillSwitch;
     use serde_json::json;
     use similar_asserts::assert_eq;
 
-    use super::{IngressSettings, SettingsError, kill_switch};
+    use super::{IngressSettings, SettingsError};
     use crate::names::Repository;
 
     /// Settings that manage `mechanema/krixis`, allow `alice`, list `mona` as a maintainer, and
@@ -180,13 +166,5 @@ pub(crate) mod tests {
             ),
             Err(SettingsError::Invalid(_))
         ));
-    }
-
-    #[test]
-    fn only_off_turns_the_kill_switch_off() {
-        assert_eq!(kill_switch(Some("off")), KillSwitch::Off);
-        for value in [None, Some(""), Some("on"), Some("OFF"), Some("false")] {
-            assert_eq!(kill_switch(value), KillSwitch::On, "{value:?}");
-        }
     }
 }

@@ -6,13 +6,15 @@
 use krixis_agent::ReplayClient;
 use krixis_core::id::EventId;
 use krixis_core::run::{
-    ActivePhase, CloseReason, EscalationReason, Event, KillSwitch, Phase, Timer,
+    ActivePhase, CloseReason, EscalationReason, Event, KillSwitch, Paused, Phase, Timer,
 };
 use krixis_core::units::{DurationMs, Timestamp};
 use similar_asserts::assert_eq;
 
 use super::harness::{DownDecider, Harness, T0, confident_decider, config, happy_replies, intent};
 use crate::error::LoopError;
+use crate::orchestrator::Report;
+use crate::ports::SwitchError;
 use crate::store::{Row, Slot};
 
 #[test]
@@ -23,21 +25,13 @@ fn an_event_applied_twice_is_dropped_the_second_time() {
     let orchestrator = harness.orchestrator();
 
     // Act
-    let first = orchestrator
-        .deliver(
-            EventId::new("delivery-2"),
-            Event::LabelRemoved,
-            KillSwitch::Off,
-        )
-        .expect("the event should apply");
+    let first =
+        pollster::block_on(orchestrator.deliver(EventId::new("delivery-2"), Event::LabelRemoved))
+            .expect("the event should apply");
     let state = harness.snapshot().run;
-    let second = orchestrator
-        .deliver(
-            EventId::new("delivery-2"),
-            Event::LabelRemoved,
-            KillSwitch::Off,
-        )
-        .expect("the event should be dropped");
+    let second =
+        pollster::block_on(orchestrator.deliver(EventId::new("delivery-2"), Event::LabelRemoved))
+            .expect("the event should be dropped");
 
     // Assert
     assert_eq!(first.phase, Some(Phase::Closed(CloseReason::LabelRemoved)));
@@ -62,7 +56,6 @@ fn an_intent_delivered_twice_starts_one_run() {
         EventId::new("delivery-other"),
         intent(),
         super::harness::run_start(config()),
-        KillSwitch::Off,
     ))
     .expect("the event should be dropped");
 
@@ -77,11 +70,10 @@ fn an_intent_delivered_twice_starts_one_run() {
 fn an_intent_goes_through_start() {
     let harness = Harness::new(ReplayClient::new(Vec::new()), confident_decider());
 
-    let result = harness.orchestrator().deliver(
+    let result = pollster::block_on(harness.orchestrator().deliver(
         EventId::new("delivery-1"),
         Event::IntentReceived(super::harness::run_start(config())),
-        KillSwitch::Off,
-    );
+    ));
 
     assert!(
         matches!(result, Err(LoopError::StartWithoutIntent)),
@@ -183,32 +175,113 @@ fn a_wake_runs_a_bounded_number_of_commands_and_the_next_wake_goes_on() {
     );
 }
 
-#[test]
-fn the_kill_switch_holds_the_next_call() {
-    // Arrange
-    let harness = Harness::new(ReplayClient::new(Vec::new()), confident_decider());
-    harness.start(config());
-
-    // Act: the triage runs with the switch on.
-    let report = pollster::block_on(harness.orchestrator().wake(KillSwitch::On))
-        .expect("the wake should store");
-
-    // Assert: the triage call ran before the switch was read, then the Architect call is held.
+/// The triage call of a started run, held by the kill switch before it ran: the run is suspended
+/// in triage, no decision record was reserved, and the kill switch row checks again after its
+/// interval.
+fn assert_triage_held(
+    harness: &Harness<ReplayClient, krixis_decider::MockDecider>,
+    report: &Report,
+) {
     assert_eq!(
         report.phase,
-        Some(Phase::Suspended(krixis_core::run::Paused::Active(
-            ActivePhase::Planning
-        )))
+        Some(Phase::Suspended(Paused::Active(ActivePhase::Triage)))
     );
-    assert!(
-        harness.snapshot().dispatches.is_empty(),
-        "no call should wait"
+    let snapshot = harness.snapshot();
+    assert!(snapshot.dispatches.is_empty(), "no call should wait");
+    assert_eq!(
+        snapshot.context.map(|context| context.records),
+        Some(0),
+        "the triage call should not have started"
     );
     assert_eq!(
         report.next_alarm,
         Some(Timestamp(T0.0 + 60_000)),
         "the kill switch row checks again after its interval"
     );
+}
+
+#[test]
+fn the_kill_switch_holds_the_next_call_before_it_runs() {
+    // Arrange: the triage call was sent while the switch was off.
+    let harness = Harness::new(ReplayClient::new(Vec::new()), confident_decider());
+    harness.start(config());
+    harness.switch.set(Ok(KillSwitch::On));
+
+    // Act
+    let report = harness.wake();
+
+    // Assert
+    assert_triage_held(&harness, &report);
+}
+
+#[test]
+fn a_switch_turned_on_during_a_wake_holds_the_call_before_it_runs() {
+    // Arrange: off when the wake starts, on when the loop reads it again before the call.
+    let harness = Harness::new(ReplayClient::new(Vec::new()), confident_decider());
+    harness.start(config());
+    harness
+        .switch
+        .script([Ok(KillSwitch::Off), Ok(KillSwitch::On)]);
+
+    // Act
+    let report = harness.wake();
+
+    // Assert
+    assert_triage_held(&harness, &report);
+    assert_eq!(
+        harness.switch.reads.get(),
+        3,
+        "start, wake, then before the call"
+    );
+}
+
+#[test]
+fn an_unreadable_kill_switch_counts_as_on() {
+    // Arrange
+    let harness = Harness::new(ReplayClient::new(Vec::new()), confident_decider());
+    harness.start(config());
+    harness
+        .switch
+        .set(Err(SwitchError("the namespace is unreachable".to_owned())));
+
+    // Act
+    let report = harness.wake();
+
+    // Assert
+    assert_triage_held(&harness, &report);
+}
+
+#[test]
+fn a_held_call_runs_once_the_kill_switch_is_off_again() {
+    // Arrange: the triage call is held. The model has no reply: the run stops at the Architect.
+    let harness = Harness::new(ReplayClient::new(Vec::new()), confident_decider());
+    harness.start(config());
+    harness.switch.set(Ok(KillSwitch::On));
+    harness.wake();
+
+    // Act: the kill switch row fires while the switch is still on, then once it is off.
+    harness.clock.set(Timestamp(T0.0 + 60_000));
+    let still_on = harness.wake();
+    harness.switch.set(Ok(KillSwitch::Off));
+    harness.clock.set(Timestamp(T0.0 + 120_000));
+    let resumed = harness.wake();
+
+    // Assert: still suspended, then the triage ran and the run plans.
+    assert_eq!(
+        still_on.phase,
+        Some(Phase::Suspended(Paused::Active(ActivePhase::Triage)))
+    );
+    assert_eq!(
+        still_on.next_alarm,
+        Some(Timestamp(T0.0 + 120_000)),
+        "the kill switch row checks again after its interval"
+    );
+    assert_eq!(
+        harness.snapshot().context.map(|context| context.records),
+        Some(1),
+        "the triage call should have run once"
+    );
+    assert_eq!(resumed.phase, Some(Phase::Active(ActivePhase::Planning)));
 }
 
 #[test]

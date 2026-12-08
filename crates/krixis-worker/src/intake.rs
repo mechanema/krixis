@@ -370,7 +370,17 @@ impl Outcome {
 }
 
 /// The run Durable Objects of the `RUN` binding, or why the binding is missing.
-struct DurableRuns(Result<ObjectNamespace, String>);
+pub(crate) struct DurableRuns(Result<ObjectNamespace, String>);
+
+impl DurableRuns {
+    /// The run Durable Objects of `env`.
+    pub(crate) fn from_env(env: &Env) -> Self {
+        Self(
+            env.durable_object(RUN_BINDING)
+                .map_err(|error| format!("the binding {RUN_BINDING} is missing: {error}")),
+        )
+    }
+}
 
 impl RunDelivery for DurableRuns {
     async fn deliver(&self, run_id: &RunId, body: Vec<u8>) -> Result<u16, String> {
@@ -398,10 +408,7 @@ pub async fn consume(batch: &MessageBatch<String>, env: &Env) {
         .var(SETTINGS_VAR)
         .map_err(|_| format!("the variable {SETTINGS_VAR} is not set"))
         .and_then(|text| IntakeSettings::parse(&text.to_string()));
-    let runs = DurableRuns(
-        env.durable_object(RUN_BINDING)
-            .map_err(|error| format!("the binding {RUN_BINDING} is missing: {error}")),
-    );
+    let runs = DurableRuns::from_env(env);
     for message in batch.raw_iter() {
         let attempts = message.attempts();
         let processed = process(message.body().as_string().as_deref(), &settings, &runs).await;

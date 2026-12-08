@@ -56,8 +56,9 @@ impl Claims {
 pub struct AppJwt(String);
 
 impl AppJwt {
-    /// The value of the `Authorization` header.
-    pub(crate) fn authorization(&self) -> String {
+    /// The value of the `Authorization` header. It holds the JWT: never log it.
+    #[must_use]
+    pub fn authorization(&self) -> String {
         format!("Bearer {}", self.0)
     }
 }

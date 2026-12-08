@@ -24,17 +24,28 @@
 //! each managed repository lives in a Durable Object of its own, `WriteCapObject` (see `cap.rs`):
 //! the run's Durable Object reaches it through the `WRITE_CAP` binding.
 //!
+//! The global kill switch is one key of a Workers KV namespace that `krixis-ingress` binds too
+//! (`switch.rs`, issue #16). The `scheduled` handler runs the cron jobs of issue #16: the stuck-run
+//! detector (`cron.rs`) and the write audit job (`audit.rs`).
+//!
 //! Target: Wasm (`wasm32-unknown-unknown`).
 
+pub mod audit;
 mod cap;
+pub mod cron;
 pub mod github;
 pub mod intake;
 mod ports;
 mod run;
 mod storage;
+mod switch;
 
+use krixis_core::units::Timestamp;
 use worker::js_sys::Uint8Array;
-use worker::{Context, Env, MessageBatch, Method, Request, RequestInit, Response, Result, event};
+use worker::{
+    Context, Env, MessageBatch, Method, Request, RequestInit, Response, Result, ScheduleContext,
+    ScheduledEvent, event,
+};
 
 /// The binding of the run Durable Object namespace.
 const RUN_BINDING: &str = "RUN";
@@ -75,6 +86,20 @@ async fn queue(batch: MessageBatch<String>, env: Env, _ctx: Context) -> Result<(
     intake::consume(&batch, &env).await;
     // Every message is acknowledged or retried on its own: the batch never fails as a whole.
     Ok(())
+}
+
+/// The cron jobs (issue #16): the stuck-run detector and the write audit job, told apart by the
+/// cron that fired (see `cron.rs`).
+#[event(scheduled)]
+async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    // The scheduled time, in milliseconds since the epoch: a whole, positive number.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a scheduled time is a whole number of milliseconds since 1970, far below 2^53"
+    )]
+    let now = Timestamp(event.schedule() as u64);
+    cron::run(&event.cron(), now, &env).await;
 }
 
 /// The run id and the path on its Durable Object of a development route:

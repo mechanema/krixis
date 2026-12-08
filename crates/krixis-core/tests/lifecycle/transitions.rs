@@ -1434,3 +1434,224 @@ fn the_state_round_trips_through_json() {
 
     assert_eq!(&back, harness.run());
 }
+
+// Active --> Suspended: the kill switch read on just before a sent call (issue #16)
+
+#[test]
+fn a_held_call_suspends_the_run_and_is_sent_again_when_the_switch_is_off() {
+    let mut harness = Harness::at(ActivePhase::Coding);
+    let sent = harness.sent_id();
+    harness.kill_switch = KillSwitch::On;
+
+    let commands = harness.apply(Event::CommandHeld { command: sent });
+
+    assert_eq!(
+        harness.phase(),
+        Phase::Suspended(Paused::Active(ActivePhase::Coding))
+    );
+    assert!(calls(&commands).is_empty(), "nothing is sent while held");
+    assert_eq!(
+        harness
+            .run()
+            .pending()
+            .map(|pending| (pending.id, pending.status)),
+        Some((sent, PendingStatus::Held))
+    );
+    assert!(
+        commands.contains(&Command::ClearTimer {
+            timer: Timer::Duration
+        }),
+        "the time of a held run stops"
+    );
+    assert_eq!(
+        harness.run().timer(Timer::KillSwitch),
+        Some(harness.now.saturating_add(KILL_SWITCH_INTERVAL))
+    );
+
+    harness.advance(KILL_SWITCH_INTERVAL);
+    harness.kill_switch = KillSwitch::Off;
+    let commands = harness.fire(Timer::KillSwitch);
+
+    assert_eq!(harness.phase(), Phase::Active(ActivePhase::Coding));
+    assert_eq!(
+        calls(&commands),
+        vec![Command::CallModel {
+            id: sent,
+            agent: Agent::Coder,
+        }],
+        "the same command is sent again"
+    );
+
+    // The same command can be held a second time.
+    harness.kill_switch = KillSwitch::On;
+    harness.apply(Event::CommandHeld { command: sent });
+    assert_eq!(
+        harness.phase(),
+        Phase::Suspended(Paused::Active(ActivePhase::Coding))
+    );
+}
+
+#[test]
+fn a_held_call_is_refused_when_the_switch_is_off_or_the_call_is_not_gated() {
+    let mut harness = Harness::at(ActivePhase::Coding);
+    let sent = harness.sent_id();
+
+    assert_eq!(
+        harness.send(Event::CommandHeld { command: sent }),
+        Err(TransitionError::NoTransition {
+            phase: "Coding",
+            event: EventKind::CommandHeld,
+        }),
+        "the switch is off"
+    );
+    harness.kill_switch = KillSwitch::On;
+    let other = CommandId(sent.0 + 1);
+    assert_eq!(
+        harness.send(Event::CommandHeld { command: other }),
+        Err(TransitionError::UnexpectedCommand(other)),
+        "another command"
+    );
+
+    let mut harness = Harness::at(ActivePhase::HardGates);
+    let sent = harness.sent_id();
+    harness.kill_switch = KillSwitch::On;
+    assert_eq!(
+        harness.send(Event::CommandHeld { command: sent }),
+        Err(TransitionError::UnexpectedCommand(sent)),
+        "a sandbox call does not check the switch"
+    );
+    assert_eq!(harness.phase(), Phase::Active(ActivePhase::HardGates));
+}
+
+#[test]
+fn a_terminal_run_holds_its_sent_notice_and_stays_terminal() {
+    let mut harness = Harness::at_with(config(true), ActivePhase::Triage);
+    harness.decide(triage(TriageOutcome::Escalate));
+    let notice = harness.sent_id();
+    harness.kill_switch = KillSwitch::On;
+
+    harness.apply(Event::CommandHeld { command: notice });
+
+    assert_eq!(
+        harness.phase(),
+        escalated(EscalationReason::Gate(Gate::Triage))
+    );
+    assert_eq!(
+        harness.run().pending().map(|pending| pending.status),
+        Some(PendingStatus::Held)
+    );
+    assert!(harness.run().timer(Timer::KillSwitch).is_some());
+}
+
+// Active, AwaitingHuman, Suspended --> Escalated: stuck (issue #16)
+
+#[test]
+fn a_report_escalates_a_run_only_once_its_earliest_timer_is_overdue_by_30_minutes() {
+    let mut harness = Harness::at(ActivePhase::Coding);
+    let due = harness
+        .run()
+        .earliest_timer()
+        .expect("an active run counts its time");
+
+    assert_eq!(harness.send(Event::StuckReported), Ok(vec![]));
+    harness.now = due.saturating_add(Run::STUCK_AFTER);
+    assert_eq!(
+        harness.send(Event::StuckReported),
+        Ok(vec![]),
+        "30 minutes late is not stuck yet"
+    );
+    assert_eq!(harness.phase(), Phase::Active(ActivePhase::Coding));
+
+    harness.advance(DurationMs(1));
+    harness.apply(Event::StuckReported);
+
+    assert_eq!(harness.phase(), escalated(EscalationReason::Stuck));
+    assert!(
+        harness.run().pending().is_none(),
+        "the call in flight is dropped"
+    );
+    assert_eq!(
+        harness.run().earliest_timer(),
+        None,
+        "every timer is cleared"
+    );
+}
+
+#[test]
+fn a_report_escalates_a_waiting_or_suspended_run_whose_timer_is_overdue() {
+    let mut harness = Harness::awaiting_human();
+    let deadline = harness
+        .run()
+        .timer(Timer::ClarificationDeadline)
+        .expect("the deadline is set");
+    harness.now = deadline
+        .saturating_add(Run::STUCK_AFTER)
+        .saturating_add(DurationMs(1));
+    harness.apply(Event::StuckReported);
+    assert_eq!(harness.phase(), escalated(EscalationReason::Stuck));
+
+    let mut harness = Harness::at(ActivePhase::Coding);
+    let sent = harness.sent_id();
+    harness.kill_switch = KillSwitch::On;
+    harness.apply(Event::CommandHeld { command: sent });
+    let check = harness
+        .run()
+        .timer(Timer::KillSwitch)
+        .expect("the check of the switch is set");
+    harness.now = check
+        .saturating_add(Run::STUCK_AFTER)
+        .saturating_add(DurationMs(1));
+    harness.apply(Event::StuckReported);
+    assert_eq!(harness.phase(), escalated(EscalationReason::Stuck));
+}
+
+#[test]
+fn a_long_wait_past_the_duration_limit_is_not_stuck() {
+    // A run suspended for longer than its whole duration limit, plus the stuck threshold, while
+    // its kill switch checks fire on time: the duration clock stopped with the run.
+    let mut harness = Harness::at(ActivePhase::Coding);
+    let sent = harness.sent_id();
+    harness.kill_switch = KillSwitch::On;
+    harness.apply(Event::CommandHeld { command: sent });
+    let until = harness
+        .now
+        .saturating_add(MAX_DURATION)
+        .saturating_add(Run::STUCK_AFTER)
+        .saturating_add(DurationMs(1));
+    while harness.now < until {
+        harness.fire(Timer::KillSwitch);
+    }
+    assert_eq!(harness.run().timer(Timer::Duration), None);
+
+    assert_eq!(harness.send(Event::StuckReported), Ok(vec![]));
+    assert!(
+        matches!(harness.phase(), Phase::Suspended(_)),
+        "{:?}",
+        harness.phase()
+    );
+
+    // A run that waits for a human, past its duration limit and the stuck threshold, but before
+    // its clarification deadline.
+    let mut harness = Harness::awaiting_human();
+    harness.advance(
+        MAX_DURATION
+            .saturating_add(Run::STUCK_AFTER)
+            .saturating_add(DurationMs(1)),
+    );
+
+    assert_eq!(harness.send(Event::StuckReported), Ok(vec![]));
+    assert_eq!(harness.phase(), Phase::AwaitingHuman);
+}
+
+#[test]
+fn a_terminal_run_ignores_a_report() {
+    let mut harness = Harness::at(ActivePhase::Triage);
+    harness.decide(triage(TriageOutcome::Escalate));
+    harness.advance(DurationMs::from_days(30));
+
+    assert_eq!(harness.send(Event::StuckReported), Ok(vec![]));
+    assert_eq!(
+        harness.phase(),
+        escalated(EscalationReason::Gate(Gate::Triage))
+    );
+}

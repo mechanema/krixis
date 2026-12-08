@@ -120,11 +120,7 @@ fn a_question_cut_by_a_crash_is_retried_with_its_key_and_posted_once() {
     });
 
     // Act
-    let cut = pollster::block_on(
-        harness
-            .orchestrator()
-            .wake(krixis_core::run::KillSwitch::Off),
-    );
+    let cut = pollster::block_on(harness.orchestrator().wake());
     harness.run_to_rest();
 
     // Assert: the retry keeps the key of the command and finds the comment; then the deadline

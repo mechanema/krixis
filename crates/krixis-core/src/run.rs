@@ -34,7 +34,10 @@
 //!
 //! - The kill switch, before `CallModel`, `CallDecider` and `WriteGitHub`. When it is on, the run
 //!   holds the command and moves to `Suspended`. A [`Timer::KillSwitch`] row checks the switch
-//!   again; when it is off, the run returns to the state it left and sends the command.
+//!   again; when it is off, the run returns to the state it left and sends the command. The run's
+//!   Durable Object reads the switch again just before it runs each of these commands: when it
+//!   finds it on, it runs nothing and applies [`Event::CommandHeld`], which holds the command the
+//!   same way (issue #16).
 //! - The budget, before `CallModel`, `CallDecider` and `CallSandbox`. When the cost spent plus the
 //!   estimate of the call passes the budget, the run escalates without making the call. After the
 //!   call, it charges the cost that the call reports, or the estimate when the call reports none.
@@ -44,6 +47,12 @@
 //! maximum. A failed command is sent again with the same id after a delay, until its retries run
 //! out.
 //!
+//! # Stuck runs
+//!
+//! The stuck-run detector reports a run with [`Event::StuckReported`]. The run escalates only when
+//! [`Run::is_stuck`] holds at the time of the event: it is not terminal, and its earliest timer is
+//! overdue by more than [`Run::STUCK_AFTER`] (issue #16).
+//!
 //! # Events that change nothing
 //!
 //! Section 6 ignores some events instead of rejecting them, and [`transition`] returns `Ok` with no
@@ -51,6 +60,7 @@
 //!
 //! - [`Event::HumanReplied`] outside `AwaitingHuman`;
 //! - [`Event::LabelRemoved`] in a terminal state;
+//! - [`Event::StuckReported`] for a run that is not stuck, or terminal;
 //! - in a terminal state, the result of the command that was in flight when the run ended: the run
 //!   charges its usage and drops the rest.
 //!

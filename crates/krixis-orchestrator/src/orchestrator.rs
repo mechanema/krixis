@@ -9,7 +9,7 @@ use krixis_agent::messages::Usage;
 use krixis_agent::prompt::system_prompt;
 use krixis_agent::tool::Tool;
 use krixis_agent::{Conversation, ModelClient};
-use krixis_core::id::EventId;
+use krixis_core::id::{EventId, RunId};
 use krixis_core::run::{
     Agent, Command, Estimates, Event, Input, KillSwitch, PendingStatus, Phase, Start, Transition,
     transition,
@@ -22,7 +22,7 @@ use crate::error::LoopError;
 use crate::github::GitHubWriter;
 use crate::intent::Intent;
 use crate::layout;
-use crate::ports::{ArtifactStore, Clock, Sandbox};
+use crate::ports::{ArtifactStore, Clock, KillSwitchSource, Sandbox};
 use crate::settings::Settings;
 use crate::store::{
     Attempt, Commit, Dispatch, Row, RunStore, ScheduleChange, Slot, Snapshot, Started, StoreError,
@@ -30,7 +30,7 @@ use crate::store::{
 
 /// The ports of the loop: everything it reads and calls, brought by the host.
 #[derive(Debug)]
-pub struct Ports<'a, S, M, X, D, A, C, G> {
+pub struct Ports<'a, S, M, X, D, A, C, G, K> {
     /// The storage of the run.
     pub store: &'a S,
     /// The model of the agents: [`GatewayClient`](crate::gateway::GatewayClient) in the Worker,
@@ -48,11 +48,16 @@ pub struct Ports<'a, S, M, X, D, A, C, G> {
     /// notice, the commit and the pull request, and the reads of the base and the tarball of the
     /// run (issue #7). A host without a GitHub App passes [`NoGitHub`](crate::github::NoGitHub).
     pub github: &'a G,
+    /// The global kill switch (issue #16): the Workers KV namespace in the Worker,
+    /// [`FixedSwitch`](crate::ports::FixedSwitch) in the tests and the local runner.
+    pub switch: &'a K,
 }
 
 /// What one call of the loop did, for the logs of the host.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Report {
+    /// The run, once it exists.
+    pub run_id: Option<RunId>,
     /// The state of the run after the call, once it exists.
     pub phase: Option<Phase>,
     /// When the alarm is due: the earliest row of the schedule table.
@@ -75,8 +80,8 @@ pub struct Report {
 /// Durable Object, the alarm handler. [`start`](Self::start) and [`deliver`](Self::deliver) apply an
 /// event and store it, then the host sets the alarm to [`next_alarm`](Self::next_alarm).
 #[derive(Debug)]
-pub struct Orchestrator<'a, S, M, X, D, A, C, G> {
-    pub(crate) ports: Ports<'a, S, M, X, D, A, C, G>,
+pub struct Orchestrator<'a, S, M, X, D, A, C, G, K> {
+    pub(crate) ports: Ports<'a, S, M, X, D, A, C, G, K>,
     pub(crate) settings: &'a Settings,
 }
 
@@ -120,7 +125,7 @@ struct Applying {
     fired: Option<Slot>,
 }
 
-impl<'a, S, M, X, D, A, C, G> Orchestrator<'a, S, M, X, D, A, C, G>
+impl<'a, S, M, X, D, A, C, G, K> Orchestrator<'a, S, M, X, D, A, C, G, K>
 where
     S: RunStore,
     M: ModelClient,
@@ -129,10 +134,11 @@ where
     A: ArtifactStore,
     C: Clock,
     G: GitHubWriter,
+    K: KillSwitchSource,
 {
     /// The loop of the run that `ports.store` holds.
     #[must_use]
-    pub const fn new(ports: Ports<'a, S, M, X, D, A, C, G>, settings: &'a Settings) -> Self {
+    pub const fn new(ports: Ports<'a, S, M, X, D, A, C, G, K>, settings: &'a Settings) -> Self {
         Self { ports, settings }
     }
 
@@ -151,7 +157,6 @@ where
         id: EventId,
         intent: Intent,
         start: Start,
-        kill_switch: KillSwitch,
     ) -> Result<Report, LoopError> {
         if intent.run_id != start.run_id {
             return Err(LoopError::RunMismatch {
@@ -182,26 +187,24 @@ where
             finished: None,
             fired: None,
         };
+        let kill_switch = self.kill_switch().await;
         self.apply(&mut report, applying, kill_switch)?;
         self.finish(report)
     }
 
-    /// Applies an event of the queue consumer, such as `HumanReplied` or `LabelRemoved`, and stores
-    /// it. It runs no command: the host sets the alarm, and the wake runs them.
+    /// Applies an event of the queue consumer, such as `HumanReplied` or `LabelRemoved`, or of the
+    /// stuck-run detector, `StuckReported`, and stores it. It runs no command: the host sets the
+    /// alarm, and the wake runs them.
     ///
     /// # Errors
     ///
     /// Returns a [`LoopError`] when the commit cannot be stored, or for `IntentReceived`, which
     /// goes through [`start`](Self::start).
-    pub fn deliver(
-        &self,
-        id: EventId,
-        event: Event,
-        kill_switch: KillSwitch,
-    ) -> Result<Report, LoopError> {
+    pub async fn deliver(&self, id: EventId, event: Event) -> Result<Report, LoopError> {
         if matches!(event, Event::IntentReceived(_)) {
             return Err(LoopError::StartWithoutIntent);
         }
+        let kill_switch = self.kill_switch().await;
         let mut report = Report::default();
         let applying = Applying {
             id,
@@ -225,9 +228,10 @@ where
     ///
     /// Returns a [`LoopError`] when a commit cannot be stored. Everything up to the last stored
     /// commit holds, and the next wake goes on from there.
-    pub async fn wake(&self, kill_switch: KillSwitch) -> Result<Report, LoopError> {
+    pub async fn wake(&self) -> Result<Report, LoopError> {
         let mut report = Report::default();
         let began = self.ports.clock.now();
+        let kill_switch = self.kill_switch().await;
         self.fire_timers(&mut report, kill_switch)?;
         self.settle_started(&mut report, kill_switch).await?;
         self.run_waiting(&mut report, kill_switch, began).await?;
@@ -245,8 +249,25 @@ where
         Ok(self.ports.store.load()?.next_alarm())
     }
 
+    /// The kill switch, now. A switch that cannot be read counts as on, and logs
+    /// [`KillSwitch::UNREADABLE_ALERT`].
+    async fn kill_switch(&self) -> KillSwitch {
+        match self.ports.switch.read().await {
+            Ok(kill_switch) => kill_switch,
+            Err(error) => {
+                tracing::error!(
+                    alert = KillSwitch::UNREADABLE_ALERT,
+                    %error,
+                    "the kill switch cannot be read: it counts as on"
+                );
+                KillSwitch::On
+            }
+        }
+    }
+
     fn finish(&self, mut report: Report) -> Result<Report, LoopError> {
         let snapshot = self.ports.store.load()?;
+        report.run_id = snapshot.run.as_ref().map(|run| run.run_id().clone());
         report.phase = snapshot.run.as_ref().map(krixis_core::run::Run::phase);
         report.next_alarm = snapshot.next_alarm();
         Ok(report)
@@ -508,6 +529,27 @@ where
                 })?;
                 continue;
             }
+            if checks_kill_switch(&snapshot) && self.kill_switch().await == KillSwitch::On {
+                // The switch went on since the call was sent: the call does not run, and the run
+                // holds it. The attempt has no started marker: it took no slot of the daily write
+                // cap and minted no token.
+                tracing::warn!(attempt = %dispatch.attempt, "the kill switch holds the call");
+                let applying = Applying {
+                    id: EventId::new(format!(
+                        "held-{}-{}",
+                        dispatch.attempt,
+                        self.ports.clock.now()
+                    )),
+                    event: Event::CommandHeld {
+                        command: dispatch.attempt.command,
+                    },
+                    staged: Staged::default(),
+                    finished: Some(dispatch.attempt),
+                    fired: None,
+                };
+                self.apply(report, applying, KillSwitch::On)?;
+                continue;
+            }
             if let Some(outcome) = self.ensure_baseline(&dispatch, &snapshot).await? {
                 self.settle(report, &dispatch, outcome, kill_switch)?;
                 continue;
@@ -592,6 +634,16 @@ fn is_pending(snapshot: &Snapshot, dispatch: &Dispatch) -> bool {
                 && pending.failures == dispatch.attempt.number
                 && pending.status == PendingStatus::Sent
         })
+}
+
+/// Whether the pending command of the run is a `CallModel`, `CallDecider` or `WriteGitHub`, which
+/// the loop checks the kill switch for again just before it runs.
+fn checks_kill_switch(snapshot: &Snapshot) -> bool {
+    snapshot
+        .run
+        .as_ref()
+        .and_then(krixis_core::run::Run::pending)
+        .is_some_and(|pending| pending.request.checks_kill_switch())
 }
 
 /// The bytes of the next request of `agent`, without its next task or tool results: the system

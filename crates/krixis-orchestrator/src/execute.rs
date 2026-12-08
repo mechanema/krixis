@@ -67,7 +67,7 @@ struct QuestionArtifact<'a> {
     question: String,
 }
 
-impl<S, M, X, D, A, C, G> Orchestrator<'_, S, M, X, D, A, C, G>
+impl<S, M, X, D, A, C, G, K> Orchestrator<'_, S, M, X, D, A, C, G, K>
 where
     S: RunStore,
     M: ModelClient,

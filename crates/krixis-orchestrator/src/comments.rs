@@ -97,6 +97,9 @@ const fn escalation(reason: EscalationReason) -> &'static str {
         EscalationReason::Budget => "the next call would pass the budget of the run",
         EscalationReason::Duration => "the run reached its maximum duration",
         EscalationReason::CommandRetries => "a step failed on every retry",
+        EscalationReason::Stuck => {
+            "the run was stuck: one of its timers was overdue by more than 30 minutes"
+        }
     }
 }
 

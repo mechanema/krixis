@@ -75,13 +75,14 @@ npx wrangler@4.170.0 secret put GITHUB_WEBHOOK_SECRET
 
 ### 4. Set the Variables of the Ingress
 
-Set three variables on the `krixis-ingress` Worker ([Workers: environment variables]):
+Set two variables on the `krixis-ingress` Worker ([Workers: environment variables]):
 
-| Variable                    | Value                                                                                   |
-| --------------------------- | --------------------------------------------------------------------------------------- |
-| `ROLE_LOOKUP_APP_CLIENT_ID` | The client ID of the role lookup App, from step 1.                                      |
-| `KRIXIS_INGRESS_SETTINGS`   | The lists, as JSON text: see below.                                                     |
-| `KRIXIS_KILL_SWITCH`        | `off` to let triggers in. Any other value, or none, drops every delivery (issue [#16]). |
+| Variable                    | Value                                              |
+| --------------------------- | -------------------------------------------------- |
+| `ROLE_LOOKUP_APP_CLIENT_ID` | The client ID of the role lookup App, from step 1. |
+| `KRIXIS_INGRESS_SETTINGS`   | The lists, as JSON text: see below.                |
+
+The kill switch is not a variable: step 8 creates it.
 
 `KRIXIS_INGRESS_SETTINGS` holds:
 
@@ -147,6 +148,9 @@ of its change:
 A message of a repository with no entry is retried, then lands in the dead-letter queue: add the entry, then redeliver
 the webhook (see Troubleshooting).
 
+`kill_switch_interval` is how often a suspended run reads the kill switch again, in milliseconds: 60,000 is the default
+of the specification, since Workers KV shows a change only after 60 seconds or more.
+
 ### 6. Give the Ingress a Public URL
 
 GitHub must reach `POST /github/webhook` of `krixis-ingress`, its only route. The local `wrangler.jsonc` keeps
@@ -168,6 +172,32 @@ On each managed repository, or once on the organization that owns them, add a we
 | Active                                               | Selected.                                                                                                              |
 
 Then create the label `krixis/run` on each managed repository, and keep it out of every issue template.
+
+### 8. Create the Kill Switch and Turn It Off
+
+The global kill switch is the key `state` of one Workers KV namespace, which both Workers bind as `KILL_SWITCH`
+(issue [#16]). Only the value `off` lets work through: until you write it, the ingress drops every delivery, and each
+run holds its calls.
+
+Create the namespace once ([Wrangler: KV commands]):
+
+```shell
+npx wrangler@4.170.0 kv namespace create krixis-kill-switch
+```
+
+Set the `id` of the new namespace on the `KILL_SWITCH` binding of the `wrangler.jsonc` of both Workers, in your
+deployment, then deploy them. Both must name the same namespace: without an `id`, Wrangler provisions one namespace per Worker,
+and each Worker reads a switch of its own ([Wrangler: automatic provisioning]).
+
+Then, from `crates/krixis-ingress` or `crates/krixis-worker`, turn the switch off:
+
+```shell
+npx wrangler@4.170.0 kv key put state off --binding KILL_SWITCH --remote
+```
+
+Pass `--remote`: without it, Wrangler may write to the local simulation of the namespace. For `wrangler dev`, the same
+command with `--local` writes the local one. To turn the switch on again, follow
+[Shut off the factory][how-to: shut off].
 
 ## Verify It Works
 
@@ -196,6 +226,14 @@ Store the secret again (step 3), or fix the webhook (step 7), then redeliver.
 **Solution**: The role lookup App is not installed on that repository. Add it to the installation (step 1), then
 redeliver.
 
+**Problem**: Every delivery gets `200` with `dropped`, and the log says "the kill switch is on".
+**Solution**: The key `state` is not `off`, or is missing. Turn the switch off (step 8), then redeliver: the ingress
+did not keep the deliveries that it dropped.
+
+**Problem**: A delivery gets `503`, and its log line has `"alert": "krixis.kill_switch.unreadable"`.
+**Solution**: The ingress cannot read the kill switch: its `KILL_SWITCH` binding is missing, or names another namespace
+(step 8). Fix it, then redeliver.
+
 **Problem**: A delivery gets `200` with `dropped`, and the log says "is not in managed_repositories".
 **Solution**: Add the repository to `managed_repositories` (step 4), and to the list of `krixis-worker`.
 
@@ -217,10 +255,12 @@ consumer keeps a message 4 days ([Dead letter queues]).
   checks, who may start a run, and the statuses.
 - [Specification: `run_id`](../specification.md#run_id): how a trigger names its run.
 - [Set up the GitHub App and the fork][how-to: GitHub App].
+- [Shut off the factory][how-to: shut off]: turn the kill switch on, and back off.
 
 [#16]: https://github.com/mechanema/krixis/issues/16
 [#20]: https://github.com/mechanema/krixis/issues/20
 [how-to: GitHub App]: set-up-github-app-and-fork.md
+[how-to: shut off]: shut-off-the-factory.md
 [Configure Queues]: https://developers.cloudflare.com/queues/configuration/configure-queues/
 [Dead letter queues]: https://developers.cloudflare.com/queues/configuration/dead-letter-queues/
 [GitHub: collaborators]: https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user
@@ -235,6 +275,8 @@ consumer keeps a message 4 days ([Dead letter queues]).
 [Workers: limits]: https://developers.cloudflare.com/workers/platform/limits/#environment-variables
 [Workers Logs]: https://developers.cloudflare.com/workers/observability/logs/workers-logs/
 [Workers: Web Crypto]: https://developers.cloudflare.com/workers/runtime-apis/web-crypto/
+[Wrangler: automatic provisioning]: https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning
+[Wrangler: KV commands]: https://developers.cloudflare.com/kv/reference/kv-commands/
 [Wrangler: queues]: https://developers.cloudflare.com/workers/wrangler/commands/queues/
 [Wrangler: secret put]: https://developers.cloudflare.com/workers/wrangler/commands/workers/#secret-put
 [Wrangler: secrets configuration]: https://developers.cloudflare.com/workers/wrangler/configuration/#secrets-configuration-property

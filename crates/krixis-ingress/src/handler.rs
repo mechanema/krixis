@@ -5,7 +5,8 @@
 //! denies, and nothing is enqueued.
 //!
 //! 1. The signature of the raw body: `401` when it is missing or wrong, before any parse.
-//! 2. The kill switch: every delivery is dropped while it is on.
+//! 2. The kill switch, read from its KV namespace only once the signature holds: every delivery is
+//!    dropped while it is on, and fails with `503` while it cannot be read (issue #16).
 //! 3. The event: only `issues` `labeled` with `krixis/run`, and `issue_comment` `created`.
 //! 4. The repository: in `managed_repositories`, ignoring case.
 //! 5. The factory's own App and bot account: denied.
@@ -25,7 +26,7 @@
 //! | Queue message too large                        | 413    |
 //! | Configuration missing or invalid               | 500    |
 //! | Role lookup failed                             | 502    |
-//! | Queue unavailable                              | 503    |
+//! | Kill switch unreadable, queue unavailable      | 503    |
 //!
 //! **Comments.** A comment is checked up to step 6, then logged, and never enqueued: how a
 //! comment finds its run is open (docs/specification.md, "Waiting for a Human"). A comment on an
@@ -65,6 +66,26 @@ pub trait IntakeQueue {
     async fn send(&self, text: String) -> Result<(), QueueError>;
 }
 
+/// The global kill switch (issue #16): the key `state` of the Workers KV namespace that
+/// `krixis-worker` binds too, one source of truth for the ingress and every run.
+#[expect(
+    async_fn_in_trait,
+    reason = "no Send bound on purpose: the futures of the KV binding are not Send"
+)]
+pub trait KillSwitchSource {
+    /// The switch, now.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SwitchError`] when the switch cannot be read: the delivery fails closed.
+    async fn read(&self) -> Result<KillSwitch, SwitchError>;
+}
+
+/// A kill switch that cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("the kill switch cannot be read: {0}")]
+pub struct SwitchError(pub String);
+
 /// A message that was not sent.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum QueueError {
@@ -95,8 +116,6 @@ pub struct Delivery<'a> {
 pub struct Config {
     /// The webhook secret.
     pub secret: Result<WebhookSecret, String>,
-    /// The kill switch.
-    pub kill_switch: KillSwitch,
     /// The settings.
     pub settings: Result<IngressSettings, SettingsError>,
     /// When the delivery arrived.
@@ -157,6 +176,10 @@ pub enum Failure {
     /// The queue refused the message.
     #[error("{0}")]
     Queue(String),
+    /// The kill switch cannot be read: it counts as on, and the answer says so, so that an
+    /// operator can redeliver once it is readable.
+    #[error(transparent)]
+    KillSwitch(#[from] SwitchError),
 }
 
 impl Outcome {
@@ -174,8 +197,18 @@ impl Outcome {
                     500
                 }
                 Failure::Lookup(_) => 502,
-                Failure::Queue(_) => 503,
+                Failure::Queue(_) | Failure::KillSwitch(_) => 503,
             },
+        }
+    }
+
+    /// The alert that the log line of the outcome carries, if any: an alert of the factory is a
+    /// JSON log line with an `alert` field (docs/specification.md, "Operations").
+    #[must_use]
+    pub const fn alert(&self) -> Option<&'static str> {
+        match self {
+            Self::Failed(Failure::KillSwitch(_)) => Some(KillSwitch::UNREADABLE_ALERT),
+            _ => None,
         }
     }
 
@@ -222,9 +255,10 @@ impl fmt::Display for Outcome {
 }
 
 /// Handles one delivery.
-pub async fn handle<R: RoleLookup, Q: IntakeQueue>(
+pub async fn handle<K: KillSwitchSource, R: RoleLookup, Q: IntakeQueue>(
     delivery: &Delivery<'_>,
     config: &Config,
+    switch: &K,
     roles: &R,
     queue: &Q,
 ) -> Outcome {
@@ -236,9 +270,11 @@ pub async fn handle<R: RoleLookup, Q: IntakeQueue>(
     if let Err(error) = signature::verify(secret, delivery.signature, delivery.body) {
         return Outcome::Unsigned(error);
     }
-    // Step 2.
-    if config.kill_switch == KillSwitch::On {
-        return Outcome::Dropped(Dropped::KillSwitch);
+    // Step 2, after the signature: an unsigned request costs no read of the switch.
+    match switch.read().await {
+        Ok(KillSwitch::Off) => {}
+        Ok(KillSwitch::On) => return Outcome::Dropped(Dropped::KillSwitch),
+        Err(error) => return Outcome::Failed(Failure::KillSwitch(error)),
     }
     // Step 3.
     let trigger = match event::classify(delivery.event, delivery.body) {
@@ -330,7 +366,7 @@ fn lookup_failure(error: LookupError) -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
 
     use krixis_core::intake::{AuthorizedBy, IntakeMessage, Role};
     use krixis_core::run::KillSwitch;
@@ -338,7 +374,10 @@ mod tests {
     use serde_json::{Value, json};
     use similar_asserts::assert_eq;
 
-    use super::{Config, Delivery, Dropped, Failure, IntakeQueue, Outcome, QueueError, handle};
+    use super::{
+        Config, Delivery, Dropped, Failure, IntakeQueue, KillSwitchSource, Outcome, QueueError,
+        SwitchError, handle,
+    };
     use crate::authorize::tests::FakeRoles;
     use crate::authorize::{Denial, LookupError, ResumeDecision, RoleReply};
     use crate::event::tests::{account, commented, labeled};
@@ -371,20 +410,57 @@ mod tests {
         }
     }
 
+    /// A kill switch that answers `state`, and counts its reads.
+    struct FakeSwitch {
+        state: Result<KillSwitch, SwitchError>,
+        reads: Cell<u32>,
+    }
+
+    impl FakeSwitch {
+        fn new(state: Result<KillSwitch, SwitchError>) -> Self {
+            Self {
+                state,
+                reads: Cell::new(0),
+            }
+        }
+
+        fn off() -> Self {
+            Self::new(Ok(KillSwitch::Off))
+        }
+    }
+
+    impl KillSwitchSource for FakeSwitch {
+        async fn read(&self) -> Result<KillSwitch, SwitchError> {
+            self.reads.set(self.reads.get() + 1);
+            self.state.clone()
+        }
+    }
+
     fn config() -> Config {
         Config {
             secret: Ok(WebhookSecret::new(SECRET).expect("valid")),
-            kill_switch: KillSwitch::Off,
             settings: Ok(settings()),
             now: NOW,
         }
     }
 
-    /// Runs one delivery of `payload` as `event`, signed with the secret.
+    /// Runs one delivery of `payload` as `event`, signed with the secret, with the switch off.
     fn deliver(
         event: &str,
         payload: &Value,
         config: &Config,
+        roles: &FakeRoles,
+        queue: &FakeQueue,
+    ) -> Outcome {
+        deliver_with(event, payload, config, &FakeSwitch::off(), roles, queue)
+    }
+
+    /// Runs one delivery of `payload` as `event`, signed with the secret, with `switch`.
+    fn deliver_with(
+        event: &str,
+        payload: &Value,
+        config: &Config,
+        switch: &FakeSwitch,
         roles: &FakeRoles,
         queue: &FakeQueue,
     ) -> Outcome {
@@ -396,7 +472,7 @@ mod tests {
             delivery_id: Some(DELIVERY),
             body: &body,
         };
-        pollster::block_on(handle(&delivery, config, roles, queue))
+        pollster::block_on(handle(&delivery, config, switch, roles, queue))
     }
 
     fn label_by(login: &str) -> Value {
@@ -463,6 +539,7 @@ mod tests {
         let roles = FakeRoles::role("admin");
         let body = b"{not json at all";
         let good = sign(SECRET, br#"{"action":"labeled"}"#);
+        let switch = FakeSwitch::off();
         for (signature, error) in [
             (None, SignatureError::Missing),
             (Some(sign("another secret", body)), SignatureError::Mismatch),
@@ -476,32 +553,64 @@ mod tests {
                 body,
             };
 
-            let outcome = pollster::block_on(handle(&delivery, &config(), &roles, &queue));
+            let outcome = pollster::block_on(handle(&delivery, &config(), &switch, &roles, &queue));
 
             assert_eq!(outcome, Outcome::Unsigned(error));
             assert_eq!(outcome.status(), 401);
         }
         assert!(queue.sent.borrow().is_empty());
         assert!(roles.asked.borrow().is_empty());
+        assert_eq!(switch.reads.get(), 0, "an unsigned request reads no switch");
     }
 
     #[test]
     fn the_kill_switch_drops_every_delivery() {
-        let mut config = config();
-        config.kill_switch = KillSwitch::On;
+        let switch = FakeSwitch::new(Ok(KillSwitch::On));
+        let roles = FakeRoles::role("admin");
         let queue = FakeQueue::default();
 
-        let outcome = deliver(
+        let outcome = deliver_with(
             "issues",
             &label_by("alice"),
-            &config,
-            &FakeRoles::role("admin"),
+            &config(),
+            &switch,
+            &roles,
             &queue,
         );
 
         assert_eq!(outcome, Outcome::Dropped(Dropped::KillSwitch));
         assert_eq!(outcome.status(), 200);
+        assert_eq!(outcome.alert(), None);
         assert!(queue.sent.borrow().is_empty());
+        assert!(roles.asked.borrow().is_empty(), "no role lookup");
+        assert_eq!(switch.reads.get(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_kill_switch_fails_closed_with_503_and_an_alert() {
+        let switch = FakeSwitch::new(Err(SwitchError("the namespace is unreachable".into())));
+        let roles = FakeRoles::role("admin");
+        let queue = FakeQueue::default();
+
+        let outcome = deliver_with(
+            "issues",
+            &label_by("alice"),
+            &config(),
+            &switch,
+            &roles,
+            &queue,
+        );
+
+        assert_eq!(
+            outcome,
+            Outcome::Failed(Failure::KillSwitch(SwitchError(
+                "the namespace is unreachable".into()
+            )))
+        );
+        assert_eq!(outcome.status(), 503);
+        assert_eq!(outcome.alert(), Some("krixis.kill_switch.unreadable"));
+        assert!(queue.sent.borrow().is_empty());
+        assert!(roles.asked.borrow().is_empty(), "no role lookup");
     }
 
     #[test]
@@ -714,8 +823,10 @@ mod tests {
             body: broken,
         };
 
-        let missing = pollster::block_on(handle(&no_delivery, &config(), &roles, &queue));
-        let payload = pollster::block_on(handle(&broken_payload, &config(), &roles, &queue));
+        let switch = FakeSwitch::off();
+        let missing = pollster::block_on(handle(&no_delivery, &config(), &switch, &roles, &queue));
+        let payload =
+            pollster::block_on(handle(&broken_payload, &config(), &switch, &roles, &queue));
 
         assert_eq!(
             missing,
