@@ -18,7 +18,7 @@ use crate::gate::{
     TriageOutcome, WatchdogOutcome,
 };
 use crate::id::{CommandId, Login};
-use crate::units::{Cost, Timestamp};
+use crate::units::{Cost, DurationMs, Timestamp};
 
 /// The result of a transition: the new state of the run, and the commands to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +164,11 @@ impl Step<'_> {
                 self.on_written(&pending)
             }
             Event::CommandFailed { command, cost } => self.on_failure(*command, *cost),
+            Event::CommandHeld { command } => self.hold_sent(*command),
+            Event::StuckReported => {
+                self.escalate_if_stuck();
+                Ok(())
+            }
             Event::TimerFired { timer } => {
                 self.fire(*timer)?;
                 match timer {
@@ -208,6 +213,10 @@ impl Step<'_> {
                 }
                 Ok(())
             }
+            Event::StuckReported => {
+                self.escalate_if_stuck();
+                Ok(())
+            }
             _ => Err(self.no_transition()),
         }
     }
@@ -244,6 +253,10 @@ impl Step<'_> {
                 }
                 Ok(())
             }
+            Event::StuckReported => {
+                self.escalate_if_stuck();
+                Ok(())
+            }
             _ => Err(self.no_transition()),
         }
     }
@@ -253,7 +266,9 @@ impl Step<'_> {
         match &input.event {
             Event::IntentReceived(_) => Err(TransitionError::AlreadyStarted),
             // A terminal state is final: these events change nothing.
-            Event::HumanReplied { .. } | Event::LabelRemoved => Ok(()),
+            Event::HumanReplied { .. } | Event::LabelRemoved | Event::StuckReported => Ok(()),
+            // The notice of the run, held like any GitHub write.
+            Event::CommandHeld { command } => self.hold_sent(*command),
             Event::ModelReplied { command, cost, .. }
             | Event::DecisionMade { command, cost, .. }
             | Event::SandboxReplied { command, cost, .. } => {
@@ -640,12 +655,42 @@ impl Step<'_> {
         self.check_kill_switch_later();
     }
 
+    /// Checks the kill switch again after the interval of the run, and at least 1 ms later: each
+    /// check then has its own due time, so the events that a check leads to never share an id.
     fn check_kill_switch_later(&mut self) {
-        let due = self
-            .input
-            .now
-            .saturating_add(self.run.config.kill_switch_interval);
+        let interval = self.run.config.kill_switch_interval.max(DurationMs(1));
+        let due = self.input.now.saturating_add(interval);
         self.arm(Timer::KillSwitch, due);
+    }
+
+    /// Holds the sent command `command`, which the run's Durable Object did not run because it
+    /// read the kill switch on just before (issue #16). Only a sent `CallModel`, `CallDecider` or
+    /// `WriteGitHub` can be held this way, and only while the switch is on.
+    fn hold_sent(&mut self, command: CommandId) -> Result<(), TransitionError> {
+        if self.input.kill_switch != KillSwitch::On {
+            return Err(self.no_transition());
+        }
+        match &mut self.run.pending {
+            Some(pending)
+                if pending.id == command
+                    && pending.status == PendingStatus::Sent
+                    && pending.request.checks_kill_switch() =>
+            {
+                // Nothing was spent: the estimate is checked again when the command is sent.
+                pending.estimate = Cost::ZERO;
+            }
+            _ => return Err(TransitionError::UnexpectedCommand(command)),
+        }
+        self.hold();
+        Ok(())
+    }
+
+    /// Escalates the run when it is stuck: the stuck-run detector only reports it, and the state
+    /// of the run decides ([`Run::is_stuck`]).
+    fn escalate_if_stuck(&mut self) {
+        if self.run.is_stuck(self.input.now) {
+            self.end(Phase::Escalated(EscalationReason::Stuck));
+        }
     }
 
     /// Ends the run in a terminal state.

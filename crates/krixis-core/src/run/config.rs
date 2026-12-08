@@ -77,7 +77,9 @@ pub struct RunConfig {
     pub limits: Limits,
     /// The retries of a failed command.
     pub retries: Retries,
-    /// How often a `Suspended` run checks the kill switch again. The interval is open (issue #16).
+    /// How often a `Suspended` run checks the kill switch again: [`Self::DEFAULT_KILL_SWITCH_INTERVAL`]
+    /// when the settings leave it out (issue #16). A check comes at least 1 ms after the one before.
+    #[serde(default = "RunConfig::default_kill_switch_interval")]
     pub kill_switch_interval: DurationMs,
     /// How long a question waits for an answer before the run closes.
     pub clarification_deadline: DurationMs,
@@ -91,14 +93,38 @@ impl RunConfig {
     /// The default clarification deadline, proposed in the specification: 7 days, which cover a
     /// weekend and a short absence.
     pub const DEFAULT_CLARIFICATION_DEADLINE: DurationMs = DurationMs::from_days(7);
+
+    /// The default interval of the kill switch checks of a `Suspended` run: 60 seconds (issue #16).
+    /// A shorter one would not resume a run sooner: a change to the switch can take 60 seconds or
+    /// more to reach every location of Workers KV, and an alarm can be up to a minute late.
+    pub const DEFAULT_KILL_SWITCH_INTERVAL: DurationMs = DurationMs(60_000);
+
+    /// [`Self::DEFAULT_KILL_SWITCH_INTERVAL`], for serde.
+    const fn default_kill_switch_interval() -> DurationMs {
+        Self::DEFAULT_KILL_SWITCH_INTERVAL
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use similar_asserts::assert_eq;
 
-    use super::{Limits, Retries};
+    use super::{Limits, Retries, RunConfig};
     use crate::units::{Cost, DurationMs};
+
+    #[test]
+    fn settings_without_a_kill_switch_interval_check_it_every_60_seconds() {
+        let config: RunConfig = serde_json::from_value(serde_json::json!({
+            "limits": {"budget": 1_000, "max_duration": 3_600_000, "plan_attempts": 2,
+                       "remediation_rounds": 3},
+            "retries": {"max": 2, "delay": 1_000},
+            "clarification_deadline": 604_800_000,
+            "github_writes": false,
+        }))
+        .expect("the settings should parse");
+
+        assert_eq!(config.kill_switch_interval, DurationMs(60_000));
+    }
 
     #[test]
     fn the_default_limits_are_two_plans_and_three_rounds() {

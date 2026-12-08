@@ -5,7 +5,7 @@
 //!
 //! Most events answer the last command that the run sent, so that runs go deep into the lifecycle.
 //! The others are timers, comments, label removals, a clock that moves both ways, the kill switch,
-//! and events that fit no state.
+//! a held call, a report of the stuck-run detector, and events that fit no state.
 
 use core::num::NonZeroU32;
 
@@ -49,6 +49,10 @@ enum Action {
     Clock { forward: bool, millis: u32 },
     /// The kill switch is turned on or off.
     KillSwitch(bool),
+    /// The Durable Object read the switch on just before it ran the last command that the run sent.
+    Hold,
+    /// The stuck-run detector reports the run.
+    Stuck,
     /// The estimates of the next calls change.
     Estimates {
         model: u16,
@@ -70,6 +74,8 @@ fn action() -> impl Strategy<Value = Action> {
         4 => (any::<bool>(), 0..300_000_u32)
             .prop_map(|(forward, millis)| Action::Clock { forward, millis }),
         2 => any::<bool>().prop_map(Action::KillSwitch),
+        2 => Just(Action::Hold),
+        2 => Just(Action::Stuck),
         2 => (0..60_u16, 0..60_u16, 0..60_u16)
             .prop_map(|(model, decider, sandbox)| Action::Estimates { model, decider, sandbox }),
     ]
@@ -164,6 +170,10 @@ impl Driver {
                 self.kill_switch = if on { KillSwitch::On } else { KillSwitch::Off };
                 None
             }
+            Action::Hold => Some(Event::CommandHeld {
+                command: self.last_id(),
+            }),
+            Action::Stuck => Some(Event::StuckReported),
             Action::Estimates {
                 model,
                 decider,
@@ -468,6 +478,32 @@ fn check(
         prop_assert_eq!(phase, Phase::Escalated(EscalationReason::Gate(gate)));
     }
 
+    // Only the report of the detector escalates a stuck run, and the run decides: a run that is not
+    // stuck stays as it was.
+    if phase == Phase::Escalated(EscalationReason::Stuck) && phase != before.phase() {
+        prop_assert_eq!(&input.event, &Event::StuckReported);
+    }
+    if input.event == Event::StuckReported {
+        if before.is_stuck(input.now) {
+            prop_assert_eq!(phase, Phase::Escalated(EscalationReason::Stuck));
+        } else {
+            prop_assert_eq!(
+                run,
+                before,
+                "a report on a run that is not stuck changes nothing"
+            );
+        }
+    }
+
+    // A held call applies only while the switch is on, and suspends an active run.
+    if matches!(input.event, Event::CommandHeld { .. }) {
+        prop_assert_eq!(input.kill_switch, KillSwitch::On);
+        if let Phase::Active(active) = before.phase() {
+            prop_assert_eq!(phase, Phase::Suspended(Paused::Active(active)));
+        }
+        prop_assert_eq!(pending_status(run), Some(PendingStatus::Held));
+    }
+
     // The run sends at most one command that waits for a result, and never passes the budget with
     // an estimate.
     let calls: Vec<&Command> = next
@@ -546,6 +582,11 @@ fn check(
     prop_assert_eq!(&round_trip(&next.commands)?, &next.commands);
     prop_assert_eq!(&round_trip(input)?, input);
     Ok(())
+}
+
+/// Where the pending command of `run` is, if it has one.
+fn pending_status(run: &Run) -> Option<PendingStatus> {
+    run.pending().map(|pending| pending.status)
 }
 
 /// Writes `value` as JSON, and reads it back.

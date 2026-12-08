@@ -27,7 +27,8 @@
 //! | `AI_GATEWAY_ID`         | Variable | The gateway.                                                  |
 //! | `KRIXIS_RUN_SETTINGS`   | Variable | The settings of the loop, as JSON text: model, prices, gates, |
 //! |                         |          | and `github`: `managed_repositories` and the daily write cap. |
-//! | `KRIXIS_KILL_SWITCH`    | Variable | `off` lets runs call; any other value, or none, holds them.   |
+//! | `KILL_SWITCH`           | KV       | The global kill switch, key `state`: only `off` lets runs     |
+//! |                         |          | call. The namespace that `krixis-ingress` binds too.          |
 //! | `ARTIFACTS`             | R2       | The run artifacts, under `runs/<run_id>/`.                    |
 //!
 //! The GitHub App has its own bindings, read by [`crate::github`]: `GITHUB_APP_PRIVATE_KEY`
@@ -38,16 +39,18 @@
 //!
 //! The Anthropic key never reaches the Worker: AI Gateway holds it (BYOK). A missing gateway
 //! setting fails each model call with `CommandFailed`, and missing settings fail the event.
-//! Where the kill switch lives is open (issue #16): until then it is a variable, read with each
-//! event, that fails closed.
+//!
+//! The loop reads the kill switch through [`KvSwitch`] (issue #16): with each event, at the start
+//! of each wake, and again just before each model, Decision Model and GitHub call. It fails
+//! closed: a switch that cannot be read counts as on.
 //!
 //! [ADR-0001]: https://github.com/mechanema/krixis/blob/main/docs/adr/0001-orchestrator-durable-object.md
 
 use core::cell::Cell;
 use core::time::Duration;
 
-use krixis_core::id::EventId;
-use krixis_core::run::{Event, KillSwitch, Start};
+use krixis_core::id::{EventId, RunId};
+use krixis_core::run::{EscalationReason, Event, Phase, Start};
 use krixis_core::units::Timestamp;
 use krixis_orchestrator::{Intent, LoopError, Orchestrator, Ports, Report, Settings};
 use krixis_sandbox_client::container::{self, AGENT_BINARY, ContainerTransport};
@@ -62,20 +65,20 @@ use worker::{
     console_log, durable_object,
 };
 
+use crate::cron::STUCK_ALERT;
 use crate::github::GitHubPort;
 use crate::ports::{
     ARTIFACTS_BINDING, ContainerSandbox, ModelPort, NoDecider, R2Artifacts, WorkerClock,
 };
 use crate::storage::SqlStore;
+use crate::switch::KvSwitch;
 
 /// The path of the smoke probes on the Durable Object.
 pub const SMOKE_PATH: &str = "/sandbox/smoke";
 /// The path of the events on the Durable Object.
 pub const EVENTS_PATH: &str = "/events";
 /// The variable that holds the settings of the loop, as JSON text.
-const SETTINGS_VAR: &str = "KRIXIS_RUN_SETTINGS";
-/// The variable of the kill switch, until issue #16 decides where it lives.
-const KILL_SWITCH_VAR: &str = "KRIXIS_KILL_SWITCH";
+pub(crate) const SETTINGS_VAR: &str = "KRIXIS_RUN_SETTINGS";
 /// The delay before the next alarm when a wake fails: the next wake goes on from the stored
 /// state.
 const RETRY_AFTER_FAILURE_MS: u64 = 30_000;
@@ -193,7 +196,7 @@ impl RunObject {
     /// Applies one delivery, then sets the alarm to the earliest row of the schedule table.
     async fn receive(&self, delivery: Delivery) -> core::result::Result<Report, String> {
         let settings = self.settings()?;
-        let kill_switch = self.kill_switch();
+        let switch = KvSwitch::from_env(&self.env);
         let store = SqlStore::new(self.state.storage());
         let model = ModelPort::from_env(&self.env);
         let sandbox = ContainerSandbox::new(&self.state);
@@ -209,14 +212,13 @@ impl RunObject {
                 artifacts: &artifacts,
                 clock: &WorkerClock,
                 github: &github,
+                switch: &switch,
             },
             &settings,
         );
         let report = match delivery {
-            Delivery::Start { id, intent, start } => {
-                orchestrator.start(id, *intent, start, kill_switch).await
-            }
-            Delivery::Event { id, event } => orchestrator.deliver(id, event, kill_switch),
+            Delivery::Start { id, intent, start } => orchestrator.start(id, *intent, start).await,
+            Delivery::Event { id, event } => orchestrator.deliver(id, event).await,
         }
         .map_err(|error: LoopError| error.to_string())?;
         log(&report);
@@ -235,6 +237,7 @@ impl RunObject {
         let artifacts = self.artifacts()?;
         let decider = NoDecider::new();
         let github = GitHubPort::from_env(&self.env, &settings.github);
+        let switch = KvSwitch::from_env(&self.env);
         let orchestrator = Orchestrator::new(
             Ports {
                 store: &store,
@@ -244,13 +247,11 @@ impl RunObject {
                 artifacts: &artifacts,
                 clock: &WorkerClock,
                 github: &github,
+                switch: &switch,
             },
             &settings,
         );
-        orchestrator
-            .wake(self.kill_switch())
-            .await
-            .map_err(|error| error.to_string())
+        orchestrator.wake().await.map_err(|error| error.to_string())
     }
 
     /// Sets the single alarm of the object to `due`, or deletes it.
@@ -276,20 +277,28 @@ impl RunObject {
         serde_json::from_str(&text).map_err(|error| format!("{SETTINGS_VAR} is invalid: {error}"))
     }
 
-    /// The kill switch, as the variable sets it. It fails closed: only `off` lets the run call.
-    fn kill_switch(&self) -> KillSwitch {
-        match self.env.var(KILL_SWITCH_VAR) {
-            Ok(value) if value.to_string() == "off" => KillSwitch::Off,
-            _ => KillSwitch::On,
-        }
-    }
-
     fn artifacts(&self) -> core::result::Result<R2Artifacts, String> {
         self.env
             .bucket(ARTIFACTS_BINDING)
             .map(R2Artifacts::new)
             .map_err(|error| format!("the R2 binding {ARTIFACTS_BINDING} is missing: {error}"))
     }
+}
+
+/// The alert of a call of the loop that escalated the run as stuck (issue #16), if it did: one JSON
+/// line, as the alert of the daily write cap.
+fn stuck_alert(report: &Report) -> Option<serde_json::Value> {
+    report
+        .phase_changes
+        .contains(&Phase::Escalated(EscalationReason::Stuck))
+        .then(|| {
+            serde_json::json!({
+                "alert": STUCK_ALERT,
+                "message": "the run is escalated as stuck: one of its timers was overdue by more \
+                            than 30 minutes",
+                "run": report.run_id.as_ref().map(RunId::as_str),
+            })
+        })
 }
 
 /// What the answer to a delivery says.
@@ -309,10 +318,13 @@ fn summary(report: &Report) -> Summary {
 }
 
 /// Logs what a call of the loop did. The D1 run index (`UpdateRunIndex`) is not built yet: the
-/// state changes go to the logs.
+/// state changes go to the logs. A run escalated as stuck logs the alert [`STUCK_ALERT`].
 fn log(report: &Report) {
     for phase in &report.phase_changes {
         console_log!("the run is now {}", phase.name());
+    }
+    if let Some(alert) = stuck_alert(report) {
+        console_error!("{alert}");
     }
     for dropped in &report.dropped {
         console_log!("{dropped}");

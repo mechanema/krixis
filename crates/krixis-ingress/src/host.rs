@@ -12,7 +12,8 @@
 //! | `ROLE_LOOKUP_APP_PRIVATE_KEY` | Secret   | The key of the role lookup App, as PKCS#8 PEM.            |
 //! | `ROLE_LOOKUP_APP_CLIENT_ID`   | Variable | The client ID of the role lookup App: the `iss` of its JWT. |
 //! | `KRIXIS_INGRESS_SETTINGS`     | Variable | The lists, as JSON text ([`crate::settings`]).            |
-//! | `KRIXIS_KILL_SWITCH`          | Variable | `off` lets triggers in; any other value, or none, drops them. |
+//! | `KILL_SWITCH`                 | KV       | The global kill switch, key `state`: only `off` lets      |
+//! |                               |          | triggers in. The namespace that `krixis-worker` binds too. |
 //! | `INTAKE`                      | Queue    | The producer side of the intake queue.                    |
 //!
 //! The ingress holds nothing else: no LLM key, no Decision Model key, never the key of the
@@ -29,10 +30,12 @@
 //!
 //! Each delivery logs one JSON line: the outcome, its status and its reason, at error level for an
 //! error. The headers of a delivery are logged only once its signature holds, cut to 64 bytes. No
-//! line holds the body, a token, the JWT or a secret.
+//! line holds the body, a token, the JWT or a secret. A kill switch that cannot be read adds the
+//! field `alert`, set to `krixis.kill_switch.unreadable`, as `krixis-worker` logs its alerts.
 
 use core::fmt;
 
+use krixis_core::run::KillSwitch;
 use krixis_core::units::Timestamp;
 use serde_json::json;
 use web_sys::{CryptoKey, SubtleCrypto, WorkerGlobalScope};
@@ -40,15 +43,17 @@ use worker::js_sys::{self, Array, ArrayBuffer, Object, Reflect, Uint8Array};
 use worker::wasm_bindgen::{JsCast as _, JsValue};
 use worker::wasm_bindgen_futures::JsFuture;
 use worker::{
-    Date, Env, Fetch, Headers, MessageBuilder, Method, Queue, QueueContentType, Request,
+    Date, Env, Fetch, Headers, KvStore, MessageBuilder, Method, Queue, QueueContentType, Request,
     RequestInit, Response, Result, console_error, console_log,
 };
 
 use crate::authorize::{LookupError, RoleLookup, RoleReply};
 use crate::github::{self, Http, HttpError, HttpReply, Pkcs8Der, RoleLookupApp, SignError, Signer};
-use crate::handler::{Config, Delivery, IntakeQueue, Outcome, QueueError, handle};
+use crate::handler::{
+    Config, Delivery, IntakeQueue, KillSwitchSource, Outcome, QueueError, SwitchError, handle,
+};
 use crate::names::Repository;
-use crate::settings::{IngressSettings, KILL_SWITCH_VAR, SETTINGS_VAR, SettingsError, kill_switch};
+use crate::settings::{IngressSettings, SETTINGS_VAR, SettingsError};
 use crate::signature::WebhookSecret;
 
 /// The route of the webhook: the only one the Worker serves.
@@ -91,18 +96,16 @@ pub async fn fetch(mut request: Request, env: &Env) -> Result<Response> {
             .and_then(|secret| {
                 WebhookSecret::new(&secret.to_string()).map_err(|error| error.to_string())
             }),
-        kill_switch: kill_switch(
-            env.var(KILL_SWITCH_VAR)
-                .ok()
-                .map(|value| value.to_string())
-                .as_deref(),
-        ),
         settings: env
             .var(SETTINGS_VAR)
             .map_err(|_| SettingsError::Missing)
             .and_then(|text| IngressSettings::parse(&text.to_string())),
         now,
     };
+    let switch = KvSwitch(
+        env.kv(KillSwitch::BINDING)
+            .map_err(|error| format!("the binding {} is missing: {error}", KillSwitch::BINDING)),
+    );
     let roles = Roles::from_env(env, now);
     let queue = QueuePort(
         env.queue(INTAKE_BINDING)
@@ -114,7 +117,7 @@ pub async fn fetch(mut request: Request, env: &Env) -> Result<Response> {
         delivery_id: delivery_id.as_deref(),
         body: &body,
     };
-    let outcome = handle(&delivery, &config, &roles, &queue).await;
+    let outcome = handle(&delivery, &config, &switch, &roles, &queue).await;
     log(&outcome, &delivery, &roles.warnings());
     let text = match &outcome {
         Outcome::Enqueued(run_id) => format!("enqueued {run_id}\n"),
@@ -140,6 +143,14 @@ fn log(outcome: &Outcome, delivery: &Delivery<'_>, warnings: &[String]) {
         "delivery": header(delivery.delivery_id),
         "warnings": warnings,
     });
+    let line = match outcome.alert() {
+        Some(alert) => {
+            let mut line = line;
+            line["alert"] = json!(alert);
+            line
+        }
+        None => line,
+    };
     if matches!(outcome, Outcome::Failed(_)) {
         console_error!("{line}");
     } else {
@@ -196,6 +207,26 @@ impl RoleLookup for Roles {
             Self::App(app) => app.role(repository, login).await,
             Self::Missing(reason) => Err(LookupError::NotConfigured(reason.clone())),
         }
+    }
+}
+
+/// The kill switch: the key [`KillSwitch::KEY`] of the KV namespace bound as
+/// [`KillSwitch::BINDING`], or why the binding is missing. Only the exact value `off` lets triggers
+/// in ([`KillSwitch::from_stored`]).
+struct KvSwitch(core::result::Result<KvStore, String>);
+
+impl KillSwitchSource for KvSwitch {
+    async fn read(&self) -> core::result::Result<KillSwitch, SwitchError> {
+        let store = self
+            .0
+            .as_ref()
+            .map_err(|error| SwitchError(error.clone()))?;
+        let value = store
+            .get(KillSwitch::KEY)
+            .text()
+            .await
+            .map_err(|error| SwitchError(error.to_string()))?;
+        Ok(KillSwitch::from_stored(value.as_deref()))
     }
 }
 

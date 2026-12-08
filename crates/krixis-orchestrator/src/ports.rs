@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The ports of the loop that are not in another crate: the sandbox, the artifact store, the
-//! clock, and the archive that the GitHub port downloads and the sandbox port takes. The model
-//! client is [`krixis_agent::ModelClient`] and the decider is [`krixis_decider::Decider`].
+//! clock, the kill switch, and the archive that the GitHub port downloads and the sandbox port
+//! takes. The model client is [`krixis_agent::ModelClient`] and the decider is
+//! [`krixis_decider::Decider`].
 //!
 //! No future has a `Send` bound: the futures of `worker::Fetch` are not `Send` in Wasm, and both
 //! hosts, the run's Durable Object and the local runner, await on one thread.
 
+use krixis_core::run::KillSwitch;
 use krixis_core::units::Timestamp;
 use krixis_sandbox_agent::protocol::{
     BaselineResponse, DiffRequest, ErrorCode, ExecRequest, JobId, JobStatus, ReadRequest,
@@ -227,4 +229,40 @@ pub struct ArtifactError(pub String);
 pub trait Clock {
     /// The current time.
     fn now(&self) -> Timestamp;
+}
+
+/// The global kill switch, as the host reads it (issue #16): the Workers KV namespace that the
+/// ingress reads too, in the run's Durable Object; [`FixedSwitch`] in the local runner.
+///
+/// The loop reads it when an event arrives, at the start of each wake, and again just before it
+/// runs each `CallModel`, `CallDecider` and `WriteGitHub`. A switch that cannot be read counts as
+/// on: the loop holds the call, and logs [`KillSwitch::UNREADABLE_ALERT`].
+#[expect(
+    async_fn_in_trait,
+    reason = "no Send bound on purpose: the futures of the KV binding are not Send, and both hosts \
+              await on one thread"
+)]
+pub trait KillSwitchSource {
+    /// The switch, now.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SwitchError`] when the switch cannot be read.
+    async fn read(&self) -> Result<KillSwitch, SwitchError>;
+}
+
+/// A kill switch that cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cannot read the kill switch: {0}")]
+pub struct SwitchError(pub String);
+
+/// A kill switch that never changes. The local runner passes `FixedSwitch(KillSwitch::Off)`: it
+/// has no KV namespace, and makes no GitHub write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FixedSwitch(pub KillSwitch);
+
+impl KillSwitchSource for FixedSwitch {
+    async fn read(&self) -> Result<KillSwitch, SwitchError> {
+        Ok(self.0)
+    }
 }

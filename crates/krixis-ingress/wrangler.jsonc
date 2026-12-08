@@ -22,14 +22,12 @@
   "observability": {
     "enabled": true
   },
-  // KRIXIS_KILL_SWITCH: "off" lets triggers in; any other value, or none, drops every delivery (issue #16 decides
-  // where the switch lives). KRIXIS_INGRESS_SETTINGS: the lists, as JSON text, as krixis-worker reads
-  // KRIXIS_RUN_SETTINGS (see src/settings.rs). Locally, no repository is managed, so every trigger is dropped:
-  // `managed_repositories` must equal the list of krixis-worker. A variable holds 5 KB at most.
+  // KRIXIS_INGRESS_SETTINGS: the lists, as JSON text, as krixis-worker reads KRIXIS_RUN_SETTINGS (see
+  // src/settings.rs). Locally, no repository is managed, so every trigger is dropped: `managed_repositories` must
+  // equal the list of krixis-worker. A variable holds 5 KB at most.
   //
   // Not set here: ROLE_LOOKUP_APP_CLIENT_ID, the client ID of the role lookup App, a variable of each deployment.
   "vars": {
-    "KRIXIS_KILL_SWITCH": "off",
     "KRIXIS_INGRESS_SETTINGS": "{\"managed_repositories\": [], \"allow_list\": [], \"maintainers\": [], \"factory_logins\": [\"krixis-factory[bot]\"]}"
   },
   // The names of the secrets that the Worker reads, never their values: `wrangler dev` warns when one is missing, and
@@ -38,6 +36,16 @@
   "secrets": {
     "required": ["GITHUB_WEBHOOK_SECRET", "ROLE_LOOKUP_APP_PRIVATE_KEY"]
   },
+  // The global kill switch (issue #16): the key `state` of the namespace that krixis-worker binds too. Only the value
+  // `off` lets triggers in; a missing key or any other value drops every delivery, and a failed read fails it with
+  // 503 (src/handler.rs). No `id` here: `wrangler dev` simulates the namespace, empty, so put the key once with
+  // `npx wrangler@4.170.0 kv key put state off --binding KILL_SWITCH --local`. A deployment sets the `id` of the one
+  // namespace in both Workers: see docs/how-to/set-up-the-ingress-and-the-intake-queue.md.
+  "kv_namespaces": [
+    {
+      "binding": "KILL_SWITCH"
+    }
+  ],
   // The producer side of the intake queue: only the ingress writes to it. krixis-worker consumes it.
   "queues": {
     "producers": [

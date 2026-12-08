@@ -31,8 +31,8 @@ use crate::github::{
 use crate::intent::{Intent, IntentIssue, IntentRepository};
 use crate::orchestrator::{Orchestrator, Ports, Report};
 use crate::ports::{
-    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, Sandbox, SandboxError,
-    Stored, WorkspaceOrigin,
+    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, KillSwitchSource, Sandbox,
+    SandboxError, Stored, SwitchError, WorkspaceOrigin,
 };
 use crate::settings::{GitHubWriteSettings, HardGateCommands, Rubrics, SandboxSettings, Settings};
 use crate::store::{Commit, MemoryStore, RunStore, Snapshot, StoreError};
@@ -592,6 +592,46 @@ impl GitHubWriter for TestGitHub {
     }
 }
 
+/// The kill switch of the tests: off until the test sets it. The values of `script` come first,
+/// one per read, then `state` at every read.
+#[derive(Debug)]
+pub(crate) struct TestSwitch {
+    state: RefCell<Result<KillSwitch, SwitchError>>,
+    script: RefCell<VecDeque<Result<KillSwitch, SwitchError>>>,
+    /// The number of reads so far.
+    pub(crate) reads: Cell<u32>,
+}
+
+impl Default for TestSwitch {
+    fn default() -> Self {
+        Self {
+            state: RefCell::new(Ok(KillSwitch::Off)),
+            script: RefCell::new(VecDeque::new()),
+            reads: Cell::new(0),
+        }
+    }
+}
+
+impl TestSwitch {
+    /// Sets the switch, as an operator does, or makes it unreadable.
+    pub(crate) fn set(&self, state: Result<KillSwitch, SwitchError>) {
+        *self.state.borrow_mut() = state;
+    }
+
+    /// Answers the next reads with `values`, in order, before the state.
+    pub(crate) fn script(&self, values: impl IntoIterator<Item = Result<KillSwitch, SwitchError>>) {
+        self.script.borrow_mut().extend(values);
+    }
+}
+
+impl KillSwitchSource for TestSwitch {
+    async fn read(&self) -> Result<KillSwitch, SwitchError> {
+        self.reads.set(self.reads.get() + 1);
+        let next = self.script.borrow_mut().pop_front();
+        next.unwrap_or_else(|| self.state.borrow().clone())
+    }
+}
+
 /// A run with its ports.
 pub(crate) struct Harness<M, D> {
     pub(crate) store: FlakyStore,
@@ -601,6 +641,7 @@ pub(crate) struct Harness<M, D> {
     pub(crate) artifacts: TestArtifacts,
     pub(crate) clock: TestClock,
     pub(crate) github: TestGitHub,
+    pub(crate) switch: TestSwitch,
     pub(crate) settings: Settings,
 }
 
@@ -617,6 +658,7 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
                 tick: Cell::new(DurationMs::ZERO),
             },
             github: TestGitHub::default(),
+            switch: TestSwitch::default(),
             settings: settings(),
         }
     }
@@ -625,7 +667,17 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
     /// it reads everything from the storage.
     pub(crate) fn orchestrator(
         &self,
-    ) -> Orchestrator<'_, FlakyStore, M, TestSandbox, D, TestArtifacts, TestClock, TestGitHub> {
+    ) -> Orchestrator<
+        '_,
+        FlakyStore,
+        M,
+        TestSandbox,
+        D,
+        TestArtifacts,
+        TestClock,
+        TestGitHub,
+        TestSwitch,
+    > {
         Orchestrator::new(
             Ports {
                 store: &self.store,
@@ -635,6 +687,7 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
                 artifacts: &self.artifacts,
                 clock: &self.clock,
                 github: &self.github,
+                switch: &self.switch,
             },
             &self.settings,
         )
@@ -651,15 +704,13 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
             EventId::new("delivery-1"),
             intent,
             run_start(config),
-            KillSwitch::Off,
         ))
         .expect("the run should start")
     }
 
     /// One wake, as the alarm runs it.
     pub(crate) fn wake(&self) -> Report {
-        pollster::block_on(self.orchestrator().wake(KillSwitch::Off))
-            .expect("the wake should store")
+        pollster::block_on(self.orchestrator().wake()).expect("the wake should store")
     }
 
     /// Wakes the run at each alarm, moving the clock to it, until no alarm is set. Returns the

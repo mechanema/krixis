@@ -5,7 +5,7 @@
 //!
 //! The run's Durable Object (ADR-0001) and the local runner (issue #23) share this loop. It holds no
 //! I/O of its own: each side brings the ports of [`Ports`] — storage, model client, sandbox, decider,
-//! artifact store, clock and GitHub — and the crate depends on no `worker` crate.
+//! artifact store, clock, GitHub and the kill switch — and the crate depends on no `worker` crate.
 //!
 //! # The loop
 //!
@@ -22,8 +22,19 @@
 //!    an event, through steps 1 to 3.
 //!
 //! The events that the loop makes itself carry a deterministic id: `command-<id>-<attempt>` for the
-//! outcome of one attempt of a command, `timer-<timer>-<due>` for a timer row. An outcome that comes
-//! twice is dropped like any other event.
+//! outcome of one attempt of a command, `timer-<timer>-<due>` for a timer row, and
+//! `held-<id>-<attempt>-<now>` for an attempt held by the kill switch. An outcome that comes twice
+//! is dropped like any other event.
+//!
+//! # The kill switch
+//!
+//! The loop reads the switch through [`Ports::switch`] when an event arrives and at the start of
+//! each wake, and passes it to the state machine, which holds a `CallModel`, `CallDecider` or
+//! `WriteGitHub` while it is on (issue #16). It reads it again just before it runs the attempt of
+//! one of these commands: when the switch is on then, the attempt does not run, and the loop
+//! applies `CommandHeld`, which holds the command and suspends the run. The attempt then has no
+//! started marker, took no slot of the daily write cap and minted no token. A switch that cannot
+//! be read counts as on.
 //!
 //! # Timers and the alarm
 //!
@@ -131,8 +142,8 @@ pub use intent::{Intent, IntentBase, IntentIssue, IntentOverride, IntentReposito
 pub use orchestrator::{Orchestrator, Ports, Report};
 pub use policy::{Checked, RunPolicy};
 pub use ports::{
-    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, Sandbox, SandboxError,
-    Stored, WorkspaceOrigin,
+    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, FixedSwitch,
+    KillSwitchSource, Sandbox, SandboxError, Stored, SwitchError, WorkspaceOrigin,
 };
 pub use settings::{
     DEFAULT_DAILY_WRITE_CAP, GitHubWriteSettings, HardGateCommands, Rubrics, SandboxSettings,

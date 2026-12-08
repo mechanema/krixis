@@ -34,7 +34,7 @@ krixis-sandbox-client = { path = "../krixis-sandbox-client" }
 # Reads the deliveries of the queue consumer, and writes the answers.
 serde = { version = "1.0.229", features = ["derive"] }
 # Reads the settings of the loop, and encodes the stored rows.
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # Derives the error type of the model port.
 thiserror = "2.0.21"
 # The code that `#[durable_object]` generates names the `wasm_bindgen` crate: the version that

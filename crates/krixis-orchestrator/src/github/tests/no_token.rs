@@ -29,7 +29,7 @@ use crate::github::apply::tests::git_patch;
 use crate::github::token::tests::TOKEN;
 use crate::github::{GitHubClient, ManagedGuard, MemoryCap, Repository};
 use crate::orchestrator::{Orchestrator, Ports};
-use crate::ports::{ArchiveStream, Sandbox, SandboxError, WorkspaceOrigin};
+use crate::ports::{ArchiveStream, FixedSwitch, Sandbox, SandboxError, WorkspaceOrigin};
 use crate::settings::GitHubWriteSettings;
 use crate::store::RunStore as _;
 use crate::tests::harness::{
@@ -190,6 +190,7 @@ fn no_github_credential_reaches_the_sandbox_the_logs_the_artifacts_or_the_state(
             artifacts: &harness.artifacts,
             clock: &harness.clock,
             github: &client,
+            switch: &FixedSwitch(KillSwitch::Off),
         },
         &harness.settings,
     );
@@ -210,7 +211,6 @@ fn no_github_credential_reaches_the_sandbox_the_logs_the_artifacts_or_the_state(
                 github_writes: true,
                 ..config()
             }),
-            KillSwitch::Off,
         ))
         .expect("the run should start");
         for _ in 0..200 {
@@ -220,8 +220,7 @@ fn no_github_credential_reaches_the_sandbox_the_logs_the_artifacts_or_the_state(
             if due > harness.clock_now() {
                 harness.clock.set(due);
             }
-            let report = pollster::block_on(orchestrator.wake(KillSwitch::Off))
-                .expect("the wake should store");
+            let report = pollster::block_on(orchestrator.wake()).expect("the wake should store");
             assert!(report.failures.is_empty(), "{:?}", report.failures);
         }
         harness.snapshot().run.map(|run| run.phase())

@@ -32,6 +32,10 @@ pub struct Input {
 }
 
 /// The global kill switch (section 10).
+///
+/// One Workers KV namespace holds it, bound as [`KillSwitch::BINDING`] by `krixis-ingress` and by
+/// `krixis-worker`, under the key [`KillSwitch::KEY`]. Both read it with
+/// [`KillSwitch::from_stored`], so one rule decides for the ingress and for every run (issue #16).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KillSwitch {
@@ -40,6 +44,28 @@ pub enum KillSwitch {
     Off,
     /// Runs hold their next model, Decision Model or GitHub call, and new runs do not start.
     On,
+}
+
+impl KillSwitch {
+    /// The binding of the KV namespace that holds the switch, in both Workers.
+    pub const BINDING: &'static str = "KILL_SWITCH";
+    /// The key of the switch in its namespace.
+    pub const KEY: &'static str = "state";
+    /// The only stored value that turns the switch off.
+    pub const OFF: &'static str = "off";
+    /// The alert that a Worker logs when it cannot read the switch, and holds every call instead.
+    pub const UNREADABLE_ALERT: &'static str = "krixis.kill_switch.unreadable";
+
+    /// The switch, from the value stored under [`KillSwitch::KEY`]. It fails closed: only
+    /// [`KillSwitch::OFF`], exactly, turns it off. A missing key, an empty value or any other text
+    /// turns it on. A reader that cannot read the namespace treats the switch as on too.
+    #[must_use]
+    pub fn from_stored(value: Option<&str>) -> Self {
+        match value {
+            Some(Self::OFF) => Self::Off,
+            _ => Self::On,
+        }
+    }
 }
 
 /// Upper bounds of the cost of the next calls.
@@ -122,6 +148,19 @@ pub enum Event {
         /// The timer.
         timer: Timer,
     },
+    /// The run's Durable Object read the kill switch on just before it ran the attempt of a sent
+    /// `CallModel`, `CallDecider` or `WriteGitHub`, and did not run it (issue #16). The run holds
+    /// the command, as if the switch had been on when it sent it.
+    CommandHeld {
+        /// The command that the Durable Object did not run.
+        command: CommandId,
+    },
+    /// The stuck-run detector reports the run (issue #16). The run escalates when it is not
+    /// terminal and its earliest timer is overdue by more than [`Run::STUCK_AFTER`]: the run's
+    /// Durable Object has the last word. Otherwise, the event changes nothing.
+    ///
+    /// [`Run::STUCK_AFTER`]: super::Run::STUCK_AFTER
+    StuckReported,
 }
 
 impl Event {
@@ -138,6 +177,8 @@ impl Event {
             Self::WriteDone { .. } => EventKind::WriteDone,
             Self::CommandFailed { .. } => EventKind::CommandFailed,
             Self::TimerFired { .. } => EventKind::TimerFired,
+            Self::CommandHeld { .. } => EventKind::CommandHeld,
+            Self::StuckReported => EventKind::StuckReported,
         }
     }
 }
@@ -164,6 +205,10 @@ pub enum EventKind {
     CommandFailed,
     /// [`Event::TimerFired`].
     TimerFired,
+    /// [`Event::CommandHeld`].
+    CommandHeld,
+    /// [`Event::StuckReported`].
+    StuckReported,
 }
 
 /// What a run needs to start.
@@ -240,4 +285,31 @@ pub struct PatchInfo {
     /// it with `krixis-policy` when the patch arrives, and the run reads it after the sandbox
     /// gates.
     pub final_diff: HardGateOutcome,
+}
+
+#[cfg(test)]
+mod tests {
+    use similar_asserts::assert_eq;
+
+    use super::KillSwitch;
+
+    #[test]
+    fn only_the_exact_value_off_turns_the_kill_switch_off() {
+        assert_eq!(KillSwitch::from_stored(Some("off")), KillSwitch::Off);
+        for value in [
+            None,
+            Some(""),
+            Some("on"),
+            Some("OFF"),
+            Some(" off"),
+            Some("off\n"),
+            Some("false"),
+        ] {
+            assert_eq!(
+                KillSwitch::from_stored(value),
+                KillSwitch::On,
+                "{value:?} should keep the switch on"
+            );
+        }
+    }
 }

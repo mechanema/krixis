@@ -224,8 +224,9 @@ impl GitHubWriter for GitHubPort {
     }
 }
 
-/// The client of the App that `env` configures, behind the check point of `writes`.
-fn client(env: &Env, writes: &GitHubWriteSettings) -> Result<Client, String> {
+/// The App that `env` configures: its settings, and the signer of its JWT. The error names what is
+/// missing, never the key.
+pub(crate) fn app(env: &Env) -> Result<(GitHubSettings, WebCryptoSigner), String> {
     let var = |name: &str| {
         env.var(name)
             .map(|value| value.to_string())
@@ -239,11 +240,12 @@ fn client(env: &Env, writes: &GitHubWriteSettings) -> Result<Client, String> {
         .to_string();
     // The error names the format, never the key.
     let key = pkcs8_der(&pem).map_err(|error| format!("{PRIVATE_KEY_SECRET}: {error}"))?;
+    Ok((settings, WebCryptoSigner::new(key)))
+}
+
+/// The client of the App that `env` configures, behind the check point of `writes`.
+fn client(env: &Env, writes: &GitHubWriteSettings) -> Result<Client, String> {
+    let (settings, signer) = app(env)?;
     let guard = ManagedGuard::new(writes.clone(), settings.clone(), DurableCap::from_env(env));
-    Ok(GitHubClient::new(
-        FetchHttp,
-        WebCryptoSigner::new(key),
-        guard,
-        settings,
-    ))
+    Ok(GitHubClient::new(FetchHttp, signer, guard, settings))
 }

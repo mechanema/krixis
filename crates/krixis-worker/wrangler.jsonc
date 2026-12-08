@@ -18,9 +18,14 @@
   // No routes and no custom domain either.
   "workers_dev": false,
   "preview_urls": false,
+  // Workers Logs indexes the fields of each JSON line: the alerts of the factory are the lines with an `alert` field
+  // (krixis.write_cap.reached, krixis.kill_switch.unreadable, krixis.run.stuck, krixis.audit.*), see
+  // docs/specification.md, "Operations".
+  "observability": {
+    "enabled": true
+  },
   // KRIXIS_DEV_ROUTES turns on POST /dev/runs/<run_id>/sandbox/smoke and POST /dev/runs/<run_id>/events: see
-  // src/lib.rs. KRIXIS_KILL_SWITCH: "off" lets runs call; any other value, or none, holds every model, Decision
-  // Model and GitHub call (issue #16 decides where the switch lives).
+  // src/lib.rs.
   //
   // Not set here, see src/run.rs: AI_GATEWAY_ACCOUNT_ID and AI_GATEWAY_ID (variables), KRIXIS_RUN_SETTINGS (the
   // settings of the loop, as JSON text), and AI_GATEWAY_TOKEN, a secret: `wrangler secret put AI_GATEWAY_TOKEN`, or
@@ -32,13 +37,31 @@
   // every GitHub write fails. The managed repositories and the daily write cap are in KRIXIS_RUN_SETTINGS, under
   // `github`: without them, every GitHub write is denied (issue #14).
   "vars": {
-    "KRIXIS_DEV_ROUTES": "enabled",
-    "KRIXIS_KILL_SWITCH": "off"
+    "KRIXIS_DEV_ROUTES": "enabled"
   },
+  // The global kill switch (issue #16): the key `state` of this namespace, which krixis-ingress binds too. Only the
+  // value `off` lets runs call; a missing key, any other value or a failed read holds every model, Decision Model and
+  // GitHub call (src/switch.rs). No `id` here: `wrangler dev` simulates the namespace, empty, so put the key once with
+  // `npx wrangler@4.170.0 kv key put state off --binding KILL_SWITCH --local`. A deployment sets the `id` of the one
+  // namespace in both Workers: without it, automatic provisioning creates one namespace per Worker, two switches. The
+  // keys were checked against the configuration schemas of wrangler 4.169.1 and 4.171.1, identical for
+  // `kv_namespaces`, `observability` and `triggers`.
+  "kv_namespaces": [
+    {
+      "binding": "KILL_SWITCH"
+    }
+  ],
   // The names of the secrets that the Worker reads, never their values: `wrangler dev` warns when one is missing, and
   // `wrangler deploy` fails.
   "secrets": {
     "required": ["AI_GATEWAY_TOKEN", "GITHUB_APP_PRIVATE_KEY"]
+  },
+  // The cron jobs of issue #16, in UTC, told apart by the expression that fired (src/cron.rs): the stuck-run detector
+  // every 15 minutes, and the write audit job at minute 7 of each hour. They must equal STUCK_RUNS_CRON and
+  // AUDIT_CRON of src/cron.rs: a test checks them. Local development runs no cron: under `npx wrangler@4.170.0 dev`,
+  // a request to /cdn-cgi/local/scheduled?cron=<expression, spaces as +> runs one ("Cron Triggers", 2026-12-08).
+  "triggers": {
+    "crons": ["*/15 * * * *", "7 * * * *"]
   },
   // The consumer of the intake queue, which only krixis-ingress writes (issue #20): see src/intake.rs. The keys were
   // checked against the configuration schema of wrangler 4.170.0 and "Configure Queues" on 2026-12-04. Each message

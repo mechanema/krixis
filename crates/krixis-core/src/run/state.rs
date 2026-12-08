@@ -158,6 +158,9 @@ pub enum EscalationReason {
     Duration,
     /// The retries of a failed command ran out.
     CommandRetries,
+    /// The stuck-run detector reported the run, and its earliest timer was overdue by more than
+    /// [`Run::STUCK_AFTER`]: its alarm stopped moving it (issue #16).
+    Stuck,
 }
 
 /// Why a run ended in `Closed`.
@@ -268,6 +271,17 @@ pub struct Run {
 }
 
 impl Run {
+    /// How late the earliest timer of a run that is not terminal may be before the run counts as
+    /// stuck: 30 minutes (issue #16).
+    ///
+    /// Every run that is not terminal has a timer: `Duration` in an active state, the clarification
+    /// deadline in `AwaitingHuman`, the kill switch check in `Suspended`. A healthy run fires it
+    /// within the delays of its alarm: an alarm can be up to a minute late, a failing alarm handler
+    /// is retried 6 times from 2 seconds, a wake that fails sets the next alarm 30 seconds later,
+    /// and a wake ends within the 15 minutes of wall time of an alarm handler, so a timer that
+    /// falls due during a wake fires at the next one. 30 minutes clears all of them together.
+    pub const STUCK_AFTER: DurationMs = DurationMs(30 * 60 * 1_000);
+
     /// A new run, before it enters `Triage`.
     pub(crate) fn new(start: &Start) -> Self {
         Self {
@@ -398,5 +412,26 @@ impl Run {
     #[must_use]
     pub const fn timer(&self, timer: Timer) -> Option<Timestamp> {
         self.timers.get(timer)
+    }
+
+    /// The earliest due time of the timers that are set, if any.
+    #[must_use]
+    pub fn earliest_timer(&self) -> Option<Timestamp> {
+        Timer::ALL
+            .into_iter()
+            .filter_map(|timer| self.timers.get(timer))
+            .min()
+    }
+
+    /// Whether the run is stuck at `now`: it is not terminal, and its earliest timer is overdue by
+    /// more than [`Run::STUCK_AFTER`], or it has no timer at all, which no state of the machine
+    /// leaves.
+    #[must_use]
+    pub fn is_stuck(&self, now: Timestamp) -> bool {
+        if self.phase.is_terminal() {
+            return false;
+        }
+        self.earliest_timer()
+            .is_none_or(|due| now.saturating_since(due) > Self::STUCK_AFTER)
     }
 }
