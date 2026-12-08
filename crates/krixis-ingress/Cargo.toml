@@ -12,5 +12,47 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+# cdylib: the Wasm module that worker-build wraps for wrangler. rlib: the native checks and tests.
+crate-type = ["cdylib", "rlib"]
+
+# The ingress holds the webhook secret, the lists and the key of the role lookup App, nothing else
+# (docs/specification.md, "Who Holds Which Credential"): it depends on no crate of the run loop.
+[dependencies]
+# The base64url of the JWT of the role lookup App, and the body of the PEM block of its private key. The version that
+# krixis-orchestrator pins, without the SIMD engines and their unsafe code.
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+# The HMAC-SHA256 of each delivery, compared in constant time: `Mac::verify_slice` of digest 0.11, the version that
+# sha2 0.11.3 pins. Pure Rust, so the native tests check the same code that the Worker runs.
+hmac = "0.13.0"
+# The message of the intake queue, the run id and the login types.
+krixis-core = { path = "../krixis-core" }
+# Reads the webhook payloads, the settings and the replies of GitHub.
+serde = { version = "1.0.229", features = ["derive"] }
+# The JSON of the payloads, of the settings and of the queue message.
+serde_json = "1.0.154"
+# HMAC-SHA256 of the signature, and the digest of the run id. The version that krixis-decider pins.
+sha2 = { version = "0.11.3", default-features = false }
+# Derives the error types.
+thiserror = "2.0.21"
+# The Web Crypto API that signs the JWT of the role lookup App: `crypto.subtle` on the global scope, its key import and
+# its RSASSA-PKCS1-v1_5 signature. The version that workers-rs v0.9.0 requires, with the features it leaves out, as
+# krixis-worker does.
+web-sys = { version = "0.3.107", features = [
+  "Crypto",
+  "CryptoKey",
+  "SubtleCrypto",
+  "WorkerGlobalScope",
+] }
+# workers-rs v0.9.0, the version of krixis-worker. `queue`: the producer binding of the intake queue (`Env::queue`).
+worker = { version = "0.9.0", features = ["queue"] }
+
+[dev-dependencies]
+# Runs the futures of the ingress in tests, without an async runtime: every fake answers at once. The version that
+# krixis-orchestrator pins.
+pollster = "1.0.3"
+# Assertions that print a readable diff.
+similar-asserts = "2.0.0"
+
 [lints]
 workspace = true

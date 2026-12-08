@@ -10,6 +10,8 @@ already know the basics from the [tutorial](../tutorials/getting-started.md).
   no Cloudflare and no network
 - [Set up the GitHub App and the fork](set-up-github-app-and-fork.md): the deployment checklist of the factory's GitHub
   App, its private key, its forks and the rulesets that require a human approval
+- [Set up the ingress and the intake queue](set-up-the-ingress-and-the-intake-queue.md): the deployment checklist of
+  the `krixis-ingress` Worker, its role lookup App, its webhook and the queue that starts each run
 
 ## What's a How-to Guide?
 

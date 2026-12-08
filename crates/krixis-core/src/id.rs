@@ -22,8 +22,9 @@ pub enum IdError {
 
 /// The identifier of a run. It names the run's Durable Object.
 ///
-/// A run id starts with `krixis-` and uses only `[a-z0-9-]`, so it is safe in R2 keys. How it is
-/// derived from the trigger is open (issue #20).
+/// A run id starts with `krixis-` and uses only `[a-z0-9-]`, so it is safe in R2 keys.
+/// `krixis-ingress` derives the run id of a label trigger from a digest of the repository, the issue
+/// and the delivery id (issue #20); schedules and commands have none yet.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct RunId(String);

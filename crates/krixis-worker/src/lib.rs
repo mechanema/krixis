@@ -4,7 +4,9 @@
 //! Queue consumer and run Durable Object of Krixis.
 //!
 //! The run Durable Object runs the loop of `krixis-orchestrator`: see [`run`]. It is not a public
-//! endpoint: events reach it from the queue consumer (issue #20). The `fetch` handler serves two
+//! endpoint: events reach it from the queue consumer of [`intake`] (issue #20), which turns each
+//! message of `krixis-ingress` into the start of a run, posted to the Durable Object named by its
+//! run id, and acknowledges or retries each message on its own. The `fetch` handler serves two
 //! development routes, and only when the `KRIXIS_DEV_ROUTES` variable is `enabled`, as in the local
 //! `wrangler.jsonc`:
 //!
@@ -26,12 +28,13 @@
 
 mod cap;
 pub mod github;
+pub mod intake;
 mod ports;
 mod run;
 mod storage;
 
 use worker::js_sys::Uint8Array;
-use worker::{Context, Env, Method, Request, RequestInit, Response, Result, event};
+use worker::{Context, Env, MessageBatch, Method, Request, RequestInit, Response, Result, event};
 
 /// The binding of the run Durable Object namespace.
 const RUN_BINDING: &str = "RUN";
@@ -63,6 +66,15 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let url = format!("https://run{object_path}");
     stub.fetch_with_request(Request::new_with_init(&url, &init)?)
         .await
+}
+
+/// The consumer of the intake queue. The batch is read as raw messages, one by one: the type
+/// parameter is never used to decode it, so a malformed message cannot fail the batch.
+#[event(queue)]
+async fn queue(batch: MessageBatch<String>, env: Env, _ctx: Context) -> Result<()> {
+    intake::consume(&batch, &env).await;
+    // Every message is acknowledged or retried on its own: the batch never fails as a whole.
+    Ok(())
 }
 
 /// The run id and the path on its Durable Object of a development route:

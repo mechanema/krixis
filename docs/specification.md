@@ -1273,16 +1273,16 @@ Every artifact records the time and identifiers that the Durable Object passed i
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `run_id`                           | The run identifier ([#20]).                                                                                                     |
 | `source`                           | `label`, `schedule` or `command`.                                                                                               |
-| `delivery_id`                      | The `X-GitHub-Delivery` header of the triggering delivery, for a label ([#20]).                                                 |
+| `delivery_id`                      | The `X-GitHub-Delivery` header of the triggering delivery, in lowercase, for a label ([#20]).                                  |
 | `repository`                       | Owner and name. It must be in `managed_repositories` ([ADR-0003]).                                                              |
 | `issue`                            | Number, title and body. Title and body are untrusted.                                                                           |
 | `requester`                        | Login of the sender of the label event ([ADR-0003]).                                                                            |
-| `authorized_by`                    | The rule that allowed the sender: static allow-list or repository role ([ADR-0003]).                                            |
-| `base`                             | `branch`, the default branch, and `commit`, the target commit as 40 lowercase hexadecimal digits. Either may be missing ([#7]). |
-| `allowed_paths`, `forbidden_paths` | Scope of the change ([#10], [#11]).                                                                                             |
+| `authorized_by`                    | The rule that allowed the sender: `allow_list`, or `repository_role` with its `role` ([ADR-0003], [#20]).                       |
+| `base`                             | `branch`, the default branch from the trigger payload, and `commit`, the target commit as 40 lowercase hexadecimal digits. Either may be missing ([#7], [#20]). |
+| `allowed_paths`, `forbidden_paths` | Scope of the change, from the queue consumer settings ([#10], [#11], [#20]).                                                     |
 | `overrides`                        | Entries of the built-in forbidden list that a maintainer lifted for one path each, in this run, with who and when ([#11]).      |
-| `limits`                           | Budget, maximum duration, plan attempts, remediation rounds ([#19]).                                                            |
-| `received_at`                      | When the ingress accepted the trigger.                                                                                          |
+| `limits`                           | Budget, maximum duration, plan attempts, remediation rounds, from the queue consumer settings ([#19], [#20]).                  |
+| `received_at`                      | When the ingress accepted the trigger, in milliseconds since the Unix epoch.                                                     |
 
 ### `plan.json`
 

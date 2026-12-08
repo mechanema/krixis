@@ -1,0 +1,50 @@
+// SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+//
+// Local development only: run `npx wrangler@4.170.0 dev` in this directory. Checked against the configuration schema
+// of wrangler 4.170.0, the version that website/package.json pins, and against "Configure Queues" and "Environment
+// variables" on 2026-12-04. Do not deploy from it: the deployment checklist is
+// docs/how-to/set-up-the-ingress-and-the-intake-queue.md.
+{
+  "name": "krixis-ingress",
+  // worker-build writes the JavaScript shim and the Wasm module to ./build.
+  "main": "build/index.js",
+  // The latest date that the workerd runtime of the pinned wrangler supports (1.20261129.1), as krixis-worker.
+  "compatibility_date": "2026-11-29",
+  "build": {
+    "command": "cargo install --quiet --locked worker-build@0.9.0 && worker-build --release"
+  },
+  // GitHub must reach POST /github/webhook, the only route: each deployment gives the ingress its public URL, a Custom
+  // Domain or its workers.dev URL. No preview URL, set explicitly. Every other Worker of Krixis stays private.
+  "workers_dev": false,
+  "preview_urls": false,
+  // Workers Logs indexes the JSON line that each delivery logs: its outcome, its status and its reason.
+  "observability": {
+    "enabled": true
+  },
+  // KRIXIS_KILL_SWITCH: "off" lets triggers in; any other value, or none, drops every delivery (issue #16 decides
+  // where the switch lives). KRIXIS_INGRESS_SETTINGS: the lists, as JSON text, as krixis-worker reads
+  // KRIXIS_RUN_SETTINGS (see src/settings.rs). Locally, no repository is managed, so every trigger is dropped:
+  // `managed_repositories` must equal the list of krixis-worker. A variable holds 5 KB at most.
+  //
+  // Not set here: ROLE_LOOKUP_APP_CLIENT_ID, the client ID of the role lookup App, a variable of each deployment.
+  "vars": {
+    "KRIXIS_KILL_SWITCH": "off",
+    "KRIXIS_INGRESS_SETTINGS": "{\"managed_repositories\": [], \"allow_list\": [], \"maintainers\": [], \"factory_logins\": [\"krixis-factory[bot]\"]}"
+  },
+  // The names of the secrets that the Worker reads, never their values: `wrangler dev` warns when one is missing, and
+  // `wrangler deploy` fails. Locally, put them in `.dev.vars`. The ingress holds no LLM key, no Decision Model key,
+  // and never the key of the factory's GitHub App.
+  "secrets": {
+    "required": ["GITHUB_WEBHOOK_SECRET", "ROLE_LOOKUP_APP_PRIVATE_KEY"]
+  },
+  // The producer side of the intake queue: only the ingress writes to it. krixis-worker consumes it.
+  "queues": {
+    "producers": [
+      {
+        "binding": "INTAKE",
+        "queue": "krixis-intake"
+      }
+    ]
+  }
+}

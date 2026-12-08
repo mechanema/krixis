@@ -48,8 +48,16 @@ web-sys = { version = "0.3.107", features = [
   "SubtleCrypto",
   "WorkerGlobalScope",
 ] }
-# workers-rs v0.9.0: the version that docs/roadmap.md and ADR-0002 checked for `Container`.
-worker = "0.9.0"
+# workers-rs v0.9.0: the version that docs/roadmap.md and ADR-0002 checked for `Container`. `queue`: the consumer of
+# the intake queue (`#[event(queue)]`, `MessageBatch`, `QueueRetryOptions`), issue #20.
+worker = { version = "0.9.0", features = ["queue"] }
+
+[dev-dependencies]
+# Runs the futures of the queue consumer in tests, without an async runtime: every fake answers at once. The version
+# that krixis-orchestrator pins.
+pollster = "1.0.3"
+# Assertions that print a readable diff.
+similar-asserts = "2.0.0"
 
 [lints]
 workspace = true

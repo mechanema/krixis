@@ -40,6 +40,29 @@
   "secrets": {
     "required": ["AI_GATEWAY_TOKEN", "GITHUB_APP_PRIVATE_KEY"]
   },
+  // The consumer of the intake queue, which only krixis-ingress writes (issue #20): see src/intake.rs. The keys were
+  // checked against the configuration schema of wrangler 4.170.0 and "Configure Queues" on 2026-12-04. Each message
+  // is acknowledged or retried on its own, with a delay that doubles from `retry_delay` up to 15 minutes; after
+  // `max_retries` retries, Queues moves it to `dead_letter_queue`, and creates that queue on deploy if it does not
+  // exist. `max_retries` and `retry_delay` must equal MAX_RETRIES and BASE_DELAY_S of src/intake.rs: a test checks
+  // them. `max_batch_timeout` 0 hands each message over as soon as Queues delivers it, so a run starts without
+  // waiting for a batch to fill.
+  //
+  // Not set here, see src/intake.rs and docs/how-to/set-up-the-ingress-and-the-intake-queue.md: KRIXIS_INTAKE_SETTINGS
+  // (variable, JSON text), the RunConfig of a run and the scope of each managed repository. Without it, every message
+  // is retried, then lands in the dead-letter queue.
+  "queues": {
+    "consumers": [
+      {
+        "queue": "krixis-intake",
+        "max_batch_size": 10,
+        "max_batch_timeout": 0,
+        "max_retries": 8,
+        "retry_delay": 15,
+        "dead_letter_queue": "krixis-intake-dlq"
+      }
+    ]
+  },
   // The run artifacts, under runs/<run_id>/. `wrangler dev` simulates the bucket locally.
   "r2_buckets": [
     {

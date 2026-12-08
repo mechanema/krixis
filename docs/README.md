@@ -33,6 +33,8 @@ Task-oriented guides for specific goals.
   with no Cloudflare and no network
 - [Set up the GitHub App and the fork](how-to/set-up-github-app-and-fork.md): the deployment checklist of the factory's
   GitHub App, its private key, its forks and the rulesets that require a human approval
+- [Set up the ingress and the intake queue](how-to/set-up-the-ingress-and-the-intake-queue.md): the deployment
+  checklist of the `krixis-ingress` Worker, its role lookup App, its webhook and the queue that starts each run
 
 ## Reference
 
