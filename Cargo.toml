@@ -21,7 +21,7 @@ members = [
 [workspace.package]
 # The one version of the repository. Bumped by release-please through the `extra-files` of
 # .github/release-please-config.json: keep it equal to .release-please-manifest.json.
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.91"
 authors = ["Nicolas Lamirault <nicolas.lamirault@gmail.com>"]
