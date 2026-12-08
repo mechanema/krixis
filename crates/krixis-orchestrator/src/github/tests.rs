@@ -5,6 +5,7 @@
 //! before a pull request, and the token kept out of every output.
 
 use alloc::borrow::ToOwned;
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -21,11 +22,13 @@ use similar_asserts::assert_eq;
 use super::jwt::{SignError, Signer};
 use super::token::tests::{TOKEN, reply as token_reply};
 use super::{
-    API_URL, GitHubClient, GitHubError, GitHubHttp, GitHubSettings, GuardedWrite, IssueComment,
-    ManagedGuard, MemoryCap, Method, NoWritesYet, Repository, WRITES_OFF, WriteDenied, WriteGuard,
-    WriteKind, WriteRequest, Written,
+    API_URL, ArchiveLink, DownloadReply, GitHubClient, GitHubError, GitHubHttp, GitHubSettings,
+    GuardedRead, GuardedWrite, IssueComment, ManagedGuard, MemoryCap, Method, NoWritesYet,
+    PullRequestText, Push, ReadRequest, RedirectReply, Repository, RunBase, WRITES_OFF,
+    WriteDenied, WriteGuard, WriteKind, WriteRequest, Written,
 };
 use crate::gateway::{HttpError, HttpReply};
+use crate::ports::{ArchiveError, ArchiveStream};
 use crate::settings::GitHubWriteSettings;
 
 /// 2026-12-03T00:00:00Z, in milliseconds.
@@ -58,6 +61,41 @@ struct FakeGitHub {
     received: RefCell<Vec<Received>>,
     comments_path: Option<String>,
     comments: RefCell<Vec<Value>>,
+    /// The redirects of `get_redirect`: the path, the status and the `Location`.
+    redirects: Vec<(String, u16, Option<String>)>,
+    /// The archives of `download`: the URL of the link, the status and the bytes.
+    downloads: Vec<(String, u16, Vec<u8>)>,
+    /// Whether a download gets no reply, with an error that quotes the link.
+    download_unreachable: bool,
+    /// The Git Data API of the fork, and the pull requests of the managed repository.
+    git: Option<RefCell<push::FakeGit>>,
+    /// The installations whose token request answers a token with the permissions it asks for,
+    /// and the repository of each one.
+    tokens: alloc::collections::BTreeMap<u64, String>,
+}
+
+/// The path that [`FakeGitHub`] records for a download: the link is never a path of the API.
+const DOWNLOAD: &str = "<download>";
+
+/// The archive of [`FakeGitHub`]: its bytes, in chunks of 5.
+#[derive(Debug)]
+struct FakeArchive(VecDeque<Vec<u8>>);
+
+impl ArchiveStream for FakeArchive {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ArchiveError> {
+        Ok(self.0.pop_front())
+    }
+}
+
+/// Reads `archive` to its end.
+fn read_all(mut archive: impl ArchiveStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) =
+        pollster::block_on(archive.next_chunk()).expect("the archive should read")
+    {
+        bytes.extend(chunk);
+    }
+    bytes
 }
 
 impl FakeGitHub {
@@ -122,6 +160,28 @@ impl FakeGitHub {
         }
     }
 
+    /// A token with the permissions that the request asks for, and `metadata: read`, for an
+    /// installation of [`FakeGitHub::tokens`].
+    fn on_tokens(&self, method: Method, path: &str, body: Option<&Value>) -> Option<HttpReply> {
+        let id: u64 = path
+            .strip_prefix("/app/installations/")?
+            .strip_suffix("/access_tokens")?
+            .parse()
+            .ok()?;
+        let repository = self.tokens.get(&id)?;
+        if method != Method::Post {
+            return None;
+        }
+        let mut permissions = body?["permissions"].clone();
+        permissions["metadata"] = json!("read");
+        Some(HttpReply {
+            status: 201,
+            body: token_reply(repository, &permissions)
+                .to_string()
+                .into_bytes(),
+        })
+    }
+
     fn on(mut self, method: Method, path: &str, status: u16, body: &Value) -> Self {
         self.routes.push((
             method,
@@ -140,6 +200,68 @@ impl FakeGitHub {
 }
 
 impl GitHubHttp for &FakeGitHub {
+    type Download = FakeArchive;
+
+    async fn get_redirect(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<RedirectReply, HttpError> {
+        let path = url
+            .strip_prefix(API_URL)
+            .ok_or_else(|| HttpError(format!("not the GitHub API: {url}")))?
+            .to_owned();
+        self.received.borrow_mut().push(Received {
+            method: Method::Get,
+            path: path.clone(),
+            headers: owned(headers),
+            body: None,
+        });
+        Ok(self
+            .redirects
+            .iter()
+            .find(|(route, _, _)| *route == path)
+            .map_or_else(
+                || RedirectReply {
+                    status: 404,
+                    location: None,
+                    body: br#"{"message":"Not Found"}"#.to_vec(),
+                },
+                |(_, status, location)| RedirectReply {
+                    status: *status,
+                    location: location.clone().map(ArchiveLink::new),
+                    body: Vec::new(),
+                },
+            ))
+    }
+
+    async fn download(
+        &self,
+        link: &ArchiveLink,
+        headers: &[(&str, &str)],
+    ) -> Result<DownloadReply<Self::Download>, HttpError> {
+        self.received.borrow_mut().push(Received {
+            method: Method::Get,
+            path: DOWNLOAD.to_owned(),
+            headers: owned(headers),
+            body: None,
+        });
+        if self.download_unreachable {
+            return Err(HttpError(format!("connection reset by {}", link.url())));
+        }
+        let (status, bytes) = self
+            .downloads
+            .iter()
+            .find(|(url, _, _)| url == link.url())
+            .map_or((404, Vec::new()), |(_, status, bytes)| {
+                (*status, bytes.clone())
+            });
+        Ok(DownloadReply {
+            status,
+            body: FakeArchive(bytes.chunks(5).map(<[u8]>::to_vec).collect()),
+        })
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -156,13 +278,18 @@ impl GitHubHttp for &FakeGitHub {
         self.received.borrow_mut().push(Received {
             method,
             path: path.clone(),
-            headers: headers
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
+            headers: owned(headers),
             body: body.clone(),
         });
         if let Some(reply) = self.on_comments(method, &path, body.as_ref()) {
+            return Ok(reply);
+        }
+        if let Some(git) = &self.git
+            && let Some(reply) = git.borrow_mut().handle(method, &path, body.as_ref())
+        {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.on_tokens(method, &path, body.as_ref()) {
             return Ok(reply);
         }
         Ok(self
@@ -177,6 +304,14 @@ impl GitHubHttp for &FakeGitHub {
                 |(_, _, reply)| reply.clone(),
             ))
     }
+}
+
+/// The headers of a request, owned.
+fn owned(headers: &[(&str, &str)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect()
 }
 
 /// Signs with a fixed signature, and counts its calls.
@@ -197,6 +332,7 @@ impl Signer for &FakeSigner {
 #[derive(Debug, Default)]
 struct AllowAll {
     seen: RefCell<Vec<(WriteKind, String, String, u64)>>,
+    reads: RefCell<Vec<String>>,
 }
 
 impl WriteGuard for &AllowAll {
@@ -207,6 +343,11 @@ impl WriteGuard for &AllowAll {
             write.target.full_name(),
             write.key.0,
         ));
+        Ok(())
+    }
+
+    async fn authorize_read(&self, read: &GuardedRead<'_>) -> Result<(), WriteDenied> {
+        self.reads.borrow_mut().push(read.managed.full_name());
         Ok(())
     }
 }
@@ -255,6 +396,14 @@ fn write_with_key<G: WriteGuard>(
 ) -> Result<Written, GitHubError> {
     let managed = managed();
     let run_id = run_id();
+    let base = RunBase {
+        branch: "main".to_owned(),
+        commit: BASE_COMMIT.to_owned(),
+    };
+    let text = PullRequestText {
+        title: "Krixis: change of run krixis-42".to_owned(),
+        body: "The change of the run.".to_owned(),
+    };
     pollster::block_on(client.write(
         &WriteRequest {
             run_id: &run_id,
@@ -266,10 +415,23 @@ fn write_with_key<G: WriteGuard>(
                 issue: ISSUE,
                 body: TEXT,
             }),
+            push: Some(Push {
+                patch: NEW_FILE_PATCH.as_bytes(),
+                base: &base,
+                message: "Krixis: change of run krixis-42",
+                committed_at: NOW,
+            }),
+            pull_request: Some(&text),
         },
         NOW,
     ))
 }
+
+/// A patch that adds `src/new.txt` with `hello`, as `git diff` writes it.
+const NEW_FILE_PATCH: &str = "diff --git a/src/new.txt b/src/new.txt\nnew file mode 100644\nindex \
+                              0000000000000000000000000000000000000000..\
+                              ce013625030ba8dba906f756967f9e9ca394464a\n--- /dev/null\n+++ \
+                              b/src/new.txt\n@@ -0,0 +1 @@\n+hello\n";
 
 /// The installation of the App on `repository`, and a token for it with `permissions`.
 fn with_token(github: FakeGitHub, repository: &str, id: u64, permissions: &Value) -> FakeGitHub {
@@ -586,6 +748,8 @@ fn a_comment_without_an_issue_or_a_text_is_refused_before_the_check_point() {
                 managed: &managed,
                 base: None,
                 comment,
+                push: None,
+                pull_request: None,
             },
             NOW,
         ));
@@ -600,112 +764,6 @@ fn a_comment_without_an_issue_or_a_text_is_refused_before_the_check_point() {
         cap.count(&managed, super::UtcDay::of(NOW)),
         0,
         "no slot is taken"
-    );
-}
-
-#[test]
-fn a_push_mints_a_fork_token_checks_the_fork_and_revokes_the_token() {
-    let github = github();
-    let signer = FakeSigner::default();
-    let guard = AllowAll::default();
-    let client = GitHubClient::new(&github, &signer, &guard, settings());
-
-    let error = write(&client, &GitHubWrite::PushToFork).expect_err("not built yet");
-
-    assert!(
-        matches!(
-            error,
-            GitHubError::NotBuilt {
-                kind: WriteKind::PushToFork
-            }
-        ),
-        "{error:?}"
-    );
-    assert!(error.to_string().contains("#7"));
-    assert_eq!(
-        guard.seen.borrow().as_slice(),
-        [(
-            WriteKind::PushToFork,
-            "mechanema/krixis".to_owned(),
-            "krixis-factory/krixis".to_owned(),
-            7
-        )],
-        "the check point sees the managed repository and the fork"
-    );
-    let received = github.received();
-    let calls: Vec<(Method, &str)> = received
-        .iter()
-        .map(|request| (request.method, request.path.as_str()))
-        .collect();
-    assert_eq!(
-        calls,
-        [
-            (Method::Get, "/repos/krixis-factory/krixis/installation"),
-            (Method::Post, "/app/installations/11/access_tokens"),
-            (Method::Get, "/repos/krixis-factory/krixis"),
-            (Method::Delete, "/installation/token"),
-        ]
-    );
-    assert_eq!(
-        received[1].body,
-        Some(json!({"repositories": ["krixis"], "permissions": {"contents": "write"}}))
-    );
-    let jwt = received[0].header("authorization").expect("the JWT");
-    assert!(
-        jwt.starts_with("Bearer ") && jwt.matches('.').count() == 2,
-        "{jwt}"
-    );
-    assert_eq!(received[1].header("authorization"), Some(jwt));
-    let bearer = format!("Bearer {TOKEN}");
-    assert_eq!(received[2].header("authorization"), Some(bearer.as_str()));
-    assert_eq!(received[3].header("authorization"), Some(bearer.as_str()));
-    for request in &received {
-        assert_eq!(
-            request.header("accept"),
-            Some("application/vnd.github+json")
-        );
-        assert_eq!(request.header("user-agent"), Some("krixis"));
-        assert_eq!(request.header("x-github-api-version"), Some("2026-03-10"));
-    }
-}
-
-#[test]
-fn a_pull_request_mints_a_token_on_the_managed_repository_and_checks_its_rulesets() {
-    let github = github();
-    let signer = FakeSigner::default();
-    let guard = AllowAll::default();
-    let client = GitHubClient::new(&github, &signer, &guard, settings());
-
-    let error =
-        write(&client, &GitHubWrite::OpenPullRequest { draft: false }).expect_err("not built");
-
-    assert!(
-        matches!(
-            error,
-            GitHubError::NotBuilt {
-                kind: WriteKind::OpenPullRequest
-            }
-        ),
-        "{error:?}"
-    );
-    let received = github.received();
-    let calls: Vec<(Method, &str)> = received
-        .iter()
-        .map(|request| (request.method, request.path.as_str()))
-        .collect();
-    assert_eq!(
-        calls,
-        [
-            (Method::Get, "/repos/mechanema/krixis/installation"),
-            (Method::Post, "/app/installations/22/access_tokens"),
-            (Method::Get, "/repos/mechanema/krixis/rules/branches/main"),
-            (Method::Get, "/repos/mechanema/krixis/rulesets/9"),
-            (Method::Delete, "/installation/token"),
-        ]
-    );
-    assert_eq!(
-        received[1].body,
-        Some(json!({"repositories": ["krixis"], "permissions": {"pull_requests": "write"}}))
     );
 }
 
@@ -852,6 +910,8 @@ fn a_pull_request_without_a_base_branch_is_refused_before_any_request() {
                 managed: &managed,
                 base,
                 comment: None,
+                push: None,
+                pull_request: None,
             },
             NOW,
         ));
@@ -964,3 +1024,252 @@ fn the_token_and_the_jwt_never_show_in_debug_output_errors_or_logs() {
         }
     }
 }
+
+/// The commit of the read tests.
+const BASE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+/// The link of the archive, with the kind of credential that a link of a private repository
+/// carries.
+const LINK: &str =
+    "https://codeload.example/mechanema/krixis/legacy.tar.gz/0123456?token=LINKSECRET";
+
+/// A fake GitHub for the reads: a token of the managed repository with `contents: read`, its
+/// default branch `main`, the head of `main`, and the redirect and the bytes of its tarball.
+fn reading() -> FakeGitHub {
+    let mut github = with_token(
+        FakeGitHub::default(),
+        "mechanema/krixis",
+        22,
+        &json!({"contents": "read", "metadata": "read"}),
+    )
+    .on(
+        Method::Get,
+        "/repos/mechanema/krixis",
+        200,
+        &json!({"full_name": "mechanema/krixis", "default_branch": "main"}),
+    )
+    .on(
+        Method::Get,
+        "/repos/mechanema/krixis/git/ref/heads/main",
+        200,
+        &json!({"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE_COMMIT}}),
+    );
+    github.redirects.push((
+        format!("/repos/mechanema/krixis/tarball/{BASE_COMMIT}"),
+        302,
+        Some(LINK.to_owned()),
+    ));
+    github
+        .downloads
+        .push((LINK.to_owned(), 200, b"the gzip tarball".to_vec()));
+    github
+}
+
+fn read_request<'a>(run_id: &'a RunId, managed: &'a Repository) -> ReadRequest<'a> {
+    ReadRequest { run_id, managed }
+}
+
+#[test]
+fn the_base_is_read_with_a_contents_read_token_through_the_check_point() {
+    let github = reading();
+    let signer = FakeSigner::default();
+    let guard = AllowAll::default();
+    let client = GitHubClient::new(&github, &signer, &guard, settings());
+    let (run_id, managed) = (run_id(), managed());
+
+    let base =
+        pollster::block_on(client.resolve_base(&read_request(&run_id, &managed), None, None, NOW))
+            .expect("should resolve");
+
+    assert_eq!(
+        base,
+        RunBase {
+            branch: "main".to_owned(),
+            commit: BASE_COMMIT.to_owned(),
+        }
+    );
+    assert_eq!(guard.reads.borrow().as_slice(), ["mechanema/krixis"]);
+    assert!(guard.seen.borrow().is_empty(), "a read is not a write");
+    let received = github.received();
+    let calls: Vec<(Method, &str)> = received
+        .iter()
+        .map(|request| (request.method, request.path.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (Method::Get, "/repos/mechanema/krixis/installation"),
+            (Method::Post, "/app/installations/22/access_tokens"),
+            (Method::Get, "/repos/mechanema/krixis"),
+            (Method::Get, "/repos/mechanema/krixis/git/ref/heads/main"),
+            (Method::Delete, "/installation/token"),
+        ]
+    );
+    assert_eq!(
+        received[1].body,
+        Some(json!({"repositories": ["krixis"], "permissions": {"contents": "read"}}))
+    );
+}
+
+#[test]
+fn a_base_that_the_intent_holds_whole_needs_no_request_and_a_bad_one_is_refused() {
+    let github = reading();
+    let signer = FakeSigner::default();
+    let guard = AllowAll::default();
+    let client = GitHubClient::new(&github, &signer, &guard, settings());
+    let (run_id, managed) = (run_id(), managed());
+    let request = read_request(&run_id, &managed);
+
+    let whole = pollster::block_on(client.resolve_base(
+        &request,
+        Some("release-1"),
+        Some(BASE_COMMIT),
+        NOW,
+    ))
+    .expect("should take the intent as it is");
+    let short = pollster::block_on(client.resolve_base(&request, None, Some("0123456"), NOW));
+    let branch = pollster::block_on(client.resolve_base(&request, Some("a/../b"), None, NOW));
+
+    assert_eq!(whole.branch, "release-1");
+    assert!(
+        matches!(short, Err(GitHubError::InvalidBase(_))),
+        "{short:?}"
+    );
+    assert!(
+        matches!(branch, Err(GitHubError::InvalidBase(_))),
+        "{branch:?}"
+    );
+    assert!(github.received().is_empty(), "no request");
+    assert!(guard.reads.borrow().is_empty(), "no check point either");
+}
+
+#[test]
+fn a_reference_that_is_not_a_commit_is_refused() {
+    let mut github = reading();
+    github
+        .routes
+        .retain(|(_, path, _)| !path.ends_with("/heads/main"));
+    let github = github.on(
+        Method::Get,
+        "/repos/mechanema/krixis/git/ref/heads/main",
+        200,
+        &json!({"object": {"type": "tag", "sha": BASE_COMMIT}}),
+    );
+    let signer = FakeSigner::default();
+    let guard = AllowAll::default();
+    let client = GitHubClient::new(&github, &signer, &guard, settings());
+    let (run_id, managed) = (run_id(), managed());
+
+    let error = pollster::block_on(client.resolve_base(
+        &read_request(&run_id, &managed),
+        Some("main"),
+        None,
+        NOW,
+    ))
+    .expect_err("a tag is not a commit");
+
+    assert!(error.to_string().contains("not a commit"), "{error}");
+    assert_eq!(
+        github.received().last().map(|request| request.path.clone()),
+        Some("/installation/token".to_owned()),
+        "the token is revoked"
+    );
+}
+
+#[test]
+fn the_archive_is_downloaded_from_its_link_after_the_token_is_revoked_and_without_it() {
+    let github = reading();
+    let signer = FakeSigner::default();
+    let guard = AllowAll::default();
+    let client = GitHubClient::new(&github, &signer, &guard, settings());
+    let (run_id, managed) = (run_id(), managed());
+
+    let archive =
+        pollster::block_on(client.archive(&read_request(&run_id, &managed), BASE_COMMIT, NOW))
+            .expect("should open the archive");
+
+    assert_eq!(read_all(archive), b"the gzip tarball");
+    assert_eq!(guard.reads.borrow().as_slice(), ["mechanema/krixis"]);
+    let received = github.received();
+    let calls: Vec<(Method, &str)> = received
+        .iter()
+        .map(|request| (request.method, request.path.as_str()))
+        .collect();
+    let redirect = format!("/repos/mechanema/krixis/tarball/{BASE_COMMIT}");
+    assert_eq!(
+        calls,
+        [
+            (Method::Get, "/repos/mechanema/krixis/installation"),
+            (Method::Post, "/app/installations/22/access_tokens"),
+            (Method::Get, redirect.as_str()),
+            (Method::Delete, "/installation/token"),
+            (Method::Get, DOWNLOAD),
+        ],
+        "the token is revoked before the download"
+    );
+    let bearer = format!("Bearer {TOKEN}");
+    assert_eq!(received[2].header("authorization"), Some(bearer.as_str()));
+    assert_eq!(
+        received[4].headers,
+        [("user-agent".to_owned(), "krixis".to_owned())],
+        "the download carries no credential of the client"
+    );
+}
+
+#[test]
+fn an_archive_that_cannot_be_downloaded_fails_without_quoting_its_link() {
+    let cases = [
+        {
+            let mut github = reading();
+            github.download_unreachable = true;
+            github
+        },
+        {
+            let mut github = reading();
+            github.downloads[0].1 = 403;
+            github
+        },
+        {
+            let mut github = reading();
+            github.redirects[0].2 =
+                Some("http://codeload.example/plain?token=LINKSECRET".to_owned());
+            github
+        },
+        {
+            let mut github = reading();
+            github.redirects[0].1 = 200;
+            github
+        },
+    ];
+    for github in cases {
+        let signer = FakeSigner::default();
+        let guard = AllowAll::default();
+        let client = GitHubClient::new(&github, &signer, &guard, settings());
+        let (run_id, managed) = (run_id(), managed());
+
+        let error =
+            pollster::block_on(client.archive(&read_request(&run_id, &managed), BASE_COMMIT, NOW))
+                .expect_err("should fail");
+
+        let text = format!("{error}\n{error:?}");
+        assert!(!text.contains("LINKSECRET"), "the link leaked: {text}");
+        assert!(!text.contains(TOKEN), "the token leaked: {text}");
+    }
+}
+
+#[test]
+fn a_host_without_reads_denies_them_before_any_request() {
+    let github = reading();
+    let signer = FakeSigner::default();
+    let client = GitHubClient::new(&github, &signer, NoWritesYet, settings());
+    let (run_id, managed) = (run_id(), managed());
+
+    let error =
+        pollster::block_on(client.archive(&read_request(&run_id, &managed), BASE_COMMIT, NOW))
+            .expect_err("should be denied");
+
+    assert!(matches!(error, GitHubError::Denied(_)), "{error:?}");
+    assert!(github.received().is_empty());
+}
+
+mod no_token;
+mod push;

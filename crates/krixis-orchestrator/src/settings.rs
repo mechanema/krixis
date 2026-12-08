@@ -125,8 +125,20 @@ pub struct SandboxSettings {
     /// The largest patch, in bytes. `None` is the agent default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_max_bytes: Option<u64>,
+    /// The largest tarball of the target commit that the loop streams to the sandbox, in bytes
+    /// (issue #7). A larger one stops the download and fails the seed. The agent has caps of its
+    /// own on the tarball and on what it extracts.
+    #[serde(default = "default_archive_max_bytes")]
+    pub archive_max_bytes: u64,
     /// The cost of one second of command run time.
     pub cost_per_second: Cost,
+}
+
+/// The default of [`SandboxSettings::archive_max_bytes`]: 256 MiB, the cap of the agent.
+pub const DEFAULT_ARCHIVE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+const fn default_archive_max_bytes() -> u64 {
+    DEFAULT_ARCHIVE_MAX_BYTES
 }
 
 impl SandboxSettings {
@@ -221,7 +233,9 @@ mod tests {
     use serde_json::json;
     use similar_asserts::assert_eq;
 
-    use super::{DEFAULT_DAILY_WRITE_CAP, GitHubWriteSettings, SandboxSettings};
+    use super::{
+        DEFAULT_ARCHIVE_MAX_BYTES, DEFAULT_DAILY_WRITE_CAP, GitHubWriteSettings, SandboxSettings,
+    };
     use crate::github::Repository;
 
     #[test]
@@ -268,6 +282,7 @@ mod tests {
             stderr_limit: None,
             read_max_bytes: None,
             diff_max_bytes: None,
+            archive_max_bytes: DEFAULT_ARCHIVE_MAX_BYTES,
             cost_per_second: Cost(1_000),
         };
 

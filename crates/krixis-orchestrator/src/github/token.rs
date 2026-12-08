@@ -66,6 +66,13 @@ impl Permissions {
         issues: None,
         pull_requests: None,
     };
+    /// `contents: read`: the base of a run and the tarball of its target commit, on the managed
+    /// repository (issue #7). The only permission that a read asks for.
+    pub const CONTENTS_READ: Self = Self {
+        contents: Some(Access::Read),
+        issues: None,
+        pull_requests: None,
+    };
     /// `issues: write`: a comment on an issue of the managed repository.
     pub const ISSUES_WRITE: Self = Self {
         contents: None,

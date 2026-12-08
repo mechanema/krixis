@@ -14,10 +14,10 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt as _;
-use krixis_orchestrator::{Sandbox, SandboxError};
+use krixis_orchestrator::{ArchiveStream, Sandbox, SandboxError, WorkspaceOrigin};
 use krixis_sandbox_agent::protocol::{
     BaselineResponse, DiffRequest, ExecRequest, JobId, JobStatus, ReadRequest, ReadResponse,
-    SecretScanResponse, WriteRequest, WriteResponse,
+    SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
 };
 use krixis_sandbox_agent::server::{AgentConfig, AppState, router};
 use krixis_sandbox_client::{
@@ -160,6 +160,29 @@ fn sandbox_error(error: ClientError) -> SandboxError {
 }
 
 impl Sandbox for HostSandbox {
+    fn origin(&self) -> WorkspaceOrigin {
+        // The workspace is the copy of `--repo`: the loop reads nothing from GitHub.
+        WorkspaceOrigin::Host
+    }
+
+    /// Forwards the tarball to the agent, which refuses it: the copy of `--repo` already fills
+    /// the workspace. The loop never seeds a host workspace.
+    async fn seed<A: ArchiveStream + 'static>(
+        &self,
+        commit: &str,
+        mut archive: A,
+    ) -> Result<SeedResponse, SandboxError> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = archive
+            .next_chunk()
+            .await
+            .map_err(|error| SandboxError::Unreachable(error.to_string()))?
+        {
+            bytes.extend(chunk);
+        }
+        self.client.seed(commit, bytes).await.map_err(sandbox_error)
+    }
+
     async fn baseline(&self) -> Result<BaselineResponse, SandboxError> {
         self.client.baseline().await.map_err(sandbox_error)
     }

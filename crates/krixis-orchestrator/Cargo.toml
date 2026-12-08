@@ -26,6 +26,9 @@ base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 krixis-agent = { path = "../krixis-agent" }
 # The run state machine, its events and commands, the identifiers and the decision record.
 krixis-core = { path = "../krixis-core" }
+# Inflates the deflated data of a `GIT binary patch`, to apply the final patch in the control plane (issue #7): pure
+# Rust, for Wasm and native.
+miniz_oxide = "0.9.1"
 # The decider trait, the rubrics, the context and the answers of a Decision Model.
 krixis-decider = { path = "../krixis-decider" }
 # The path checks and the command allowlist of each tool call, and the gate decision rules.
@@ -37,6 +40,9 @@ krixis-sandbox-agent = { path = "../krixis-sandbox-agent", default-features = fa
 serde = { version = "1.0.229", features = ["derive"] }
 # The JSON of the stored rows, of the artifacts and of the AI Gateway requests and replies.
 serde_json = "1.0.154"
+# The Git blob id of each file of the commit, a SHA-1, checked against the full blob id of the patch (issue #7). The
+# version that goes with the sha2 below.
+sha1 = { version = "0.11.0", default-features = false }
 # SHA-256 of each patch, for the sterile loop check. The version that krixis-decider pins.
 sha2 = { version = "0.11.3", default-features = false }
 # Derives the error types.
@@ -49,6 +55,9 @@ tracing = "0.1.44"
 pollster = "1.0.3"
 # Assertions that print a readable diff.
 similar-asserts = "2.0.0"
+# The Git repositories of the tests of the commit, in which `git diff` writes the patches: the version that the other
+# crates pin.
+tempfile = "3.27.0"
 # Captures the logs of the GitHub client, to check that no token reaches them. The version that
 # krixis-sandbox-agent pins.
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }

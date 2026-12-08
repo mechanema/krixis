@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The ports of the run loop in the Worker: the sandbox Container, R2, the clock, AI Gateway over
-//! `Fetch`, and the decider. [`FetchHttp`] also carries the calls of the GitHub client:
-//! see [`crate::github`].
+//! `Fetch`, and the decider. [`FetchHttp`] also carries the calls of the GitHub client, and streams
+//! the tarball of the target commit: see [`crate::github`].
 //!
 //! Each one is thin: the loop of `krixis-orchestrator` does the work, and these only move bytes.
 
 use core::cell::RefCell;
 use core::time::Duration;
 
+use futures_util::StreamExt as _;
 use krixis_agent::gateway::AiGateway;
 use krixis_agent::{MessagesRequest, MessagesResponse, ModelClient};
 use krixis_core::decision::ProviderRef;
@@ -18,16 +19,24 @@ use krixis_decider::{Context, DecideError, Decider, ModelAnswers, Rubric, Transp
 use krixis_orchestrator::gateway::{
     GatewayClient, GatewayError, GatewayToken, Http, HttpError, HttpReply,
 };
-use krixis_orchestrator::github::{GitHubHttp, Method as GitHubMethod};
-use krixis_orchestrator::{ArtifactError, ArtifactStore, Clock, Sandbox, SandboxError, Stored};
+use krixis_orchestrator::github::{
+    ArchiveLink, DownloadReply, GitHubHttp, Method as GitHubMethod, RedirectReply,
+};
+use krixis_orchestrator::{
+    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, Sandbox, SandboxError,
+    Stored, WorkspaceOrigin,
+};
 use krixis_sandbox_client::container::{self, ContainerTransport};
 use krixis_sandbox_client::protocol::{
     BaselineResponse, DiffRequest, ExecRequest, JobId, JobStatus, ReadRequest, ReadResponse,
-    SecretScanResponse, WriteRequest, WriteResponse,
+    SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
 };
-use krixis_sandbox_client::{ClientError, SandboxClient};
+use krixis_sandbox_client::{BodyChunks, ClientError, SandboxClient};
 use worker::js_sys::Uint8Array;
-use worker::{Bucket, Date, Delay, Env, Fetch, Headers, Method, Request, RequestInit, State};
+use worker::{
+    Bucket, ByteStream, Date, Delay, Env, Fetch, Headers, Method, Request, RequestInit,
+    RequestRedirect, State,
+};
 
 /// The secret binding that holds the AI Gateway token: the only credential of the Worker for
 /// model calls. Set it with `wrangler secret put AI_GATEWAY_TOKEN`, or in `.dev.vars` locally.
@@ -108,7 +117,34 @@ fn sandbox_error(error: ClientError) -> SandboxError {
     }
 }
 
+/// The tarball of the seed, as the transport of the container streams it.
+struct SeedChunks<A>(A);
+
+impl<A: ArchiveStream> BodyChunks for SeedChunks<A> {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        self.0.next_chunk().await.map_err(|error| error.to_string())
+    }
+}
+
 impl Sandbox for ContainerSandbox<'_> {
+    fn origin(&self) -> WorkspaceOrigin {
+        // A Container starts with the empty workspace of its image.
+        WorkspaceOrigin::Empty
+    }
+
+    async fn seed<A: ArchiveStream + 'static>(
+        &self,
+        commit: &str,
+        archive: A,
+    ) -> Result<SeedResponse, SandboxError> {
+        self.client()
+            .await?
+            .transport()
+            .seed_stream(commit, SeedChunks(archive))
+            .await
+            .map_err(sandbox_error)
+    }
+
     async fn baseline(&self) -> Result<BaselineResponse, SandboxError> {
         self.client().await?.baseline().await.map_err(sandbox_error)
     }
@@ -246,6 +282,30 @@ impl FetchHttp {
     }
 }
 
+/// The body of a download, streamed one chunk at a time from the `Fetch` response.
+pub struct FetchDownload(ByteStream);
+
+impl ArchiveStream for FetchDownload {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ArchiveError> {
+        // The error of the runtime names no URL: it stays out of the message anyway, since the link
+        // of a private archive carries a credential.
+        self.0
+            .next()
+            .await
+            .transpose()
+            .map_err(|_| ArchiveError("the stream of the response failed".to_owned()))
+    }
+}
+
+/// The headers of a request.
+fn request_headers(headers: &[(&str, &str)]) -> worker::Result<Headers> {
+    let request_headers = Headers::new();
+    for (name, value) in headers {
+        request_headers.set(name, value)?;
+    }
+    Ok(request_headers)
+}
+
 impl Http for FetchHttp {
     async fn post(
         &self,
@@ -261,6 +321,55 @@ impl Http for FetchHttp {
 }
 
 impl GitHubHttp for FetchHttp {
+    type Download = FetchDownload;
+
+    async fn get_redirect(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<RedirectReply, HttpError> {
+        let reply = async {
+            let mut init = RequestInit::new();
+            init.with_method(Method::Get);
+            init.with_headers(request_headers(headers)?);
+            // `manual`: the runtime would forward the token of the request to the target of the
+            // redirect, whatever its host.
+            init.with_redirect(RequestRedirect::Manual);
+            let request = Request::new_with_init(url, &init)?;
+            let mut response = Fetch::Request(request).send().await?;
+            let location = response.headers().get("location")?;
+            Ok::<_, worker::Error>(RedirectReply {
+                status: response.status_code(),
+                location: location.map(ArchiveLink::new),
+                body: response.bytes().await?,
+            })
+        };
+        // The error of a fetch names no header: the token stays out of it.
+        reply.await.map_err(|error| HttpError(error.to_string()))
+    }
+
+    async fn download(
+        &self,
+        link: &ArchiveLink,
+        headers: &[(&str, &str)],
+    ) -> Result<DownloadReply<Self::Download>, HttpError> {
+        let reply = async {
+            let mut init = RequestInit::new();
+            init.with_method(Method::Get);
+            init.with_headers(request_headers(headers)?);
+            let request = Request::new_with_init(link.url(), &init)?;
+            let mut response = Fetch::Request(request).send().await?;
+            Ok::<_, worker::Error>(DownloadReply {
+                status: response.status_code(),
+                body: FetchDownload(response.stream()?),
+            })
+        };
+        // The error of the runtime could quote the URL, which carries a credential: dropped.
+        reply
+            .await
+            .map_err(|_| HttpError("the download of the archive got no reply".to_owned()))
+    }
+
     async fn send(
         &self,
         method: GitHubMethod,

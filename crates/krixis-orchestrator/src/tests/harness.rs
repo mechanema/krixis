@@ -19,17 +19,21 @@ use krixis_decider::{
 use krixis_policy::Calibrations;
 use krixis_sandbox_agent::protocol::{
     BaselineResponse, Content, DiffRequest, ErrorCode, ExecRequest, JobEnd, JobId, JobState,
-    JobStatus, Output, ReadRequest, ReadResponse, SecretFinding, SecretScanResponse, WriteRequest,
-    WriteResponse,
+    JobStatus, Output, ReadRequest, ReadResponse, SecretFinding, SecretScanResponse, SeedResponse,
+    WriteRequest, WriteResponse,
 };
 use serde_json::{Value, json};
 
 use crate::github::{
-    GitHubError, GitHubWriter, WriteDenied, WriteKind, WriteRequest as GitHubRequest, Written,
+    GitHubError, GitHubWriter, ReadRequest as GitHubRead, RunBase, WriteDenied, WriteKind,
+    WriteRequest as GitHubRequest, Written,
 };
 use crate::intent::{Intent, IntentIssue, IntentRepository};
 use crate::orchestrator::{Orchestrator, Ports, Report};
-use crate::ports::{ArtifactError, ArtifactStore, Clock, Sandbox, SandboxError, Stored};
+use crate::ports::{
+    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, Sandbox, SandboxError,
+    Stored, WorkspaceOrigin,
+};
 use crate::settings::{GitHubWriteSettings, HardGateCommands, Rubrics, SandboxSettings, Settings};
 use crate::store::{Commit, MemoryStore, RunStore, Snapshot, StoreError};
 
@@ -126,6 +130,13 @@ impl TestArtifacts {
         self.objects.borrow().keys().cloned().collect()
     }
 
+    /// The bytes stored under `key`.
+    pub(crate) fn get_bytes(&self, key: &str) -> Vec<u8> {
+        pollster::block_on(self.get(key))
+            .expect("the store should read")
+            .unwrap_or_else(|| panic!("{key} should be stored"))
+    }
+
     pub(crate) fn json(&self, key: &str) -> Value {
         let objects = self.objects.borrow();
         let body = objects.get(key).expect("the artifact should be stored");
@@ -168,6 +179,13 @@ pub(crate) struct TestSandbox {
     pub(crate) secrets: RefCell<Vec<SecretFinding>>,
     /// Whether the secret scanner gives no verdict.
     pub(crate) scanner_down: Cell<bool>,
+    /// Whether the workspace starts empty, as in the Container: the loop then seeds it. The tests
+    /// default to a workspace that the host seeded.
+    pub(crate) empty: Cell<bool>,
+    /// The tarballs that the seed read, in order, with their commit.
+    pub(crate) seeded: RefCell<Vec<(String, Vec<u8>)>>,
+    /// The boot id that the seed answers, when it is not [`TestSandbox::BOOT_ID`].
+    pub(crate) seed_boot: RefCell<Option<String>>,
 }
 
 impl TestSandbox {
@@ -207,6 +225,49 @@ fn output(text: &str) -> Output {
 }
 
 impl Sandbox for TestSandbox {
+    fn origin(&self) -> WorkspaceOrigin {
+        if self.empty.get() {
+            WorkspaceOrigin::Empty
+        } else {
+            WorkspaceOrigin::Host
+        }
+    }
+
+    async fn seed<A: ArchiveStream + 'static>(
+        &self,
+        commit: &str,
+        mut archive: A,
+    ) -> Result<SeedResponse, SandboxError> {
+        self.calls.borrow_mut().push(format!("seed {commit}"));
+        let mut bytes = Vec::new();
+        loop {
+            match archive.next_chunk().await {
+                Ok(Some(chunk)) => bytes.extend(chunk),
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(SandboxError::Agent {
+                        code: ErrorCode::InvalidRequest,
+                        message: format!("cannot read the tarball: {error}"),
+                    });
+                }
+            }
+        }
+        let size = u64::try_from(bytes.len()).expect("the tarball should be short");
+        self.seeded.borrow_mut().push((commit.to_owned(), bytes));
+        Ok(SeedResponse {
+            boot_id: self
+                .seed_boot
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| Self::BOOT_ID.to_owned()),
+            commit: commit.to_owned(),
+            files: 1,
+            directories: 0,
+            symlinks: 0,
+            bytes: size,
+        })
+    }
+
     async fn baseline(&self) -> Result<BaselineResponse, SandboxError> {
         self.calls.borrow_mut().push("baseline".to_owned());
         Ok(BaselineResponse {
@@ -397,14 +458,45 @@ pub(crate) struct GitHubCall {
     pub(crate) body: Option<String>,
 }
 
+/// The commit that the base of the tests resolves to.
+pub(crate) const BASE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The tarball of the tests, in two chunks.
+pub(crate) const TARBALL: [&[u8]; 2] = [b"gzip ", b"tarball"];
+
+/// A push that [`TestGitHub`] received: its key, its patch, its base and the time of the attempt.
+pub(crate) type Pushed = (CommandId, Vec<u8>, RunBase, Timestamp);
+
+/// A pull request that [`TestGitHub`] received: its key, its base branch, whether it is a draft,
+/// its title and its description.
+pub(crate) type Opened = (CommandId, String, bool, String, String);
+
+/// The archive of [`TestGitHub`].
+#[derive(Debug)]
+pub(crate) struct TestArchive(VecDeque<Vec<u8>>);
+
+impl ArchiveStream for TestArchive {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ArchiveError> {
+        Ok(self.0.pop_front())
+    }
+}
+
 /// The GitHub port of the tests: it records each write, and posts a comment once per idempotency
 /// key, as the client does with the marker of the command. The denials queued first answer the
-/// first writes.
+/// first writes. Its reads resolve the base to `main` at [`BASE_COMMIT`], and its archive is
+/// [`TARBALL`].
 #[derive(Debug, Default)]
 pub(crate) struct TestGitHub {
     calls: RefCell<Vec<GitHubCall>>,
     posted: RefCell<BTreeSet<CommandId>>,
     denials: RefCell<VecDeque<String>>,
+    /// The reads, in order: `resolve <branch> <commit>` and `archive <commit>`.
+    pub(crate) reads: RefCell<Vec<String>>,
+    /// The pushes, by idempotency key: the patch and the base of each attempt.
+    pub(crate) pushes: RefCell<Vec<Pushed>>,
+    /// The pull requests, by idempotency key: the base branch, the draft flag, the title and the
+    /// body of each attempt.
+    pub(crate) pull_requests: RefCell<Vec<Opened>>,
 }
 
 impl TestGitHub {
@@ -425,11 +517,63 @@ impl TestGitHub {
 }
 
 impl GitHubWriter for TestGitHub {
+    type Archive = TestArchive;
+
+    async fn resolve_base(
+        &self,
+        _request: &GitHubRead<'_>,
+        branch: Option<&str>,
+        commit: Option<&str>,
+        _now: Timestamp,
+    ) -> Result<RunBase, GitHubError> {
+        self.reads.borrow_mut().push(format!(
+            "resolve {} {}",
+            branch.unwrap_or("-"),
+            commit.unwrap_or("-")
+        ));
+        Ok(RunBase {
+            branch: branch.unwrap_or("main").to_owned(),
+            commit: commit.unwrap_or(BASE_COMMIT).to_owned(),
+        })
+    }
+
+    async fn archive(
+        &self,
+        _request: &GitHubRead<'_>,
+        commit: &str,
+        _now: Timestamp,
+    ) -> Result<Self::Archive, GitHubError> {
+        self.reads.borrow_mut().push(format!("archive {commit}"));
+        Ok(TestArchive(
+            TARBALL.iter().map(|chunk| chunk.to_vec()).collect(),
+        ))
+    }
+
     async fn write(
         &self,
         request: &GitHubRequest<'_>,
-        _now: Timestamp,
+        now: Timestamp,
     ) -> Result<Written, GitHubError> {
+        if let Some(push) = &request.push {
+            self.pushes.borrow_mut().push((
+                request.key,
+                push.patch.to_vec(),
+                push.base.clone(),
+                now,
+            ));
+        }
+        if let Some(pull) = request.pull_request {
+            self.pull_requests.borrow_mut().push((
+                request.key,
+                request.base.unwrap_or_default().to_owned(),
+                matches!(
+                    request.write,
+                    krixis_core::run::GitHubWrite::OpenPullRequest { draft: true }
+                ),
+                pull.title.clone(),
+                pull.body.clone(),
+            ));
+        }
         self.calls.borrow_mut().push(GitHubCall {
             key: request.key,
             kind: WriteKind::from(request.write),
@@ -576,6 +720,7 @@ pub(crate) fn settings() -> Settings {
             stderr_limit: None,
             read_max_bytes: None,
             diff_max_bytes: None,
+            archive_max_bytes: crate::settings::DEFAULT_ARCHIVE_MAX_BYTES,
             cost_per_second: Cost(1),
         },
         hard_gates: HardGateCommands {
@@ -609,6 +754,7 @@ pub(crate) fn intent() -> Intent {
             name: "krixis".to_owned(),
         }),
         issue: Some(IntentIssue { number: 14 }),
+        base: None,
     }
 }
 

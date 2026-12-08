@@ -21,12 +21,12 @@ use krixis_core::run::{
     ActivePhase, Agent, AgentStep, Artifact, Command, DeciderRequest, Event, GitHubWrite,
     PatchInfo, Phase, SandboxReply, SandboxRequest,
 };
-use krixis_core::units::Cost;
+use krixis_core::units::{Cost, Timestamp};
 use krixis_decider::{Context as Material, Decider};
 use krixis_policy::{plan, pr_review, tool_watchdog, triage};
 use krixis_sandbox_agent::protocol::{
     Content, DiffRequest, ExecRequest, JobEnd, JobId, JobState, JobStatus, Output, ReadRequest,
-    ReadResponse, SecretScanResponse, WriteRequest,
+    ReadResponse, SecretScanResponse, SeedResponse, WriteRequest,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -35,12 +35,14 @@ use crate::comments;
 use crate::context::{CommandError, Finding, RunContext, SandboxBaseline};
 use crate::error::LoopError;
 use crate::final_diff::final_diff;
-use crate::github::{GitHubWriter, IssueComment, NOT_BUILT, WriteRequest as GitHubRequest};
+use crate::github::{
+    GitHubWriter, IssueComment, Push, ReadRequest as GitHubRead, WriteRequest as GitHubRequest,
+};
 use crate::layout;
 use crate::orchestrator::{Orchestrator, Outcome, Staged};
 use crate::policy::RunPolicy;
-use crate::ports::{ArtifactStore, Clock, Sandbox};
-use crate::store::{Commit, Dispatch, RunStore, Snapshot, Started};
+use crate::ports::{ArchiveError, ArchiveStream, ArtifactStore, Clock, Sandbox, WorkspaceOrigin};
+use crate::store::{Commit, Dispatch, RunStore, Snapshot, Started, StoreError};
 
 /// Why an attempt that started before the wake is fed back as `CommandFailed`.
 const CUT_BY_A_CRASH: &str = "the attempt started and has no stored result: the object was \
@@ -147,8 +149,12 @@ where
     /// Records the baseline of the workspace before the first sandbox call of the run, so that
     /// the patch of each iteration is computed from the workspace as it was before any change.
     ///
-    /// Returns the outcome of the attempt when the baseline fails: the attempt fails without
-    /// starting.
+    /// A sandbox whose workspace starts empty ([`WorkspaceOrigin::Empty`]) is seeded first, from
+    /// the tarball of the target commit, and the baseline must come from the boot that seeded it
+    /// (issue #7).
+    ///
+    /// Returns the outcome of the attempt when the seed or the baseline fails: the attempt fails
+    /// without starting, and the retry rule of the state machine decides.
     pub(crate) async fn ensure_baseline(
         &self,
         dispatch: &Dispatch,
@@ -162,6 +168,20 @@ where
         if !needs {
             return Ok(None);
         }
+        let seed = match self.ports.sandbox.origin() {
+            WorkspaceOrigin::Host => None,
+            WorkspaceOrigin::Empty => Some(self.seed_workspace().await?),
+        };
+        // The seed may have stored the base of the run: a failure keeps it.
+        let snapshot = &self.ports.store.load()?;
+        let seed = match seed {
+            Some(Err(message)) => {
+                let message = format!("cannot seed the workspace: {message}");
+                return Ok(Some(self.failed(dispatch, snapshot, None, message)));
+            }
+            Some(Ok(seed)) => Some(seed),
+            None => None,
+        };
         let baseline = match self.ports.sandbox.baseline().await {
             Ok(baseline) => baseline,
             Err(error) => {
@@ -169,6 +189,16 @@ where
                 return Ok(Some(self.failed(dispatch, snapshot, None, message)));
             }
         };
+        if let Some(seed) = seed
+            && seed.boot_id != baseline.boot_id
+        {
+            let message = format!(
+                "the sandbox agent restarted between the seed (boot id {}) and the baseline (boot \
+                 id {}): the workspace is gone",
+                seed.boot_id, baseline.boot_id
+            );
+            return Ok(Some(self.failed(dispatch, snapshot, None, message)));
+        }
         let snapshot = self.ports.store.load()?;
         if let Some(mut context) = snapshot.context {
             context.baseline = Some(SandboxBaseline {
@@ -181,6 +211,69 @@ where
             })?;
         }
         Ok(None)
+    }
+
+    /// Seeds the empty workspace from the tarball of the target commit: resolves the base of the
+    /// run once and stores it, then streams the tarball from GitHub to the sandbox, under the cap
+    /// of [`SandboxSettings::archive_max_bytes`](crate::SandboxSettings::archive_max_bytes).
+    ///
+    /// The outer error is the storage of the base; the inner one says why the seed failed.
+    async fn seed_workspace(&self) -> Result<Result<SeedResponse, String>, LoopError> {
+        let snapshot = self.ports.store.load()?;
+        let Some(mut context) = snapshot.context else {
+            return Ok(Err("the run has no context".to_owned()));
+        };
+        let managed = match context.intent.managed_repository() {
+            Ok(managed) => managed,
+            Err(message) => return Ok(Err(message)),
+        };
+        let request = GitHubRead {
+            run_id: &context.intent.run_id,
+            managed: &managed,
+        };
+        let base = if let Some(base) = &context.base {
+            base.clone()
+        } else {
+            let wanted = context.intent.base.clone().unwrap_or_default();
+            let base = match self
+                .ports
+                .github
+                .resolve_base(
+                    &request,
+                    wanted.branch.as_deref(),
+                    wanted.commit.as_deref(),
+                    self.ports.clock.now(),
+                )
+                .await
+            {
+                Ok(base) => base,
+                Err(error) => return Ok(Err(format!("cannot resolve the base: {error}"))),
+            };
+            // Stored before the download: a retry and the pull request use this commit, even if
+            // the branch moves on.
+            context.base = Some(base.clone());
+            self.ports.store.commit(&Commit {
+                context: Some(context.clone()),
+                ..Commit::default()
+            })?;
+            base
+        };
+        let archive = match self
+            .ports
+            .github
+            .archive(&request, &base.commit, self.ports.clock.now())
+            .await
+        {
+            Ok(archive) => archive,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        let archive = CappedArchive::new(archive, self.settings.sandbox.archive_max_bytes);
+        Ok(self
+            .ports
+            .sandbox
+            .seed(&base.commit, archive)
+            .await
+            .map_err(|error| error.to_string()))
     }
 
     /// The job of a sandbox command, if the attempt runs one: a hard gate other than the secret
@@ -845,12 +938,15 @@ where
 
     // WriteGitHub.
 
-    /// Posts the question or the notice of the run on its issue, through the GitHub port and its
-    /// check point. A retry keeps the idempotency key `id`, so it finds the comment of an earlier
-    /// attempt instead of posting it twice.
+    /// Makes one GitHub write of the run, through the GitHub port and its check point. A retry
+    /// keeps the idempotency key `id`, so it finds what an earlier attempt wrote instead of writing
+    /// it twice.
     ///
-    /// The commit and the pull request fail before any GitHub call, with an error that names issue
-    /// #7: they would only take a slot of the daily write cap and mint a token for nothing.
+    /// - The question and the notice are comments on the issue of the run.
+    /// - The push commits the final patch, as `Publishing` stored it under `patches/` and as the
+    ///   final diff gate read it, on the fork, on top of the base of the run (issue #7). The gate
+    ///   runs again on it first. The date of the commit is stored before the first attempt.
+    /// - The pull request goes from the branch of the run on the fork to the branch of the base.
     async fn write_github(
         &self,
         dispatch: &Dispatch,
@@ -858,44 +954,84 @@ where
         write: &GitHubWrite,
         snapshot: &Snapshot,
     ) -> Outcome {
-        let body = match (write, &snapshot.run) {
-            (GitHubWrite::PushToFork | GitHubWrite::OpenPullRequest { .. }, _) => {
-                let message = format!("the {write:?} write is not built yet: {NOT_BUILT}");
-                return self.failed(dispatch, snapshot, None, message);
-            }
-            (_, None) => {
-                return self.failed(dispatch, snapshot, None, "the run has no state".to_owned());
-            }
-            (GitHubWrite::Question, Some(run)) => comments::question(run.run_id()),
-            (GitHubWrite::Notice { phase }, Some(run)) => comments::notice(run.run_id(), *phase),
-        };
-        let Some(context) = &snapshot.context else {
-            return self.failed(
-                dispatch,
-                snapshot,
-                None,
-                "the run has no context".to_owned(),
-            );
+        let (Some(run), Some(context)) = (&snapshot.run, &snapshot.context) else {
+            return self.failed(dispatch, snapshot, None, "the run has no state".to_owned());
         };
         let intent = &context.intent;
         let managed = match intent.managed_repository() {
             Ok(managed) => managed,
             Err(message) => return self.failed(dispatch, snapshot, None, message),
         };
-        let Some(issue) = intent.issue.map(|issue| issue.number) else {
-            let message = "the intent of the run names no issue: the queue consumer (issue #20) \
-                           fills `issue`"
-                .to_owned();
-            return self.failed(dispatch, snapshot, None, message);
-        };
-        let request = GitHubRequest {
+        let issue = intent.issue.map(|issue| issue.number);
+        let mut request = GitHubRequest {
             run_id: &intent.run_id,
             key: id,
             write,
             managed: &managed,
             base: None,
-            comment: Some(IssueComment { issue, body: &body }),
+            comment: None,
+            push: None,
+            pull_request: None,
         };
+        let comment;
+        let patch;
+        let message;
+        let text;
+        match write {
+            GitHubWrite::Question | GitHubWrite::Notice { .. } => {
+                let Some(issue) = issue else {
+                    let message = "the intent of the run names no issue: the queue consumer \
+                                   (issue #20) fills `issue`"
+                        .to_owned();
+                    return self.failed(dispatch, snapshot, None, message);
+                };
+                comment = match write {
+                    GitHubWrite::Notice { phase } => comments::notice(run.run_id(), *phase),
+                    _ => comments::question(run.run_id()),
+                };
+                request.comment = Some(IssueComment {
+                    issue,
+                    body: &comment,
+                });
+            }
+            GitHubWrite::PushToFork => {
+                let Some(base) = &context.base else {
+                    let message = "the run has no base: its workspace was never seeded from the \
+                                   target commit"
+                        .to_owned();
+                    return self.failed(dispatch, snapshot, None, message);
+                };
+                patch = match self
+                    .final_patch(run.run_id(), run.iterations(), context)
+                    .await
+                {
+                    Ok(patch) => patch,
+                    Err(message) => return self.failed(dispatch, snapshot, None, message),
+                };
+                let committed_at = match self.commit_date() {
+                    Ok(at) => at,
+                    Err(error) => return self.failed(dispatch, snapshot, None, error.to_string()),
+                };
+                message = comments::commit_message(run.run_id(), issue, base);
+                request.push = Some(Push {
+                    patch: &patch,
+                    base,
+                    message: &message,
+                    committed_at,
+                });
+            }
+            GitHubWrite::OpenPullRequest { .. } => {
+                let Some(base) = &context.base else {
+                    let message = "the run has no base: its workspace was never seeded from the \
+                                   target commit"
+                        .to_owned();
+                    return self.failed(dispatch, snapshot, None, message);
+                };
+                text = comments::pull_request(run.run_id(), issue, base);
+                request.base = Some(&base.branch);
+                request.pull_request = Some(&text);
+            }
+        }
         match self
             .ports
             .github
@@ -903,7 +1039,7 @@ where
             .await
         {
             Ok(written) => {
-                tracing::info!(attempt = %dispatch.attempt, ?written, "a GitHub comment is written");
+                tracing::info!(attempt = %dispatch.attempt, ?written, kind = ?write, "a GitHub write is done");
                 Outcome::Done {
                     event: Event::WriteDone {
                         command: dispatch.attempt.command,
@@ -912,8 +1048,57 @@ where
                     error: None,
                 }
             }
-            Err(error) => self.failed(dispatch, snapshot, None, error.to_string()),
+            // The push may have stored the date of its commit: the failure keeps it.
+            Err(error) => match self.ports.store.load() {
+                Ok(fresh) => self.failed(dispatch, &fresh, None, error.to_string()),
+                Err(_) => self.failed(dispatch, snapshot, None, error.to_string()),
+            },
         }
+    }
+
+    /// The final patch of the run, as `Publishing` stored it under `patches/`, once the final
+    /// diff gate passes it again.
+    async fn final_patch(
+        &self,
+        run_id: &RunId,
+        iteration: u32,
+        context: &RunContext,
+    ) -> Result<Vec<u8>, String> {
+        let key = layout::patch(run_id, iteration);
+        let patch = match self.ports.artifacts.get(&key).await {
+            Ok(Some(patch)) => patch,
+            Ok(None) => return Err(format!("the final patch {key} is not stored")),
+            Err(error) => return Err(format!("cannot read the final patch {key}: {error}")),
+        };
+        let verdict = final_diff(&patch, &context.intent);
+        if verdict.outcome != HardGateOutcome::Pass {
+            let reason = verdict.reason.as_deref().unwrap_or("no reason given");
+            return Err(format!(
+                "the final diff gate refuses the final patch {key}: {reason}"
+            ));
+        }
+        Ok(patch)
+    }
+
+    /// The date of the commit of the run: stored before the first attempt of the push, so that a
+    /// retry builds the same commit, whatever its clock says.
+    fn commit_date(&self) -> Result<Timestamp, LoopError> {
+        let snapshot = self.ports.store.load()?;
+        let Some(mut context) = snapshot.context else {
+            return Err(LoopError::Store(StoreError::Invalid(
+                "the run has no context".into(),
+            )));
+        };
+        if let Some(at) = context.committed_at {
+            return Ok(at);
+        }
+        let at = self.ports.clock.now();
+        context.committed_at = Some(at);
+        self.ports.store.commit(&Commit {
+            context: Some(context),
+            ..Commit::default()
+        })?;
+        Ok(at)
     }
 
     // WriteArtifact.
@@ -1001,6 +1186,41 @@ where
             agent,
             text: self.settings.context_limit.cut(text).into_owned(),
         });
+    }
+}
+
+/// The tarball on its way to the sandbox, stopped once it passes `max` bytes: the control plane
+/// caps what it streams, and fails closed.
+pub(crate) struct CappedArchive<A> {
+    inner: A,
+    read: u64,
+    max: u64,
+}
+
+impl<A> CappedArchive<A> {
+    pub(crate) const fn new(inner: A, max: u64) -> Self {
+        Self {
+            inner,
+            read: 0,
+            max,
+        }
+    }
+}
+
+impl<A: ArchiveStream> ArchiveStream for CappedArchive<A> {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ArchiveError> {
+        let chunk = self.inner.next_chunk().await?;
+        if let Some(chunk) = &chunk {
+            let size = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            self.read = self.read.saturating_add(size);
+            if self.read > self.max {
+                return Err(ArchiveError(format!(
+                    "the archive is larger than {} bytes",
+                    self.max
+                )));
+            }
+        }
+        Ok(chunk)
     }
 }
 

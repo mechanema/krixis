@@ -2,17 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The GitHub writes of the loop (issue #14): the question and the notice go through the GitHub
-//! port, once per command across its retries; the commit and the pull request fail with an error
-//! that names issue #7; a run without a repository or an issue fails its writes clearly; and a
-//! `clarify` outcome while GitHub writes are off stores the question.
+//! port, once per command across its retries; `Publishing` pushes the stored final patch on the
+//! base of the run, then opens the pull request on its branch (issue #7); a run without a
+//! repository, an issue or a base fails its writes clearly; and a `clarify` outcome while GitHub
+//! writes are off stores the question.
 
 use krixis_agent::{ModelClient, ReplayClient};
 use krixis_core::run::{CloseReason, Command, EscalationReason, GitHubWrite, Phase, RunConfig};
 use krixis_decider::Decider;
 use similar_asserts::assert_eq;
 
-use super::harness::{Harness, confident_decider, config, decider_with, happy_replies, intent};
-use crate::github::WriteKind;
+use super::harness::{
+    BASE_COMMIT, Harness, confident_decider, config, decider_with, happy_replies, intent,
+};
+use crate::github::{RunBase, WriteKind};
 
 /// A triage that asks the requester a question: `TRIAGE-03 = false @ 0.92`, example T-7.
 fn clarifying_harness() -> Harness<ReplayClient, krixis_decider::MockDecider> {
@@ -239,8 +242,90 @@ fn a_run_without_a_repository_or_an_issue_fails_its_writes_clearly() {
 }
 
 #[test]
-fn the_commit_and_the_pull_request_fail_with_an_error_that_names_issue_7() {
-    // Arrange
+fn publishing_pushes_the_final_patch_then_opens_the_pull_request_on_the_base() {
+    // Arrange: the workspace starts empty, as in the Container, so the run resolves its base.
+    let harness = Harness::new(ReplayClient::new(happy_replies()), confident_decider());
+    harness.sandbox.empty.set(true);
+    harness.start(writing());
+
+    // Act
+    let reports = harness.run_to_rest();
+
+    // Assert
+    assert!(
+        reports.iter().all(|report| report.failures.is_empty()),
+        "{reports:?}"
+    );
+    assert_eq!(phase(&harness), Some(Phase::Delivered));
+    let kinds: Vec<WriteKind> = harness
+        .github
+        .calls()
+        .iter()
+        .map(|call| call.kind)
+        .collect();
+    assert_eq!(kinds, [WriteKind::PushToFork, WriteKind::OpenPullRequest]);
+    let pushes = harness.github.pushes.borrow();
+    let (_, patch, base, _) = &pushes[0];
+    let stored = harness
+        .artifacts
+        .get_bytes("runs/krixis-loop-test/patches/1.patch");
+    assert_eq!(patch, &stored, "the push carries the stored final patch");
+    assert_eq!(
+        base,
+        &RunBase {
+            branch: "main".to_owned(),
+            commit: BASE_COMMIT.to_owned(),
+        }
+    );
+    let pulls = harness.github.pull_requests.borrow();
+    let (_, branch, draft, title, body) = &pulls[0];
+    assert_eq!((branch.as_str(), *draft), ("main", false));
+    assert!(
+        title.contains("krixis-loop-test") && title.contains("#14"),
+        "{title}"
+    );
+    assert!(body.contains(BASE_COMMIT), "{body}");
+}
+
+#[test]
+fn a_push_that_fails_is_retried_with_its_key_and_the_date_it_stored() {
+    // Arrange: the first push fails at the check point.
+    let harness = Harness::new(ReplayClient::new(happy_replies()), confident_decider());
+    harness.sandbox.empty.set(true);
+    harness
+        .github
+        .deny_next("the daily write cap of mechanema/krixis is reached");
+    harness.start(writing());
+
+    // Act
+    let reports = harness.run_to_rest();
+
+    // Assert: the retry keeps the key and the date of the commit, although the clock moved on.
+    let failures: Vec<_> = reports
+        .iter()
+        .flat_map(|report| report.failures.iter())
+        .collect();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(phase(&harness), Some(Phase::Delivered));
+    let pushes = harness.github.pushes.borrow();
+    assert_eq!(pushes.len(), 2, "two attempts");
+    assert_eq!(pushes[0].0, pushes[1].0, "one idempotency key");
+    let committed_at = harness
+        .snapshot()
+        .context
+        .and_then(|context| context.committed_at)
+        .expect("a stored date");
+    assert!(committed_at < harness.clock_now(), "the clock moved on");
+    assert_eq!(
+        harness.github.calls().len(),
+        3,
+        "two pushes and one pull request"
+    );
+}
+
+#[test]
+fn a_run_whose_workspace_was_never_seeded_fails_its_push_clearly() {
+    // Arrange: a host that seeded its workspace, with GitHub writes on: no base is resolved.
     let harness = Harness::new(ReplayClient::new(happy_replies()), confident_decider());
     harness.start(writing());
 
@@ -259,12 +344,9 @@ fn the_commit_and_the_pull_request_fail_with_an_error_that_names_issue_7() {
         "three attempts of the push: {failures:?}"
     );
     assert!(
-        failures.iter().all(|failure| {
-            failure
-                .message
-                .starts_with("the PushToFork write is not built yet")
-                && failure.message.contains("issue #7")
-        }),
+        failures
+            .iter()
+            .all(|failure| failure.message.contains("the run has no base")),
         "{failures:?}"
     );
     assert_eq!(
@@ -274,13 +356,6 @@ fn the_commit_and_the_pull_request_fail_with_an_error_that_names_issue_7() {
     let calls = harness.github.calls();
     assert_eq!(calls.len(), 1, "the notice only: {calls:?}");
     assert_eq!(calls[0].kind, WriteKind::Notice);
-    assert!(
-        calls[0]
-            .body
-            .as_deref()
-            .is_some_and(|body| body.contains("a step failed on every retry")),
-        "{calls:?}"
-    );
 }
 
 #[test]

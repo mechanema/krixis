@@ -338,7 +338,7 @@ pub use forbidden::{
 pub use glob::{Case, Pattern, PatternError};
 pub use patch::{
     BlobIds, ChangeKind, Content, FileChange, FileMode, FileSide, PatchError, PatchErrorKind,
-    parse_patch,
+    PatchSection, parse_patch, parse_sections,
 };
 pub use path::{PathError, RepoPath};
 pub use plan::plan;

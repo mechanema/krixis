@@ -16,23 +16,33 @@ publish.workspace = true
 default = ["container"]
 # The Cloudflare Container of the run's Durable Object, through workers-rs. Without it, the crate holds the client and
 # its transport trait only, and pulls no `worker` crate: the native local runner (#23) brings its own transport.
-container = ["dep:worker"]
+container = ["dep:futures-util", "dep:wasm-streams", "dep:worker"]
 
 [dependencies]
+# Turns the chunks of the seed into a stream, for the body of the request to the container. The version that workers-rs
+# v0.9.0 pulls, without its default features.
+futures-util = { version = "0.3.34", optional = true, default-features = false }
 # The wire protocol only: the server feature pulls tokio and axum, which do not build for Wasm.
 krixis-sandbox-agent = { path = "../krixis-sandbox-agent", default-features = false }
 serde = "1.0.229"
 serde_json = "1.0.154"
 thiserror = "2.0.21"
+# Wraps the stream of the seed in a JavaScript ReadableStream, the request body of the container: the version that
+# workers-rs v0.9.0 pulls.
+wasm-streams = { version = "0.7.1", optional = true }
 # workers-rs v0.9.0: the version that docs/roadmap.md and ADR-0002 checked for `Container`.
 worker = { version = "0.9.0", optional = true }
 
 [dev-dependencies]
 # The contract tests drive the real agent router, in process.
 axum = { version = "0.8.9", default-features = false }
+# Compresses the tarballs of the seed tests, generated at test time: the version that krixis-sandbox-agent pins.
+flate2 = "1.1.11"
 http-body-util = "0.1.5"
 krixis-sandbox-agent = { path = "../krixis-sandbox-agent", features = ["server"] }
 similar-asserts = "2.0.0"
+# Writes the tarballs of the seed tests: the version that krixis-sandbox-agent pins, without xattr.
+tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5.3", features = ["util"] }

@@ -7,8 +7,10 @@ use alloc::vec::Vec;
 
 use krixis_core::id::CommandId;
 use krixis_core::run::Agent;
+use krixis_core::units::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::github::RunBase;
 use crate::intent::Intent;
 
 /// The loop's own data about a run, stored next to the state in the same commits.
@@ -32,6 +34,15 @@ pub struct RunContext {
     /// The baseline of the sandbox workspace, recorded before the first sandbox call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<SandboxBaseline>,
+    /// The base of the run, resolved once before the first sandbox call: the workspace is seeded
+    /// from its commit, the commit of the run has it as its parent, and the pull request targets
+    /// its branch (issue #7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<RunBase>,
+    /// The author and committer date of the commit of the run, fixed before the first attempt of
+    /// the push, so that a retry builds the same commit (issue #7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_at: Option<Timestamp>,
     /// The last command that failed, and why. `CommandFailed` carries no message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<CommandError>,
@@ -47,6 +58,8 @@ impl RunContext {
             last_triage: None,
             findings: Vec::new(),
             baseline: None,
+            base: None,
+            committed_at: None,
             last_error: None,
         }
     }

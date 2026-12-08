@@ -4,7 +4,8 @@
 //! The HTTP protocol between `krixis-sandbox-client` and `krixis-sandbox-agent`.
 //!
 //! Requests and responses are JSON, except the patch, as raw bytes, that [`DIFF`] returns and
-//! [`SECRET_SCAN`] takes. Every error is an [`ErrorBody`].
+//! [`SECRET_SCAN`] takes, and the gzip tarball, as raw bytes, that [`SEED`] takes. Every error is
+//! an [`ErrorBody`].
 //!
 //! A command runs as a job, so that each step of the run's Durable Object fits in one alarm:
 //!
@@ -48,6 +49,22 @@ pub const DIFF: &str = "/v1/diff";
 pub const SECRET_SCAN: &str = "/v1/secret-scan";
 /// The content type of the patch that [`DIFF`] returns and [`SECRET_SCAN`] takes.
 pub const PATCH_CONTENT_TYPE: &str = "text/x-diff";
+/// `POST` a gzip tarball of the repository at one commit, as raw bytes, on [`seed_path`]: extract
+/// it into the empty workspace. Answers a [`SeedResponse`].
+///
+/// The control plane downloads the tarball from GitHub and streams it here: the sandbox reaches
+/// no host and holds no credential. The agent strips the one top-level directory that GitHub
+/// writes, and refuses absolute paths, `..`, links that leave the workspace, device files and
+/// special modes, with caps on the archive, its entries and their bytes. It extracts into a
+/// staging directory first, so a refused or cut archive leaves the workspace empty.
+///
+/// The same commit twice, in one boot, is the same seed: the agent answers what it extracted the
+/// first time and reads nothing. A non-empty workspace that this boot did not seed is refused.
+pub const SEED: &str = "/v1/workspace/seed";
+/// The content type of the tarball that [`SEED`] takes.
+pub const ARCHIVE_CONTENT_TYPE: &str = "application/gzip";
+/// The query parameter of [`seed_path`] that names the commit of the tarball.
+pub const COMMIT: &str = "commit";
 /// The content type of every other body.
 pub const JSON_CONTENT_TYPE: &str = "application/json";
 /// The query parameter of [`job_path`] that sets how long the request waits for the job to end.
@@ -56,6 +73,21 @@ pub const WAIT_MS: &str = "wait_ms";
 /// The path of one job: `GET` returns its status, `DELETE` kills it and forgets it.
 pub fn job_path(job_id: &JobId) -> String {
     format!("{JOBS}/{job_id}")
+}
+
+/// The path of a seed of the workspace from the tarball of `commit`. The caller checks the commit
+/// with [`is_commit_id`] first: it goes into the query of the URL.
+pub fn seed_path(commit: &str) -> String {
+    format!("{SEED}?{COMMIT}={commit}")
+}
+
+/// Whether `value` is the id of a Git commit as GitHub names it: 40 lowercase hexadecimal digits,
+/// a SHA-1.
+pub fn is_commit_id(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// The longest job id, in bytes.
@@ -317,6 +349,24 @@ pub struct BaselineResponse {
     pub tree: String,
 }
 
+/// The answer of [`SEED`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedResponse {
+    /// The boot id of the agent that holds the workspace. The baseline must come from the same
+    /// boot: another boot id means that the container restarted, and the workspace is gone.
+    pub boot_id: String,
+    /// The commit of the tarball, as the request named it.
+    pub commit: String,
+    /// How many regular files the workspace received.
+    pub files: u64,
+    /// How many directories, the workspace itself left out.
+    pub directories: u64,
+    /// How many symbolic links, each one inside the workspace.
+    pub symlinks: u64,
+    /// How many bytes the files hold.
+    pub bytes: u64,
+}
+
 /// The body of [`DIFF`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffRequest {
@@ -417,6 +467,15 @@ pub enum ErrorCode {
     /// crashed, timed out, exited with an unexpected code or wrote a report that does not parse.
     /// HTTP 500.
     SecretScanFailed,
+    /// [`SEED`] found a workspace that is not empty, or that this boot seeded from another commit.
+    /// HTTP 409.
+    WorkspaceNotEmpty,
+    /// [`SEED`] refused the tarball: not a gzip tarball, or an entry that the agent does not
+    /// extract. HTTP 422.
+    InvalidArchive,
+    /// The tarball of [`SEED`] is larger than a cap of the agent: its bytes, its entries or the
+    /// bytes of its files. HTTP 413.
+    ArchiveTooLarge,
     /// A file system error. HTTP 500.
     Io,
 }
@@ -428,9 +487,9 @@ impl ErrorCode {
             Self::InvalidRequest | Self::InvalidPath => 400,
             Self::OutsideWorkspace => 403,
             Self::NotFound | Self::JobNotFound => 404,
-            Self::JobConflict | Self::NoBaseline => 409,
-            Self::PayloadTooLarge | Self::PatchTooLarge => 413,
-            Self::SpawnFailed => 422,
+            Self::JobConflict | Self::NoBaseline | Self::WorkspaceNotEmpty => 409,
+            Self::PayloadTooLarge | Self::PatchTooLarge | Self::ArchiveTooLarge => 413,
+            Self::SpawnFailed | Self::InvalidArchive => 422,
             Self::TooManyJobs => 429,
             Self::DiffFailed | Self::SecretScanFailed | Self::Io => 500,
         }
@@ -444,7 +503,7 @@ mod tests {
 
     use super::{
         Content, ErrorCode, ExecRequest, JOB_ID_MAX_LEN, JobEnd, JobId, JobState, JobStatus,
-        Output, RefusedFile, SecretFinding, SecretScanResponse, job_path,
+        Output, RefusedFile, SecretFinding, SecretScanResponse, is_commit_id, job_path, seed_path,
     };
 
     #[test]
@@ -585,5 +644,29 @@ mod tests {
         assert_eq!(ErrorCode::JobNotFound.status(), 404);
         assert_eq!(ErrorCode::TooManyJobs.status(), 429);
         assert_eq!(ErrorCode::SecretScanFailed.status(), 500);
+        assert_eq!(ErrorCode::WorkspaceNotEmpty.status(), 409);
+        assert_eq!(ErrorCode::ArchiveTooLarge.status(), 413);
+        assert_eq!(ErrorCode::InvalidArchive.status(), 422);
+    }
+
+    #[test]
+    fn a_seed_names_a_full_lowercase_commit_id() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+
+        assert!(is_commit_id(commit));
+        assert_eq!(
+            seed_path(commit),
+            "/v1/workspace/seed?commit=0123456789abcdef0123456789abcdef01234567"
+        );
+        for value in [
+            "",
+            "0123456",
+            "0123456789ABCDEF0123456789ABCDEF01234567",
+            "0123456789abcdef0123456789abcdef0123456g",
+            "0123456789abcdef0123456789abcdef012345678",
+            "0123456789abcdef0123456789abcdef0123456&",
+        ] {
+            assert!(!is_commit_id(value), "should refuse {value:?}");
+        }
     }
 }

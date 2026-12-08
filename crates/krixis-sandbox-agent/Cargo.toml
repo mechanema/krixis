@@ -19,8 +19,11 @@ default = ["server"]
 server = [
   "dep:axum",
   "dep:cap-std",
+  "dep:flate2",
+  "dep:http-body-util",
   "dep:rustix",
   "dep:serde_json",
+  "dep:tar",
   "dep:tokio",
   "dep:tracing",
   "dep:tracing-subscriber",
@@ -52,11 +55,19 @@ axum = { version = "0.8.9", optional = true, default-features = false, features 
 ] }
 # Opens files below the workspace directory only, symlinks included (openat2 RESOLVE_BENEATH on Linux).
 cap-std = { version = "4.0.3", optional = true }
+# Decompresses the gzip tarball of the seed (issue #7), with its pure Rust backend, miniz_oxide: no C zlib.
+flate2 = { version = "1.1.11", optional = true }
+# Reads the body of the seed one frame at a time, so that the tarball is spooled to disk and never held in memory.
+http-body-util = { version = "0.1.5", optional = true }
 # Kills the process group of a command, without unsafe code.
 rustix = { version = "1.1.6", optional = true, features = ["process"] }
 # Reads the JSON report of the secret scanner, gitleaks: the rule and the line of each finding.
 serde_json = { version = "1.0.154", optional = true }
+# Reads the entries of the tarball of the seed: the agent checks and writes each one itself, never `unpack`. Without
+# its default `xattr` feature: the agent writes no extended attribute.
+tar = { version = "0.4.46", optional = true, default-features = false }
 tokio = { version = "1.54.1", optional = true, features = [
+  "fs",
   "io-util",
   "macros",
   "net",

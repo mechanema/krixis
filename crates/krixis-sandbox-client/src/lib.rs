@@ -37,4 +37,4 @@ pub mod transport;
 
 pub use client::{ClientError, SandboxClient};
 pub use krixis_sandbox_agent::protocol;
-pub use transport::{HttpRequest, HttpResponse, Method, Transport, TransportError};
+pub use transport::{BodyChunks, HttpRequest, HttpResponse, Method, Transport, TransportError};

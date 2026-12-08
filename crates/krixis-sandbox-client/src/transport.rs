@@ -60,3 +60,18 @@ pub trait Transport {
         request: HttpRequest,
     ) -> impl Future<Output = Result<HttpResponse, TransportError>>;
 }
+
+/// A request body that a transport streams, one chunk at a time, instead of holding it whole: the
+/// tarball of the seed, which the run's Durable Object streams from GitHub to the agent.
+#[expect(
+    async_fn_in_trait,
+    reason = "no Send bound on purpose: the Workers runtime runs one thread per isolate"
+)]
+pub trait BodyChunks {
+    /// The next chunk, `None` at the end of the body, or why the body stops.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the body cannot go on: the transport then cuts the request.
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String>;
+}

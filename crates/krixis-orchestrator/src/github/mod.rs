@@ -36,18 +36,27 @@
 //!
 //! - The question and the notice are issue comments, each with the hidden marker of its command:
 //!   a retry finds the comment of an earlier attempt instead of posting it twice.
-//! - The commit to the fork and the pull request fail with [`GitHubError::NotBuilt`] after their
-//!   checks: issue #7 builds them. The loop fails them before the client, so that they take no slot
-//!   of the cap.
+//! - The commit to the fork and the pull request (issue #7): the client applies the final patch to
+//!   the files of the base commit, creates the blobs, the tree, the commit and the branch of the
+//!   run on the fork with the Git Data API, then opens the pull request from that branch
+//!   ([`apply`], and the module `push`). A retry finds the branch and the pull request of an
+//!   earlier attempt.
 //! - [`GitHubWriter`] is the port of the loop: the client, or [`NoGitHub`] for a host without an
 //!   App.
+//!
+//! # The reads
+//!
+//! The base of a run and the tarball of its target commit (issue #7) pass the check point as
+//! reads: `managed_repositories`, and no slot of the daily write cap. Each mints its own token on
+//! the managed repository, with `contents: read`. The link of the tarball carries a credential, and
+//! is handled as a token ([`ArchiveLink`]).
 //!
 //! # Facts
 //!
 //! Checked on 2026-12-03 against the GitHub documentation and the REST API description of GitHub,
 //! version 2026-03-10, the version the client sends:
 //!
-//! - every request carries a `User-Agent`, and `Accept: application/vnd.github+json`;
+//! - every request of the API carries a `User-Agent`, and `Accept: application/vnd.github+json`;
 //! - `GET /repos/{owner}/{repo}/installation` takes the App JWT and returns the installation of
 //!   the repository;
 //! - `POST /app/installations/{installation_id}/access_tokens` takes the JWT, and `repositories`
@@ -60,12 +69,15 @@
 //!   destination account: the operator creates the fork instead, and the client checks it
 //!   ([`check_fork`]).
 
+pub mod apply;
 mod cap;
 mod client;
 mod guard;
 mod http;
 pub mod jwt;
 pub mod key;
+mod push;
+mod read;
 mod repository;
 mod route;
 mod rules;
@@ -78,12 +90,14 @@ use alloc::string::String;
 pub use cap::{
     CapError, MemoryCap, RETENTION_DAYS, Reservation, Reserved, UtcDay, WriteCap, WriteKey, decide,
 };
-pub use client::{GitHubClient, IssueComment, MAX_COMMENT_PAGES, WriteRequest, Written};
+pub use client::{GitHubClient, IssueComment, MAX_COMMENT_PAGES, Push, WriteRequest, Written};
 pub use guard::{
-    CAP_REACHED_ALERT, GuardedWrite, ManagedGuard, NoWritesYet, WRITES_OFF, WriteDenied,
-    WriteGuard, WriteKind,
+    CAP_REACHED_ALERT, GuardedRead, GuardedWrite, ManagedGuard, NoWritesYet, WRITES_OFF,
+    WriteDenied, WriteGuard, WriteKind,
 };
-pub use http::{GitHubHttp, Method};
+pub use http::{ArchiveLink, DownloadReply, GitHubHttp, Method, RedirectReply};
+pub use push::{COMMIT_EMAIL, COMMIT_NAME, MAX_BLOB_BYTES, MAX_PUSH_FILES, iso8601};
+pub use read::{ReadRequest, RunBase};
 pub use repository::{Repository, RepositoryError};
 pub use route::{
     ForkError, NewPullRequest, PullRequestText, Route, RouteError, already_exists, branch,
@@ -92,7 +106,7 @@ pub use route::{
 pub use rules::{approval_rulesets, cannot_bypass};
 pub use settings::{GitHubSettings, SettingsError};
 pub use token::{Access, InstallationToken, Permissions};
-pub use writer::{GitHubWriter, NO_GITHUB, NoGitHub};
+pub use writer::{GitHubWriter, NO_GITHUB, NoArchive, NoGitHub};
 
 use crate::gateway::HttpError;
 use jwt::SignError;
@@ -120,6 +134,39 @@ pub enum GitHubError {
     /// A pull request needs the base branch of the managed repository.
     #[error("the pull request has no base branch")]
     MissingBase,
+    /// The base of the run, its branch or its target commit, is refused.
+    #[error("invalid base of the run: {0}")]
+    InvalidBase(String),
+    /// The commit cannot be built from the patch: the push carries none, the patch holds what the
+    /// final diff gate refuses, or its content does not apply.
+    #[error("cannot build the commit from the patch: {0}")]
+    Patch(String),
+    /// The patch was not computed against the base commit: an old file differs.
+    #[error("the patch does not apply to the base commit: {0}")]
+    BaseMismatch(String),
+    /// The fork does not resolve the parent of the commit, even once synced with the upstream.
+    #[error(
+        "{fork} does not hold commit {commit}, the base of the run, even after a sync of its \
+         branch with the upstream"
+    )]
+    ParentMissing {
+        /// The fork.
+        fork: Repository,
+        /// The base commit.
+        commit: String,
+    },
+    /// The branch of the run on the fork points at a commit that does not hold the change of the
+    /// run: it is never moved.
+    #[error(
+        "the branch of the run on {fork} points at commit {commit}, which does not hold the \
+         change of the run: the branch is never moved"
+    )]
+    BranchMoved {
+        /// The fork.
+        fork: Repository,
+        /// The commit of the branch.
+        commit: String,
+    },
     /// The App JWT cannot be signed.
     #[error("cannot sign the JWT of the GitHub App: {0}")]
     Sign(#[source] SignError),
@@ -219,17 +266,10 @@ pub enum GitHubError {
     /// The host has no GitHub App, or cannot build its client.
     #[error("the GitHub App is not configured: {0}")]
     NotConfigured(String),
-    /// The write passed every check, and is not built yet.
-    #[error("the {kind:?} write is not built yet: {NOT_BUILT}")]
-    NotBuilt {
-        /// The kind of write.
-        kind: WriteKind,
-    },
+    /// A pull request needs its title and its description.
+    #[error("the pull request has no title")]
+    MissingPullRequest,
 }
-
-/// Why the commit and the pull request fail.
-pub const NOT_BUILT: &str =
-    "issue #7 builds the commit through the Git Data API and the pull request";
 
 #[cfg(test)]
 mod tests;

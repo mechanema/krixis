@@ -15,12 +15,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use http_body_util::BodyExt as _;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
@@ -28,9 +29,11 @@ use crate::diff::{DiffError, Differ};
 use crate::jobs::{JobError, JobLimits, Jobs};
 use crate::protocol::{
     self, BaselineResponse, DiffRequest, ErrorBody, ErrorCode, ExecRequest, HealthResponse, JobId,
-    JobStatus, ReadRequest, ReadResponse, SecretScanResponse, WriteRequest, WriteResponse,
+    JobStatus, ReadRequest, ReadResponse, SecretScanResponse, SeedResponse, WriteRequest,
+    WriteResponse,
 };
 use crate::scan::{ScanError, Scanner, ScannerConfig};
+use crate::seed::{BodyChunks, SeedError, SeedLimits, Seeder};
 use crate::workspace::{Workspace, WorkspaceError};
 
 /// The settings of one agent.
@@ -58,6 +61,8 @@ pub struct AgentConfig {
     pub max_diff_limit: u64,
     /// The secret scanner of the `SecretScan` hard gate.
     pub secret_scan: ScannerConfig,
+    /// The caps of the seed of the workspace.
+    pub seed: SeedLimits,
 }
 
 impl Default for AgentConfig {
@@ -73,6 +78,7 @@ impl Default for AgentConfig {
             default_diff_limit: 16 * 1024 * 1024,
             max_diff_limit: 64 * 1024 * 1024,
             secret_scan: ScannerConfig::default(),
+            seed: SeedLimits::default(),
         }
     }
 }
@@ -122,6 +128,7 @@ struct Inner {
     differ: Differ,
     jobs: Jobs,
     scanner: Scanner,
+    seeder: Seeder,
     config: AgentConfig,
 }
 
@@ -145,6 +152,16 @@ impl AppState {
         let differ = Differ::new(&config.state_dir, workspace.root());
         let jobs = Jobs::new(config.jobs.clone(), Arc::clone(&boot_id));
         let scanner = Scanner::new(config.secret_scan.clone());
+        let seeder = Seeder::new(
+            &config.state_dir,
+            workspace.root(),
+            config.seed,
+            Arc::clone(&boot_id),
+        )
+        .map_err(|source| ServeError::StateDir {
+            path: config.state_dir.clone(),
+            source,
+        })?;
         Ok(Self {
             inner: Arc::new(Inner {
                 boot_id,
@@ -152,6 +169,7 @@ impl AppState {
                 differ,
                 jobs,
                 scanner,
+                seeder,
                 config,
             }),
         })
@@ -179,6 +197,11 @@ pub fn router(state: AppState) -> Router {
     let max_patch = usize::try_from(state.inner.config.max_diff_limit).unwrap_or(usize::MAX);
     Router::new()
         .route(protocol::HEALTH, get(health))
+        // The seed streams its body to disk under its own caps: no body limit applies to it.
+        .route(
+            protocol::SEED,
+            post(seed).layer(DefaultBodyLimit::disable()),
+        )
         .route(protocol::EXEC, post(exec))
         .route(
             &format!("{}/{{job_id}}", protocol::JOBS),
@@ -296,6 +319,19 @@ impl From<ScanError> for ApiError {
     }
 }
 
+impl From<SeedError> for ApiError {
+    fn from(err: SeedError) -> Self {
+        let code = match err {
+            SeedError::NotEmpty(_) => ErrorCode::WorkspaceNotEmpty,
+            SeedError::InvalidArchive(_) => ErrorCode::InvalidArchive,
+            SeedError::TooLarge(_) => ErrorCode::ArchiveTooLarge,
+            SeedError::Body(_) => ErrorCode::InvalidRequest,
+            SeedError::Io { .. } => ErrorCode::Io,
+        };
+        Self::new(code, err.to_string())
+    }
+}
+
 impl From<BytesRejection> for ApiError {
     fn from(rejection: BytesRejection) -> Self {
         let code = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -368,6 +404,55 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         version: crate::VERSION.to_owned(),
         boot_id: state.boot_id().to_owned(),
     })
+}
+
+/// The query of a seed: the commit of the tarball.
+#[derive(Debug, Deserialize)]
+struct SeedQuery {
+    commit: String,
+}
+
+/// The body of a seed request, one data frame at a time.
+struct RequestChunks(Body);
+
+impl BodyChunks for RequestChunks {
+    async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, String>> {
+        loop {
+            match self.0.frame().await? {
+                Err(err) => return Some(Err(err.to_string())),
+                Ok(frame) => {
+                    // A trailer frame carries no data: read on.
+                    if let Ok(data) = frame.into_data() {
+                        return Some(Ok(data.to_vec()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn seed(
+    State(state): State<AppState>,
+    query: Result<Query<SeedQuery>, QueryRejection>,
+    body: Body,
+) -> Response {
+    let result = async {
+        let Query(query) = query?;
+        if !protocol::is_commit_id(&query.commit) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "commit must be 40 lowercase hexadecimal digits",
+            ));
+        }
+        let response: SeedResponse = state
+            .inner
+            .seeder
+            .seed(&query.commit, &mut RequestChunks(body))
+            .await?;
+        Ok(response)
+    }
+    .await;
+    respond(&state, result)
 }
 
 async fn exec(

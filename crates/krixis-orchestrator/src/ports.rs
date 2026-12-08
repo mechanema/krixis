@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The ports of the loop that are not in another crate: the sandbox, the artifact store and the
-//! clock. The model client is [`krixis_agent::ModelClient`] and the decider is
-//! [`krixis_decider::Decider`].
+//! The ports of the loop that are not in another crate: the sandbox, the artifact store, the
+//! clock, and the archive that the GitHub port downloads and the sandbox port takes. The model
+//! client is [`krixis_agent::ModelClient`] and the decider is [`krixis_decider::Decider`].
 //!
 //! No future has a `Send` bound: the futures of `worker::Fetch` are not `Send` in Wasm, and both
 //! hosts, the run's Durable Object and the local runner, await on one thread.
@@ -11,8 +11,46 @@
 use krixis_core::units::Timestamp;
 use krixis_sandbox_agent::protocol::{
     BaselineResponse, DiffRequest, ErrorCode, ExecRequest, JobId, JobStatus, ReadRequest,
-    ReadResponse, SecretScanResponse, WriteRequest, WriteResponse,
+    ReadResponse, SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
 };
+
+/// The gzip tarball of the repository at the target commit, on its way from GitHub to the
+/// sandbox, one chunk at a time: the control plane never holds it whole (section 11, "Rust as Wasm
+/// in a Worker"). The GitHub port opens it ([`GitHubWriter::archive`]), and the sandbox port
+/// consumes it ([`Sandbox::seed`]).
+///
+/// [`GitHubWriter::archive`]: crate::github::GitHubWriter::archive
+#[expect(
+    async_fn_in_trait,
+    reason = "no Send bound on purpose: the futures of worker::Fetch are not Send, and both hosts \
+              await on one thread"
+)]
+pub trait ArchiveStream {
+    /// The next chunk, or `None` at the end of the archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ArchiveError`] when the download stops: the seed then fails, and leaves the
+    /// workspace empty.
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ArchiveError>;
+}
+
+/// A download of the archive that stopped. Its message never holds the link of the download: the
+/// link of a private repository carries a credential.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the download of the archive stopped: {0}")]
+pub struct ArchiveError(pub String);
+
+/// Where the workspace of a sandbox comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkspaceOrigin {
+    /// The workspace starts empty, as in the Container of the run: the loop seeds it from the
+    /// tarball of the target commit before it records the baseline (issue #7).
+    Empty,
+    /// The host seeded the workspace itself, as the local runner does from `--repo` (issue #23):
+    /// the loop records the baseline of the workspace as it is, and reads nothing from GitHub.
+    Host,
+}
 
 /// The sandbox agent of the run, `krixis-sandbox-agent`, with its protocol.
 ///
@@ -24,6 +62,23 @@ use krixis_sandbox_agent::protocol::{
               (the Durable Object and the local runner) await on one thread"
 )]
 pub trait Sandbox {
+    /// Where the workspace comes from: whether the loop seeds it before the baseline.
+    fn origin(&self) -> WorkspaceOrigin;
+
+    /// Seeds the empty workspace from `archive`, the gzip tarball of the repository at `commit`.
+    /// The agent strips the top-level directory of GitHub, and refuses what `git archive` never
+    /// writes. A retry of the same commit in the same boot answers the first seed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SandboxError`] when the agent cannot be reached, the workspace is not empty, or
+    /// the archive is refused: the workspace is left as it was.
+    async fn seed<A: ArchiveStream + 'static>(
+        &self,
+        commit: &str,
+        archive: A,
+    ) -> Result<SeedResponse, SandboxError>;
+
     /// Records the workspace as it is now as the baseline of [`diff`](Self::diff).
     ///
     /// # Errors

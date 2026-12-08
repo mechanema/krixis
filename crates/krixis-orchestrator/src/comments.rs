@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The text of the comments that a run posts on its issue: the question of a `clarify` outcome,
-//! and the notice of its end (issue #14).
+//! and the notice of its end (issue #14); and the message of its commit and the title and the
+//! description of its pull request (issue #7).
 //!
-//! Every text is fixed here, with the run id and the reason of the state: no model output, no
-//! Decision Model answer and no text of the issue reaches a comment, so an injected prompt cannot
-//! make the factory post what it wants. The client adds the hidden marker of the command.
+//! Every text is fixed here, with the run id, the issue number, the base and the reason of the
+//! state: no model output, no Decision Model answer and no text of the issue reaches a comment, a
+//! commit or a pull request, so an injected prompt cannot make the factory write what it wants.
+//! The client adds the hidden marker of a comment.
 
 use alloc::format;
 use alloc::string::String;
+
+use crate::github::{PullRequestText, RunBase};
 
 use krixis_core::gate::Gate;
 use krixis_core::id::RunId;
@@ -43,6 +47,37 @@ pub fn notice(run_id: &RunId, phase: Phase) -> String {
         }
     };
     format!("{reason}\n\nRun `{}`.", run_id.as_str())
+}
+
+/// The message of the commit of a run.
+#[must_use]
+pub fn commit_message(run_id: &RunId, issue: Option<u64>, base: &RunBase) -> String {
+    let about = issue.map_or_else(String::new, |issue| format!(" for issue #{issue}"));
+    format!(
+        "Krixis: change of run {run}{about}\n\n\
+         The change that the gates of run {run} passed, on top of {commit} of {branch}.",
+        run = run_id.as_str(),
+        commit = base.commit,
+        branch = base.branch,
+    )
+}
+
+/// The title and the description of the pull request of a run.
+#[must_use]
+pub fn pull_request(run_id: &RunId, issue: Option<u64>, base: &RunBase) -> PullRequestText {
+    let about = issue.map_or_else(String::new, |issue| format!(" for issue #{issue}"));
+    PullRequestText {
+        title: format!("Krixis: change of run {}{about}", run_id.as_str()),
+        body: format!(
+            "Krixis opened this pull request from run `{run}`{about}, on top of {commit} of \
+             `{branch}`. The change passed its hard gates, the Critic and the pull request review \
+             gate.\n\n\
+             A human reviews it and decides whether to merge it: Krixis cannot approve it.",
+            run = run_id.as_str(),
+            commit = base.commit,
+            branch = base.branch,
+        ),
+    }
 }
 
 /// Why a run escalated, in words.

@@ -195,6 +195,7 @@ mod tests {
             overrides: Vec::new(),
             repository: None,
             issue: None,
+            base: None,
         }
     }
 

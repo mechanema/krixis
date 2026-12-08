@@ -364,3 +364,137 @@ async fn a_scanner_that_gives_no_verdict_is_an_agent_error() {
     let err = result.expect_err("should fail closed");
     assert_eq!(err.code(), Some(ErrorCode::SecretScanFailed), "got {err:?}");
 }
+
+/// The commit of the seed tests.
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// A gzip tarball as GitHub serves it: one top-level directory, a text file, an executable and a
+/// binary file. Generated at test time.
+fn tarball(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, content, mode) in files {
+        let mut header = tar::Header::new_ustar();
+        header
+            .set_path(format!("mechanema-krixis-0123456/{path}"))
+            .expect("should set the path");
+        header.set_mode(*mode);
+        header.set_size(content.len() as u64);
+        header.set_cksum();
+        builder
+            .append(&header, *content)
+            .expect("should append the file");
+    }
+    let tar = builder.into_inner().expect("should finish the tarball");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &tar).expect("should compress");
+    encoder.finish().expect("should compress")
+}
+
+fn repository() -> Vec<u8> {
+    tarball(&[
+        ("src/lib.rs", b"pub fn f() {}\n", 0o664),
+        ("run.sh", b"#!/bin/sh\n", 0o775),
+        ("logo.bin", &[0, 159, 146, 150, 255], 0o664),
+    ])
+}
+
+#[tokio::test]
+async fn a_seeded_workspace_is_the_baseline_of_the_patch() {
+    let sandbox = Sandbox::new();
+
+    let seed = sandbox
+        .client
+        .seed(COMMIT, repository())
+        .await
+        .expect("should seed");
+    let baseline = sandbox.client.baseline().await.expect("should record");
+    sandbox
+        .client
+        .write(&WriteRequest {
+            path: "src/lib.rs".to_owned(),
+            content: Content::text("pub fn g() {}\n"),
+        })
+        .await
+        .expect("should write");
+    let patch = sandbox
+        .client
+        .diff(&DiffRequest::default())
+        .await
+        .expect("should diff");
+
+    assert_eq!(seed.boot_id, baseline.boot_id, "one boot seeds and records");
+    assert_eq!((seed.files, seed.bytes), (3, 14 + 10 + 5));
+    let patch = String::from_utf8(patch).expect("a text patch");
+    assert!(
+        patch.starts_with("diff --git a/src/lib.rs b/src/lib.rs\n"),
+        "only the change shows: {patch}"
+    );
+    assert_eq!(patch.matches("diff --git").count(), 1, "{patch}");
+    assert!(
+        fs::metadata(sandbox.ws().join("run.sh"))
+            .expect("should stat")
+            .permissions()
+            .mode()
+            & 0o111
+            != 0
+    );
+}
+
+#[tokio::test]
+async fn a_seed_is_idempotent_for_its_commit_and_refuses_another() {
+    let sandbox = Sandbox::new();
+    let first = sandbox
+        .client
+        .seed(COMMIT, repository())
+        .await
+        .expect("should seed");
+
+    let retry = sandbox
+        .client
+        .seed(COMMIT, repository())
+        .await
+        .expect("a retry should answer the first seed");
+    let other = sandbox
+        .client
+        .seed("89abcdef0123456789abcdef0123456789abcdef", repository())
+        .await
+        .expect_err("another commit is refused");
+
+    assert_eq!(retry, first);
+    assert_eq!(
+        other.code(),
+        Some(ErrorCode::WorkspaceNotEmpty),
+        "{other:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_seed_refuses_a_bad_archive_and_a_bad_commit() {
+    let sandbox = Sandbox::new();
+
+    let garbage = sandbox
+        .client
+        .seed(COMMIT, b"not a tarball".to_vec())
+        .await
+        .expect_err("should refuse");
+    let commit = sandbox
+        .client
+        .seed("../../etc", repository())
+        .await
+        .expect_err("should refuse");
+
+    assert_eq!(
+        garbage.code(),
+        Some(ErrorCode::InvalidArchive),
+        "{garbage:?}"
+    );
+    assert!(
+        matches!(commit, ClientError::InvalidRequest(_)),
+        "{commit:?}"
+    );
+    assert_eq!(
+        fs::read_dir(sandbox.ws()).expect("should list").count(),
+        0,
+        "the workspace stays empty"
+    );
+}

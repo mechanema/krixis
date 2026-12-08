@@ -28,14 +28,17 @@ use krixis_core::id::{CommandId, RunId};
 use krixis_core::run::GitHubWrite;
 use krixis_core::units::Timestamp;
 
+use super::apply::PlannedFile;
 use super::guard::{GuardedWrite, WriteGuard, WriteKind};
 use super::http::{GitHubHttp, Method};
 use super::jwt::{Signer, app_jwt};
+use super::push::{PullRequestPlan, check_push};
+use super::read::RunBase;
 use super::repository::{Repository, check_branch};
-use super::route::{Route, check_fork, marker, scan_comments};
+use super::route::{PullRequestText, Route, check_fork, marker, scan_comments};
 use super::rules::{approval_rulesets, cannot_bypass};
 use super::settings::GitHubSettings;
-use super::token::{InstallationToken, TokenRequest, token_from_reply};
+use super::token::{InstallationToken, Permissions, TokenRequest, token_from_reply};
 use super::{API_URL, API_VERSION, GitHubError, MEDIA_TYPE, USER_AGENT};
 use crate::gateway::HttpReply;
 
@@ -66,6 +69,26 @@ pub struct WriteRequest<'a> {
     /// The comment of [`GitHubWrite::Question`] and [`GitHubWrite::Notice`]: the issue it goes
     /// on, and its text.
     pub comment: Option<IssueComment<'a>>,
+    /// The commit of [`GitHubWrite::PushToFork`]: the final patch, and the base it applies to.
+    pub push: Option<Push<'a>>,
+    /// The title and the description of [`GitHubWrite::OpenPullRequest`].
+    pub pull_request: Option<&'a PullRequestText>,
+}
+
+/// The commit of the run on its fork (issue #7): the final patch, as the final diff gate read it,
+/// on top of the target commit.
+#[derive(Debug, Clone, Copy)]
+pub struct Push<'a> {
+    /// The final patch: the output of `git diff --binary --full-index --no-renames` against the
+    /// baseline, which the workspace was seeded from the base commit.
+    pub patch: &'a [u8],
+    /// The base of the run: the parent of the commit.
+    pub base: &'a RunBase,
+    /// The message of the commit. The loop writes it from fixed text: never model output.
+    pub message: &'a str,
+    /// The author and committer date, stored before the first attempt: a retry builds the same
+    /// commit.
+    pub committed_at: Timestamp,
 }
 
 /// A comment on an issue of the managed repository. The client adds the marker of the command.
@@ -101,10 +124,10 @@ pub enum Written {
 /// - `K` signs the App JWT with the private key of the App: Web Crypto in the Worker.
 /// - `G` is the check point of every write: [`ManagedGuard`](super::ManagedGuard) in the Worker.
 pub struct GitHubClient<H, K, G> {
-    http: H,
+    pub(super) http: H,
     signer: K,
-    guard: G,
-    settings: GitHubSettings,
+    pub(super) guard: G,
+    pub(super) settings: GitHubSettings,
 }
 
 impl<H, K, G> fmt::Debug for GitHubClient<H, K, G> {
@@ -137,11 +160,11 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
     /// Makes one write, at `now`.
     ///
     /// In order: route the write, which fixes the one repository and the permissions of its token
-    /// ([`Route`]); check what needs no request, such as the base branch or the issue of a
-    /// comment; pass the check point, before any HTTP request; mint the token; check the fork
-    /// before a push, and the rulesets of the base branch before a pull request; write; and
-    /// revoke the token, whatever happened. The comments are built; issue #7 builds the commit
-    /// and the pull request, which fail with [`GitHubError::NotBuilt`] after their checks.
+    /// ([`Route`]); check what needs no request, such as the base branch, the issue of a comment,
+    /// or the patch of a push; pass the check point, before any HTTP request; mint the token;
+    /// check the fork before a push, and the rulesets of the base branch before a pull request;
+    /// write; and revoke the token, whatever happened. See [the module of the push](super) for
+    /// the commit and the pull request.
     ///
     /// # Errors
     ///
@@ -161,9 +184,21 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         }
         // Everything the client can check alone is checked before the check point: it takes a
         // slot of the daily write cap.
-        let comment = match route.kind {
-            WriteKind::Question | WriteKind::Notice => Some(check_comment(route.kind, request)?),
-            WriteKind::PushToFork | WriteKind::OpenPullRequest => None,
+        let checked = match route.kind {
+            WriteKind::Question | WriteKind::Notice => {
+                Checked::Comment(check_comment(route.kind, request)?)
+            }
+            WriteKind::PushToFork => {
+                Checked::Push(check_push(request.push.as_ref(), request.run_id)?)
+            }
+            WriteKind::OpenPullRequest => {
+                let text = request
+                    .pull_request
+                    .filter(|text| !text.title.trim().is_empty())
+                    .ok_or(GitHubError::MissingPullRequest)?;
+                let fork = self.settings.fork_of(request.managed)?;
+                Checked::PullRequest(text, fork)
+            }
         };
         self.guard
             .authorize(&GuardedWrite {
@@ -176,21 +211,31 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
             })
             .await?;
         let token = self.token(&route, now).await?;
-        let written = match (comment, base) {
-            (Some(comment), _) => {
+        let written = match (&checked, request.push.as_ref(), base) {
+            (Checked::Comment(comment), _, _) => {
                 let marker = marker(request.run_id, request.key);
-                self.comment(&token, &comment, &marker, now).await
+                self.comment(&token, comment, &marker, now).await
             }
-            // The commit and the pull request go here (issue #7), after their checks.
-            (None, _) if route.kind == WriteKind::PushToFork => self
-                .check_fork(&token, &route.managed, now)
-                .await
-                .and(Err(GitHubError::NotBuilt { kind: route.kind })),
-            (None, Some(base)) => self
-                .require_human_approval(&token, base, now)
-                .await
-                .and(Err(GitHubError::NotBuilt { kind: route.kind })),
-            (None, None) => Err(GitHubError::MissingBase),
+            (Checked::Push(files), Some(push), _) => {
+                self.push(&token, &route.managed, request.run_id, push, files, now)
+                    .await
+            }
+            (Checked::PullRequest(text, fork), _, Some(base)) => {
+                let plan = PullRequestPlan {
+                    fork,
+                    run_id: request.run_id,
+                    base,
+                    text,
+                    draft: matches!(request.write, GitHubWrite::OpenPullRequest { draft: true }),
+                };
+                match self.require_human_approval(&token, base, now).await {
+                    Ok(()) => self.open_pull_request(&token, &plan, now).await,
+                    Err(error) => Err(error),
+                }
+            }
+            (Checked::Push(_), None, _) | (Checked::PullRequest(..), _, None) => {
+                Err(GitHubError::MissingBase)
+            }
         };
         self.revoke(&token).await;
         written
@@ -292,14 +337,34 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         route: &Route,
         now: Timestamp,
     ) -> Result<InstallationToken, GitHubError> {
+        let token = self.mint(&route.target, route.permissions, now).await?;
+        tracing::info!(
+            repository = %route.target,
+            permissions = ?route.permissions,
+            kind = ?route.kind,
+            "minted an installation token for one write"
+        );
+        Ok(token)
+    }
+
+    /// An installation token that reaches `target` only, with `permissions` and `metadata: read`.
+    /// Only [`token`](Self::token), after the check point of a write, and the reads of
+    /// [`resolve_base`](Self::resolve_base) and [`archive`](Self::archive), after the check point
+    /// of a read, call it.
+    pub(super) async fn mint(
+        &self,
+        target: &Repository,
+        permissions: Permissions,
+        now: Timestamp,
+    ) -> Result<InstallationToken, GitHubError> {
         let jwt = app_jwt(&self.signer, self.settings.app_client_id(), now)
             .await
             .map_err(GitHubError::Sign)?;
         let authorization = jwt.authorization();
-        let installation = self.installation(&authorization, &route.target).await?;
+        let installation = self.installation(&authorization, target).await?;
         let body = serde_json::to_vec(&TokenRequest {
-            repositories: [route.target.name()],
-            permissions: route.permissions,
+            repositories: [target.name()],
+            permissions,
         })
         .map_err(|error| GitHubError::Encode {
             what: "the token request",
@@ -316,14 +381,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
             )
             .await?;
         let reply = expect_status(reply, 201, what)?;
-        let token = token_from_reply(&reply.body, &route.target, route.permissions, now)?;
-        tracing::info!(
-            repository = %route.target,
-            permissions = ?route.permissions,
-            kind = ?route.kind,
-            "minted an installation token for one write"
-        );
-        Ok(token)
+        token_from_reply(&reply.body, target, permissions, now)
     }
 
     /// The id of the installation of the App on `repository`, with the App JWT.
@@ -456,7 +514,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
     }
 
     /// Sends one request to the API, with the headers that GitHub requires.
-    async fn send(
+    pub(super) async fn send(
         &self,
         method: Method,
         path: &str,
@@ -465,12 +523,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         what: &'static str,
     ) -> Result<HttpReply, GitHubError> {
         let url = format!("{API_URL}{path}");
-        let mut headers = Vec::from([
-            ("accept", MEDIA_TYPE),
-            ("authorization", authorization),
-            ("user-agent", USER_AGENT),
-            ("x-github-api-version", API_VERSION),
-        ]);
+        let mut headers = api_headers(authorization);
         if body.is_some() {
             headers.push(("content-type", "application/json"));
         }
@@ -481,8 +534,18 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
     }
 }
 
+/// The headers that GitHub requires on every request of the API, with `authorization`.
+pub(super) fn api_headers(authorization: &str) -> Vec<(&'static str, &str)> {
+    Vec::from([
+        ("accept", MEDIA_TYPE),
+        ("authorization", authorization),
+        ("user-agent", USER_AGENT),
+        ("x-github-api-version", API_VERSION),
+    ])
+}
+
 /// The `Authorization` header of `token`, if the client may still use it at `now`.
-fn usable(token: &InstallationToken, now: Timestamp) -> Result<String, GitHubError> {
+pub(super) fn usable(token: &InstallationToken, now: Timestamp) -> Result<String, GitHubError> {
     if token.is_usable(now) {
         Ok(token.authorization())
     } else {
@@ -490,6 +553,16 @@ fn usable(token: &InstallationToken, now: Timestamp) -> Result<String, GitHubErr
             repository: token.repository().clone(),
         })
     }
+}
+
+/// What the client checked of a write before the check point.
+enum Checked<'a> {
+    /// The comment of a `Question` or a `Notice`.
+    Comment(IssueComment<'a>),
+    /// The files of the commit of a `PushToFork`.
+    Push(Vec<PlannedFile>),
+    /// The text of an `OpenPullRequest`, and the fork its head is on.
+    PullRequest(&'a PullRequestText, Repository),
 }
 
 /// The comment of a `Question` or a `Notice`, checked: an issue number, and a text.
@@ -504,7 +577,7 @@ fn check_comment<'a>(
 }
 
 /// `reply` if its status is `status`, or an error that keeps the first bytes of its body.
-fn expect_status(
+pub(super) fn expect_status(
     reply: HttpReply,
     status: u16,
     what: &'static str,
@@ -512,10 +585,15 @@ fn expect_status(
     if reply.status == status {
         return Ok(reply);
     }
-    let end = reply.body.len().min(PREVIEW_LIMIT);
-    Err(GitHubError::Status {
+    Err(status_error(reply.status, &reply.body, what))
+}
+
+/// The error of a reply with an unexpected `status`, which keeps the first bytes of its `body`.
+pub(super) fn status_error(status: u16, body: &[u8], what: &'static str) -> GitHubError {
+    let end = body.len().min(PREVIEW_LIMIT);
+    GitHubError::Status {
         what,
-        status: reply.status,
-        preview: String::from_utf8_lossy(&reply.body[..end]).into_owned(),
-    })
+        status,
+        preview: String::from_utf8_lossy(&body[..end]).into_owned(),
+    }
 }

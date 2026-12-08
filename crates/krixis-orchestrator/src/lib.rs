@@ -72,17 +72,33 @@
 //!
 //! # GitHub writes
 //!
-//! `WriteGitHub` posts the question and the notice on the issue of the run through
-//! [`Ports::github`], behind the check point of issue #14: `managed_repositories` and the daily
-//! write cap of [`Settings::github`]. Each comment is fixed text with the hidden marker of its
-//! command, so a retry finds the comment of an earlier attempt. The repository and the issue of
-//! the run come from its intent, which the queue consumer fills (issue #20): a run without them
-//! fails its writes with a clear error.
+//! `WriteGitHub` goes through [`Ports::github`], behind the check point of issue #14:
+//! `managed_repositories` and the daily write cap of [`Settings::github`].
+//!
+//! - The question and the notice are fixed text on the issue of the run, with the hidden marker of
+//!   their command, so a retry finds the comment of an earlier attempt.
+//! - `PushToFork` commits the final patch, as `Publishing` stored it and as the final diff gate
+//!   read it, on the fork, on top of the base of the run (issue #7): the client applies the patch
+//!   itself, to the files of the base commit, and checks each result against the blob ids of the
+//!   patch. The date of the commit is stored before the first attempt.
+//! - `OpenPullRequest` opens the pull request from the branch of the run on the fork to the
+//!   branch of the base.
+//!
+//! The repository, the issue and the base of the run come from its intent, which the queue
+//! consumer fills (issue #20): a run without them fails its writes with a clear error.
+//!
+//! # The workspace
+//!
+//! A sandbox whose workspace starts empty ([`WorkspaceOrigin::Empty`], the Container of the run)
+//! is seeded before the first sandbox call (issue #7): the loop resolves the base of the run once
+//! and keeps it, the GitHub port opens the tarball of its target commit, a read that takes no slot
+//! of the cap, and the sandbox port streams it to the agent, under
+//! [`SandboxSettings::archive_max_bytes`]. The baseline must come from the boot of the agent that
+//! seeded the workspace. A host that seeded its workspace itself ([`WorkspaceOrigin::Host`], the
+//! local runner) reads nothing from GitHub.
 //!
 //! # What is not built yet
 //!
-//! - The commit to the fork and the pull request (issue #7): `WriteGitHub` fails them with
-//!   `CommandFailed` and an error that names issue #7, before any GitHub call.
 //! - The context strategy of issue #22: tool outputs are cut at [`Settings::output_limit`].
 //!
 //! Target: Wasm (`wasm32-unknown-unknown`) and native.
@@ -111,10 +127,13 @@ mod tests;
 
 pub use context::{CommandError, Finding, RunContext, SandboxBaseline};
 pub use error::LoopError;
-pub use intent::{Intent, IntentIssue, IntentOverride, IntentRepository};
+pub use intent::{Intent, IntentBase, IntentIssue, IntentOverride, IntentRepository};
 pub use orchestrator::{Orchestrator, Ports, Report};
 pub use policy::{Checked, RunPolicy};
-pub use ports::{ArtifactError, ArtifactStore, Clock, Sandbox, SandboxError, Stored};
+pub use ports::{
+    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, Sandbox, SandboxError,
+    Stored, WorkspaceOrigin,
+};
 pub use settings::{
     DEFAULT_DAILY_WRITE_CAP, GitHubWriteSettings, HardGateCommands, Rubrics, SandboxSettings,
     Settings,

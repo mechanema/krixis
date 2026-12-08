@@ -12,6 +12,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Range;
 
 use crate::path::{PathError, RepoPath};
 use crate::quote::{quote_two, unquote};
@@ -190,6 +191,21 @@ impl FileChange {
     }
 }
 
+/// One changed file of the patch, with where its content lies in the patch.
+///
+/// The control plane builds the commit of a run from the patch that the final diff gate read
+/// (issue #7): it applies the content of each section that this parser delimited, never one that
+/// another reading of the patch would find.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchSection {
+    /// The file, as its headers give it.
+    pub change: FileChange,
+    /// The bytes of the patch after the headers of the section, to its end: the `---` and `+++`
+    /// lines and the hunks of a text change, the `GIT binary patch` line and its two blocks of a
+    /// binary one, or nothing.
+    pub content: Range<usize>,
+}
+
 /// Why the parser refuses a line of the patch.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -332,6 +348,17 @@ pub struct PatchError {
 ///
 /// Returns [`PatchError`] at the first line that Git would not write: see [`PatchErrorKind`].
 pub fn parse_patch(patch: &[u8]) -> Result<Vec<FileChange>, PatchError> {
+    parse_sections(patch)
+        .map(|sections| sections.into_iter().map(|section| section.change).collect())
+}
+
+/// Parses `patch` as [`parse_patch`] does, and returns each changed file with the range of its
+/// content in `patch`.
+///
+/// # Errors
+///
+/// Returns [`PatchError`] as [`parse_patch`] does.
+pub fn parse_sections(patch: &[u8]) -> Result<Vec<PatchSection>, PatchError> {
     if patch.is_empty() {
         return Ok(Vec::new());
     }
@@ -343,18 +370,18 @@ pub fn parse_patch(patch: &[u8]) -> Result<Vec<FileChange>, PatchError> {
         });
     }
     let mut lines = Lines::new(patch);
-    let mut files: Vec<FileChange> = Vec::new();
+    let mut files: Vec<PatchSection> = Vec::new();
     // The index of the last file that touched each path.
     let mut touched: BTreeMap<RepoPath, usize> = BTreeMap::new();
     while let Some(first) = lines.consume() {
         let line = lines.number();
-        let file = parse_file(first, &mut lines)?;
+        let (file, content) = parse_file(first, &mut lines)?;
         for path in file.paths() {
             if let Some(&previous) = touched.get(path) {
                 let type_change = previous + 1 == files.len()
                     && files
                         .get(previous)
-                        .is_some_and(|before| is_type_change(before, &file));
+                        .is_some_and(|before| is_type_change(&before.change, &file));
                 if !type_change {
                     return Err(PatchError {
                         line,
@@ -368,7 +395,10 @@ pub fn parse_patch(patch: &[u8]) -> Result<Vec<FileChange>, PatchError> {
         for path in file.paths() {
             touched.insert(path.clone(), files.len());
         }
-        files.push(file);
+        files.push(PatchSection {
+            change: file,
+            content,
+        });
     }
     Ok(files)
 }
@@ -378,6 +408,8 @@ struct Lines<'a> {
     upcoming: Option<&'a [u8]>,
     rest: &'a [u8],
     number: usize,
+    /// The length of the whole patch.
+    len: usize,
 }
 
 impl<'a> Lines<'a> {
@@ -387,7 +419,15 @@ impl<'a> Lines<'a> {
             upcoming,
             rest,
             number: 0,
+            len: patch.len(),
         }
+    }
+
+    /// The offset in the patch of the next line, still to consume: the length of the patch at its
+    /// end. Every line ends with a newline: [`parse_sections`] checks it first.
+    fn offset(&self) -> usize {
+        let upcoming = self.upcoming.map_or(0, |line| line.len() + 1);
+        self.len - self.rest.len() - upcoming
     }
 
     /// The next line, still to consume.
@@ -463,8 +503,12 @@ struct IndexLine {
     line: usize,
 }
 
-/// Parses the section of one file, from its `diff --git` line, `first`, already consumed.
-fn parse_file(first: &[u8], lines: &mut Lines<'_>) -> Result<FileChange, PatchError> {
+/// Parses the section of one file, from its `diff --git` line, `first`, already consumed, and
+/// returns the range of its content.
+fn parse_file(
+    first: &[u8],
+    lines: &mut Lines<'_>,
+) -> Result<(FileChange, Range<usize>), PatchError> {
     let diff_line = lines.number();
     let Some(names) = first.strip_prefix(DIFF_GIT) else {
         return Err(lines.error(unexpected(first)));
@@ -547,18 +591,20 @@ fn parse_file(first: &[u8], lines: &mut Lines<'_>) -> Result<FileChange, PatchEr
         mode,
     });
 
+    let start = lines.offset();
     match content {
         Content::Empty => {}
         Content::Text => parse_text(lines, old.as_ref(), new.as_ref())?,
         Content::Binary => parse_binary(lines)?,
     }
-    Ok(FileChange {
+    let change = FileChange {
         kind,
         old,
         new,
         index: index.map(|index| index.ids),
         content,
-    })
+    };
+    Ok((change, start..lines.offset()))
 }
 
 /// Parses `old mode` and `new mode`, `new file mode` or `deleted file mode`, if any.
@@ -1112,5 +1158,35 @@ mod tests {
             "five bytes take ten characters, not five"
         );
         assert!(!is_base85_line(b"A0000\""), "`\"` is not in the alphabet");
+    }
+
+    #[test]
+    fn each_section_knows_where_its_content_lies_in_the_patch() {
+        let text = "diff --git a/a.txt b/a.txt\nindex 1111111111111111111111111111111111111111..2222222222222222222222222222222222222222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n";
+        let mode = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
+        let binary = "diff --git a/b.bin b/b.bin\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..3333333333333333333333333333333333333333\nGIT binary patch\nliteral 1\nIcmZpX000310RR91\n\nliteral 0\nHcmV?d00001\n\n";
+        let patch = format!("{text}{mode}{binary}");
+
+        let sections = super::parse_sections(patch.as_bytes()).expect("should parse");
+
+        let content: Vec<&str> = sections
+            .iter()
+            .map(|section| &patch[section.content.clone()])
+            .collect();
+        assert_eq!(
+            content,
+            [
+                "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n",
+                "",
+                "GIT binary patch\nliteral 1\nIcmZpX000310RR91\n\nliteral 0\nHcmV?d00001\n\n",
+            ]
+        );
+        assert_eq!(
+            super::parse_patch(patch.as_bytes()).expect("should parse"),
+            sections
+                .into_iter()
+                .map(|section| section.change)
+                .collect::<Vec<_>>()
+        );
     }
 }

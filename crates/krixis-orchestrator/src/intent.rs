@@ -44,6 +44,12 @@ pub struct Intent {
     /// The issue of the run, which its comments go on. The queue consumer (issue #20) fills it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<IntentIssue>,
+    /// The base of the run: the default branch of the managed repository and the target commit
+    /// (issue #7). The queue consumer (issue #20) fills the branch from the webhook. What is
+    /// missing, the loop reads from GitHub once, before the first sandbox call, and keeps with the
+    /// state of the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<IntentBase>,
 }
 
 impl Intent {
@@ -89,6 +95,19 @@ pub struct IntentIssue {
     pub number: u64,
 }
 
+/// The base of `intent.json` (section 8 of the specification): the default branch of the managed
+/// repository, which the pull request targets, and the target commit, which the workspace is
+/// seeded from and the commit of the run has as its parent. Either may be missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentBase {
+    /// The default branch of the managed repository, as the webhook names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The target commit: 40 lowercase hexadecimal digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
 /// An override of `intent.json`: one entry of the built-in forbidden list lifted for one path, in
 /// this run (section 7, "Forbidden Paths").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +138,7 @@ mod tests {
     use serde_json::json;
     use similar_asserts::assert_eq;
 
-    use super::{Intent, IntentIssue, IntentRepository};
+    use super::{Intent, IntentBase, IntentIssue, IntentRepository};
 
     fn intent(extra: &serde_json::Value) -> Intent {
         let mut value = json!({"run_id": "krixis-42", "title": "Fix", "body": "the parser"});
@@ -135,10 +154,40 @@ mod tests {
 
         assert_eq!(intent.repository, None);
         assert_eq!(intent.issue, None);
+        assert_eq!(intent.base, None);
         let error = intent.managed_repository().expect_err("no repository");
         assert!(error.contains("#20"), "{error}");
         let json = serde_json::to_value(&intent).expect("serializes");
         assert!(json.get("repository").is_none() && json.get("issue").is_none());
+        assert!(json.get("base").is_none());
+    }
+
+    #[test]
+    fn the_base_reads_its_branch_and_its_commit_and_either_may_be_missing() {
+        let full = intent(&json!({"base": {
+            "branch": "main",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+        }}));
+        let branch = intent(&json!({"base": {"branch": "main"}}));
+
+        assert_eq!(
+            full.base,
+            Some(IntentBase {
+                branch: Some("main".to_owned()),
+                commit: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+            })
+        );
+        assert_eq!(
+            branch.base,
+            Some(IntentBase {
+                branch: Some("main".to_owned()),
+                commit: None,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&branch).expect("serializes")["base"],
+            json!({"branch": "main"})
+        );
     }
 
     #[test]

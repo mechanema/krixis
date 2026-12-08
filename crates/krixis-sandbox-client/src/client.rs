@@ -7,7 +7,8 @@ use core::future::Future;
 
 use krixis_sandbox_agent::protocol::{
     self, BaselineResponse, DiffRequest, ErrorBody, ErrorCode, ExecRequest, HealthResponse, JobId,
-    JobStatus, ReadRequest, ReadResponse, SecretScanResponse, WriteRequest, WriteResponse,
+    JobStatus, ReadRequest, ReadResponse, SecretScanResponse, SeedResponse, WriteRequest,
+    WriteResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -48,6 +49,9 @@ pub enum ClientError {
     /// The container could not be started or reached.
     #[error("sandbox container: {0}")]
     Container(String),
+    /// The request is refused before it is sent.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
 }
 
 impl ClientError {
@@ -228,6 +232,33 @@ impl<T: Transport> SandboxClient<T> {
         serde_json::from_slice(&response.body).map_err(ClientError::Decode)
     }
 
+    /// Seeds the empty workspace from `archive`, the gzip tarball of the repository at `commit`.
+    ///
+    /// The whole tarball is in memory here: the local runner and the tests send it this way. The
+    /// run's Durable Object streams it instead, through
+    /// `container::ContainerTransport::seed_stream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidRequest`] when `commit` is not a full commit id, and a
+    /// [`ClientError`] when the agent cannot be reached or refuses the tarball.
+    pub async fn seed(&self, commit: &str, archive: Vec<u8>) -> Result<SeedResponse, ClientError> {
+        check_commit(commit)?;
+        let request = HttpRequest {
+            method: Method::Post,
+            path: protocol::seed_path(commit),
+            body: Some(archive),
+            content_type: protocol::ARCHIVE_CONTENT_TYPE,
+        };
+        let response = self.transport.send(request).await?;
+        decode(response)
+    }
+
+    /// The transport of the client.
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
     async fn call<B: Serialize, R: DeserializeOwned>(
         &self,
         method: Method,
@@ -263,6 +294,25 @@ impl<T: Transport> SandboxClient<T> {
 
 fn is_success(status: u16) -> bool {
     (200..300).contains(&status)
+}
+
+/// Checks that `commit` is a full commit id, as it goes into the query of the seed.
+pub(crate) fn check_commit(commit: &str) -> Result<(), ClientError> {
+    if protocol::is_commit_id(commit) {
+        Ok(())
+    } else {
+        Err(ClientError::InvalidRequest(format!(
+            "{commit:?} is not 40 lowercase hexadecimal digits"
+        )))
+    }
+}
+
+/// The JSON of a success, or the error of any other answer.
+pub(crate) fn decode<R: DeserializeOwned>(response: HttpResponse) -> Result<R, ClientError> {
+    if !is_success(response.status) {
+        return Err(error_of(response));
+    }
+    serde_json::from_slice(&response.body).map_err(ClientError::Decode)
 }
 
 /// The error of an answer that is not a success.

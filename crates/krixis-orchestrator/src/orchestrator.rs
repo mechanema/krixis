@@ -44,8 +44,9 @@ pub struct Ports<'a, S, M, X, D, A, C, G> {
     pub artifacts: &'a A,
     /// The clock.
     pub clock: &'a C,
-    /// The GitHub writes of the run, behind their check point (issue #14): the question and the
-    /// notice. A host without a GitHub App passes [`NoGitHub`](crate::github::NoGitHub).
+    /// The GitHub calls of the run, behind their check point (issue #14): the question, the
+    /// notice, the commit and the pull request, and the reads of the base and the tarball of the
+    /// run (issue #7). A host without a GitHub App passes [`NoGitHub`](crate::github::NoGitHub).
     pub github: &'a G,
 }
 

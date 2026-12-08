@@ -13,11 +13,13 @@
 //! With internet access off, the container reaches no host. An outbound intercept, which would let
 //! a build reach a controlled proxy, has no API in `workers-rs` v0.9.0 (ADR-0002).
 
+use krixis_sandbox_agent::protocol::{self, SeedResponse};
 use worker::js_sys::Uint8Array;
+use worker::wasm_bindgen::JsValue;
 use worker::{Container, ContainerStartupOptions, Fetcher, Headers, Request, RequestInit};
 
-use crate::client::ClientError;
-use crate::transport::{HttpRequest, HttpResponse, Method, Transport, TransportError};
+use crate::client::{ClientError, check_commit, decode};
+use crate::transport::{BodyChunks, HttpRequest, HttpResponse, Method, Transport, TransportError};
 
 /// The port the agent listens on, in the container.
 pub const AGENT_PORT: u16 = 8080;
@@ -125,6 +127,64 @@ impl ContainerTransport {
             init.with_body(Some(Uint8Array::from(body.as_slice()).into()));
         }
         let url = format!("http://{AGENT_HOST}{}", request.path);
+        let mut response = self
+            .port
+            .fetch_request(Request::new_with_init(&url, &init)?)
+            .await?;
+        Ok(HttpResponse {
+            status: response.status_code(),
+            body: response.bytes().await?,
+        })
+    }
+}
+
+impl ContainerTransport {
+    /// Seeds the empty workspace from the gzip tarball of `commit`, streamed from `chunks`: the
+    /// Durable Object never holds the whole tarball, only the chunk on its way. A chunk that fails
+    /// errors the stream, and the agent sees a cut body: it seeds nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidRequest`] when `commit` is not a full commit id, and a
+    /// [`ClientError`] when the agent cannot be reached or refuses the tarball.
+    pub async fn seed_stream<C: BodyChunks + 'static>(
+        &self,
+        commit: &str,
+        chunks: C,
+    ) -> Result<SeedResponse, ClientError> {
+        check_commit(commit)?;
+        let response = self
+            .fetch_stream(&protocol::seed_path(commit), chunks)
+            .await
+            .map_err(|err| ClientError::Transport(TransportError(err.to_string())))?;
+        decode(response)
+    }
+
+    async fn fetch_stream<C: BodyChunks + 'static>(
+        &self,
+        path: &str,
+        chunks: C,
+    ) -> worker::Result<HttpResponse> {
+        // `None` once the body ended or failed: the stream yields nothing after.
+        let stream = futures_util::stream::unfold(Some(chunks), |state| async move {
+            let mut chunks = state?;
+            match chunks.next_chunk().await {
+                Ok(Some(chunk)) => Some((
+                    Ok(JsValue::from(Uint8Array::from(chunk.as_slice()))),
+                    Some(chunks),
+                )),
+                Ok(None) => None,
+                Err(reason) => Some((Err(JsValue::from_str(&reason)), None)),
+            }
+        });
+        let body = wasm_streams::ReadableStream::from_stream(stream).into_raw();
+        let headers = Headers::new();
+        headers.set("content-type", protocol::ARCHIVE_CONTENT_TYPE)?;
+        let mut init = RequestInit::new();
+        init.with_method(worker::Method::Post);
+        init.with_headers(headers);
+        init.with_body(Some(body.into()));
+        let url = format!("http://{AGENT_HOST}{path}");
         let mut response = self
             .port
             .fetch_request(Request::new_with_init(&url, &init)?)

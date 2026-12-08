@@ -13,6 +13,10 @@
 //! | `KRIXIS_FORK_OWNER`      | Variable       | The account that owns the forks of the managed repositories. |
 //! | `WRITE_CAP`              | Durable Object | The ledger of the daily write cap of each repository.         |
 //!
+//! The port also makes the reads of a run (issue #7): its base, and the tarball of its target
+//! commit, which `FetchHttp` (in `src/ports.rs`) downloads as a stream, with no credential,
+//! from the link of the redirect of GitHub, and which the sandbox port streams on to the agent.
+//!
 //! `managed_repositories` and the daily write cap come with the settings of the loop
 //! (`KRIXIS_RUN_SETTINGS`, under `github`). The deployment checklist,
 //! `docs/how-to/set-up-github-app-and-fork.md`, sets them. A missing binding fails every write: the
@@ -40,7 +44,8 @@ use krixis_orchestrator::GitHubWriteSettings;
 use krixis_orchestrator::github::jwt::{SignError, Signer};
 use krixis_orchestrator::github::key::{Pkcs8Der, pkcs8_der};
 use krixis_orchestrator::github::{
-    GitHubClient, GitHubError, GitHubSettings, GitHubWriter, ManagedGuard, WriteRequest, Written,
+    GitHubClient, GitHubError, GitHubHttp, GitHubSettings, GitHubWriter, ManagedGuard, ReadRequest,
+    RunBase, WriteRequest, Written,
 };
 use wasm_bindgen::{JsCast as _, JsValue};
 use web_sys::{CryptoKey, SubtleCrypto, WorkerGlobalScope};
@@ -180,6 +185,33 @@ impl GitHubPort {
 }
 
 impl GitHubWriter for GitHubPort {
+    type Archive = <FetchHttp as GitHubHttp>::Download;
+
+    async fn resolve_base(
+        &self,
+        request: &ReadRequest<'_>,
+        branch: Option<&str>,
+        commit: Option<&str>,
+        now: Timestamp,
+    ) -> Result<RunBase, GitHubError> {
+        match &self.client {
+            Ok(client) => client.resolve_base(request, branch, commit, now).await,
+            Err(reason) => Err(GitHubError::NotConfigured(reason.clone())),
+        }
+    }
+
+    async fn archive(
+        &self,
+        request: &ReadRequest<'_>,
+        commit: &str,
+        now: Timestamp,
+    ) -> Result<Self::Archive, GitHubError> {
+        match &self.client {
+            Ok(client) => client.archive(request, commit, now).await,
+            Err(reason) => Err(GitHubError::NotConfigured(reason.clone())),
+        }
+    }
+
     async fn write(
         &self,
         request: &WriteRequest<'_>,

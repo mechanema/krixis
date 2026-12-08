@@ -17,6 +17,9 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# Reads the stream of the tarball of the target commit one chunk at a time (issue #7): the version that workers-rs
+# v0.9.0 pulls, without its default features.
+futures-util = { version = "0.3.34", default-features = false }
 # The model client trait, the Messages API types and the AI Gateway account and gateway ids.
 krixis-agent = { path = "../krixis-agent" }
 # The events and the units that the run's Durable Object receives and stores.

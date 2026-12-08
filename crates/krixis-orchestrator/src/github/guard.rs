@@ -15,6 +15,11 @@
 //!
 //! The fork is not a managed repository, so a push is checked through the managed repository it
 //! derives from, and counted on its cap: the cap of a repository bounds every write of its runs.
+//!
+//! A read passes the same check point ([`WriteGuard::authorize_read`]): the base of a run and the
+//! tarball of its target commit, on the managed repository (issue #7). Only step 1 applies: a read
+//! reaches the managed repository itself, and takes no slot of the daily write cap, since the cap
+//! is a brake on what the factory changes on GitHub, and a read changes nothing.
 
 use alloc::format;
 use alloc::string::String;
@@ -78,6 +83,16 @@ pub struct GuardedWrite<'a> {
     pub now: Timestamp,
 }
 
+/// A read that asks to pass the check point: the base of a run, or the tarball of its target
+/// commit. It reaches the managed repository of the run, and nothing else.
+#[derive(Debug, Clone, Copy)]
+pub struct GuardedRead<'a> {
+    /// The run.
+    pub run_id: &'a RunId,
+    /// The managed repository of the run: the one repository that the read reaches.
+    pub managed: &'a Repository,
+}
+
 /// A write that the check point denied.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -97,15 +112,27 @@ pub trait WriteGuard {
     ///
     /// Returns a [`WriteDenied`] when the write must not happen.
     async fn authorize(&self, write: &GuardedWrite<'_>) -> Result<(), WriteDenied>;
+
+    /// Allows `read`, or says why not. A read takes no slot of the daily write cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WriteDenied`] when the read must not happen.
+    async fn authorize_read(&self, read: &GuardedRead<'_>) -> Result<(), WriteDenied>;
 }
 
 /// A check point that denies every write, with [`WRITES_OFF`]: for a host that has no GitHub
-/// writes, such as a local run that keeps its question in its artifacts.
+/// writes, such as a local run that keeps its question in its artifacts. It has no
+/// `managed_repositories` to check a read against, so it denies every read too.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoWritesYet;
 
 impl WriteGuard for NoWritesYet {
     async fn authorize(&self, _write: &GuardedWrite<'_>) -> Result<(), WriteDenied> {
+        Err(WriteDenied(WRITES_OFF.into()))
+    }
+
+    async fn authorize_read(&self, _read: &GuardedRead<'_>) -> Result<(), WriteDenied> {
         Err(WriteDenied(WRITES_OFF.into()))
     }
 }
@@ -155,6 +182,24 @@ impl<C: WriteCap> ManagedGuard<C> {
             return Err(WriteDenied(format!(
                 "{} is not in managed_repositories: the {:?} write is denied",
                 write.managed, write.kind
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks the managed repository of a read against `managed_repositories`.
+    fn check_read(&self, read: &GuardedRead<'_>) -> Result<(), WriteDenied> {
+        if self.writes.managed_repositories.is_empty() {
+            return Err(WriteDenied(format!(
+                "managed_repositories is empty: every GitHub call is denied, the read of {} \
+                 included",
+                read.managed
+            )));
+        }
+        if !self.is_managed(read.managed) {
+            return Err(WriteDenied(format!(
+                "{} is not in managed_repositories: the read is denied",
+                read.managed
             )));
         }
         Ok(())
@@ -274,11 +319,21 @@ impl<C: WriteCap> WriteGuard for ManagedGuard<C> {
         self.check_target(write)?;
         self.take_slot(write).await
     }
+
+    async fn authorize_read(&self, read: &GuardedRead<'_>) -> Result<(), WriteDenied> {
+        self.check_read(read)?;
+        tracing::info!(repository = %read.managed, run_id = %read.run_id, "a GitHub read passed the check point");
+        Ok(())
+    }
 }
 
 impl<C: WriteCap> WriteGuard for &ManagedGuard<C> {
     async fn authorize(&self, write: &GuardedWrite<'_>) -> Result<(), WriteDenied> {
         (**self).authorize(write).await
+    }
+
+    async fn authorize_read(&self, read: &GuardedRead<'_>) -> Result<(), WriteDenied> {
+        (**self).authorize_read(read).await
     }
 }
 
@@ -292,7 +347,7 @@ mod tests {
     use krixis_core::units::Timestamp;
     use similar_asserts::assert_eq;
 
-    use super::{GuardedWrite, ManagedGuard, WriteDenied, WriteGuard, WriteKind};
+    use super::{GuardedRead, GuardedWrite, ManagedGuard, WriteDenied, WriteGuard, WriteKind};
     use crate::github::{
         CapError, GitHubSettings, MemoryCap, Repository, Reservation, Reserved, UtcDay, WriteCap,
     };
@@ -616,6 +671,43 @@ mod tests {
 
             assert!(message.contains("answered"), "{answer:?}: {message}");
         }
+    }
+
+    #[test]
+    fn a_read_is_checked_against_managed_repositories_and_takes_no_slot() {
+        let cap = MemoryCap::default();
+        let guard = ManagedGuard::new(writes(&["Mechanema/Krixis"], 1), github(), &cap);
+        let empty = ManagedGuard::new(GitHubWriteSettings::default(), github(), &cap);
+        let run_id = run_id();
+        let read = |guard: &ManagedGuard<&MemoryCap>, managed: &str| {
+            let managed = repository(managed);
+            pollster::block_on(guard.authorize_read(&GuardedRead {
+                run_id: &run_id,
+                managed: &managed,
+            }))
+        };
+
+        for _ in 0..3 {
+            assert_eq!(read(&guard, "mechanema/krixis"), Ok(()));
+        }
+        let unmanaged = denial(read(&guard, "attacker/krixis"));
+        let none = denial(read(&empty, "mechanema/krixis"));
+
+        assert_eq!(
+            cap.count(&repository("mechanema/krixis"), UtcDay::of(NOW)),
+            0,
+            "a read takes no slot"
+        );
+        assert!(
+            unmanaged.contains("is not in managed_repositories"),
+            "{unmanaged}"
+        );
+        assert!(none.contains("managed_repositories is empty"), "{none}");
+        assert_eq!(
+            authorize(&guard, WriteKind::Question, PAIR, 1, NOW),
+            Ok(()),
+            "the reads left the one slot of the day"
+        );
     }
 
     #[test]

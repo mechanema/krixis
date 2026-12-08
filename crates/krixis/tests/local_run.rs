@@ -16,10 +16,10 @@ use krixis::local::{FileStore, HostSandbox, Inputs, LocalError, OutputDir, Stop,
 use krixis_core::gate::HardGateOutcome;
 use krixis_core::run::{ActivePhase, Agent, EscalationReason, Phase};
 use krixis_core::units::DurationMs;
-use krixis_orchestrator::{RunStore as _, Sandbox, SandboxError};
+use krixis_orchestrator::{ArchiveStream, RunStore as _, Sandbox, SandboxError, WorkspaceOrigin};
 use krixis_sandbox_agent::protocol::{
     BaselineResponse, DiffRequest, ExecRequest, JobId, JobStatus, ReadRequest, ReadResponse,
-    SecretScanResponse, WriteRequest, WriteResponse,
+    SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
 };
 use similar_asserts::assert_eq;
 
@@ -64,6 +64,19 @@ impl<S> Recording<S> {
 }
 
 impl<S: Sandbox> Sandbox for Recording<S> {
+    fn origin(&self) -> WorkspaceOrigin {
+        self.inner.origin()
+    }
+
+    async fn seed<A: ArchiveStream + 'static>(
+        &self,
+        commit: &str,
+        archive: A,
+    ) -> Result<SeedResponse, SandboxError> {
+        self.record(format!("seed {commit}"));
+        self.inner.seed(commit, archive).await
+    }
+
     async fn baseline(&self) -> Result<BaselineResponse, SandboxError> {
         self.record("baseline".to_owned());
         self.inner.baseline().await

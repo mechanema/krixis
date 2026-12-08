@@ -139,56 +139,21 @@ Where they run on Cloudflare, and which Worker binds what:
 
 ### Ingress Worker and Queue
 
-Decided by [ADR-0003]. Built in [#20].
+Decided by [ADR-0003]. Proposed in [#20].
 
-- `krixis-ingress` is a Worker of its own. It serves one route, `POST /github/webhook`, and answers `404` to any other
-  request. It checks the webhook signature, the kill switch, the event, the repository and the sender, then enqueues
-  the intent. [Triggers and Authorization](#triggers-and-authorization) gives the order and the statuses.
-- It answers GitHub at once, once the message is on the queue. GitHub expects a `2XX` answer within 10 seconds
-  ([ADR-0003]). A label trigger costs at most four GitHub requests, all to the role lookup App, and only when the
-  static allow-list does not name the sender.
-- A Cloudflare Queue, `krixis-intake`, sits between the ingress and the orchestrator ([#20]). Only the ingress has its
-  producer binding, `INTAKE`. The queue consumer, in `krixis-worker`, delivers each message to the run's Durable
-  Object.
-- The message is the `IntakeMessage` of `krixis-core`, as JSON text, sent with the `text` content type: the fields of
-  [`intent.json`](#intentjson) that the ingress knows. A message holds 128 KB at most, where 1 KB is 1,000 bytes and
-  about 100 bytes of metadata count
-  ([Queues: limits](https://developers.cloudflare.com/queues/platform/limits/)). The documentation does not say how a
-  string is counted, so the ingress refuses a message above 63,000 bytes of UTF-8, half the limit, and answers `413`.
+- `krixis-ingress` is a Worker of its own. It checks the webhook signature, the kill switch, the event, the
+  repository and the sender, then enqueues the intent. [GitHub Integration](#9-github-integration) gives the order.
+- It answers GitHub at once. GitHub expects a `2XX` answer within 10 seconds ([ADR-0003]).
+- A Cloudflare Queue sits between the ingress and the orchestrator ([#20]). The queue consumer, in `krixis-worker`,
+  delivers each message to the run's Durable Object.
 - A queue consumer retries a failed message 3 times by default (`max_retries`), with an optional delay (`retry_delay`).
   After the last retry, the message goes to a dead-letter queue if one is configured, and is deleted otherwise. When one
   message of a batch fails, the whole batch is retried, unless messages were acknowledged one by one
   ([Queues: batching and retries], [Queues: dead letter queues]).
 - `workers-rs` supports queue consumers behind its `queue` feature (`#[event(queue)]`), and retries with a delay
   (`QueueRetryOptions`) ([workers-rs `worker-macros`], [workers-rs `queue.rs`]).
-- **The consumer.** It reads each message of a batch alone, as raw text, and acknowledges or retries it alone, so one
-  failure never retries the others, and its handler never fails. For each message, it builds the `Intent` and the
-  `Start` of the loop, then posts a `start` delivery to `POST /events` of the Durable Object named by the `run_id`,
-  with the delivery id as the event id:
-  - the Durable Object answers `2XX`, a duplicate included: the message is acknowledged;
-  - no answer, `429` or `5XX`, or settings that give the repository no scope: the message is retried after 15
-    seconds, then twice as long each time, up to 15 minutes;
-  - a message that is not an intake message, or a `4XX` that a retry cannot change: the message is retried at once.
-- **The dead-letter queue.** `max_retries` is 8 and `retry_delay` 15 seconds, the delay of a batch whose handler
-  failed. A message that fails 9 times goes to `krixis-intake-dlq`, after about 46 minutes of retries, and stays there
-  4 days without a consumer ([Queues: dead letter queues]). A malformed message cannot loop: it reaches the dead-letter
-  queue after 9 quick attempts, and stays there for an operator.
-- **Scope and limits.** The consumer takes the `allowed_paths`, the `forbidden_paths` and the `RunConfig` of an
-  issue-triggered run from its own settings, the `KRIXIS_INTAKE_SETTINGS` variable: one entry per managed repository,
-  compared without case, with a `RunConfig` for all repositories and an optional one per repository. They bound what a
-  run may change and spend, so they come from the operator, never from the issue, which anyone may write, nor from the
-  ingress, which holds only what authorizes a trigger. An entry with no `allowed_paths` fails the settings, since every
-  change would be denied. A repository with no entry starts no run: its messages are retried, then reach the
-  dead-letter queue, where the operator can replay them once the entry exists.
-- A delivery that arrives twice does no harm: the `run_id` names the Durable Object, and the Durable Object drops an
-  event it already applied ([ADR-0001]). Two copies that arrive at once both write `intent.json` to R2, with the same
-  content, then the second is dropped when its transition is applied, since the loop checks the event id again with
-  no `await` before it commits.
-- **The role lookup App.** The ingress mints its tokens with a thin client of its own: a JWT signed with Web Crypto, an
-  installation token for the one repository with `metadata: read` and nothing else, checked before use, the
-  `role_name` of the sender, then the revocation of the token. It copies the token client of `krixis-orchestrator`,
-  whose headers and reply check are private to that crate and whose permissions have no `metadata`, and does not
-  depend on the run loop.
+- [#20] proposes retries with backoff and a dead-letter queue. A delivery that arrives twice does no harm: the `run_id`
+  names the Durable Object, and the Durable Object drops an event it already applied ([ADR-0001]).
 
 ### Run Orchestrator
 
@@ -343,18 +308,66 @@ Decided by [ADR-0002] and [ADR-0003]. Proposed in [#7], [#12], [#14] and [#15].
 
 ### Git Flow
 
-Proposed in [#7] and [#15].
+Proposed in [#7] and [#15], and built in [#7].
 
-1. The control plane downloads the repository tarball at the target commit. It hands the tarball to the sandbox through
-   R2 or through the sandbox agent.
-2. The sandbox produces a binary-safe patch. The control plane stores it in R2 under `runs/<run_id>/`.
-3. The control plane runs the final diff gate ([#10]).
-4. The control plane creates blobs, a tree and a commit on the fork with the GitHub Git Data API, points a branch at the
-   commit, and opens the pull request from the fork. A blob accepts `utf-8` or `base64` content. A tree entry has a mode:
-   `100644`, `100755`, `040000`, `160000` or `120000` ([GitHub: blobs], [GitHub: trees], [GitHub: commits],
-   [GitHub: references]). The final diff gate rejects the modes it does not allow before any of these calls.
-5. No GitHub token appears in the sandbox environment, files or logs. A test asserts it ([#7]). Commands that reach
-   GitHub, such as `git clone`, `git fetch` and `git push`, are denied in the sandbox ([#12]).
+1. **The base.** The base of a run is the branch of the managed repository that the pull request targets, and the
+   target commit. The intent carries what it knows (`base` in [`intent.json`](#intentjson)): the queue consumer puts the
+   default branch of the webhook there ([#20]). Before the first sandbox call of the run, the control plane reads what is
+   missing, once: the default branch (`GET /repos/{owner}/{repo}`, `default_branch`), and the commit that the branch
+   points at (`GET /repos/{owner}/{repo}/git/ref/heads/<branch>`). It keeps the base with the state of the run, so that a
+   retry, the commit and the pull request use the same commit, even when the branch moves on. A run that ends before its
+   first sandbox call, such as one that triage closes, reads nothing.
+2. **The tarball.** The control plane downloads the tarball of the target commit
+   (`GET /repos/{owner}/{repo}/tarball/{commit}`, `contents: read`) and streams it to the sandbox agent, which extracts it
+   into the empty workspace (`POST /v1/workspace/seed`). Then the control plane records the baseline, which must come
+   from the boot of the agent that seeded the workspace.
+    - **Through the sandbox agent, not R2.** The sandbox has no credential and no internet access, so it reads neither R2
+      nor GitHub: R2 would be one more copy that the control plane streams to the agent anyway. The tarball is not an
+      artifact of the run, since the target commit names it.
+    - **Streamed, never held whole.** The Worker reads the response one chunk at a time and writes each chunk to the
+      request to the container ([Workers: streams](https://developers.cloudflare.com/workers/runtime-apis/streams/)), so
+      the 128 MB of an isolate bound one chunk, not the tarball. The control plane stops the download at 256 MiB by
+      default (`sandbox.archive_max_bytes` in the settings of the loop), and the agent has caps of its own: 256 MiB of
+      tarball, 2 GiB once decompressed, headers included, and 200,000 entries. Each cap fails the seed.
+    - **The link is a credential.** GitHub answers `302 Found`, and documents that "for private repositories, these links
+      are temporary and expire after five minutes"
+      ([GitHub: download a tarball](https://docs.github.com/en/rest/repos/contents#download-a-repository-archive-tar)). A
+      link that opens a private archive with no `Authorization` header carries its own credential, so the client handles
+      it as a token: never logged, stored, put in an error message or sent to the sandbox. The request with the
+      installation token never follows the redirect, since the Workers runtime forwards every header, `Authorization`
+      included, to the target of a redirect that it follows
+      ([Workers: Request](https://developers.cloudflare.com/workers/runtime-apis/request/)). The token is revoked before
+      the download, which carries no credential of the client.
+    - **The extraction.** The agent extracts into a staging directory of its state directory, then moves the tree into
+      the workspace. It strips the one top-level directory that GitHub writes, and refuses an absolute path, a `.`, `..`
+      or `.git` segment, a hard link, a device file, a FIFO, a setuid, setgid or sticky bit, a symbolic link that is
+      absolute or leaves the workspace, an entry under a symbolic link, and a path written twice. A file keeps only its
+      executable bit. A refused or cut tarball leaves the workspace empty.
+    - **Retries.** The agent records the commit it seeded, for its boot: the same commit again answers the first seed and
+      reads nothing, another commit is refused, and so is a workspace that is not empty and that this boot did not seed.
+      A retry after a restart never builds on a stale or half-written workspace.
+    - The tarball holds what `git archive` writes: a file marked `export-ignore` is missing, and `export-subst` changes
+      another. A patch that touches such a file fails the commit of step 5, since its old side is not the base commit.
+3. **The patch.** The sandbox produces a binary-safe patch: `git diff --cached --binary --full-index --no-renames`
+   against the baseline tree, with Git 2.47.3 and no configuration, hook, external diff or text conversion
+   ([Final Diff Gate](#final-diff-gate)). The control plane stores it in R2 under `runs/<run_id>/`, as it is: under
+   `context/` for each `Coding` iteration, and the final one under `patches/` in `Publishing`
+   ([R2 Layout](#r2-layout)).
+4. **The gates.** The final diff gate ([#10]) and the secret scan read that stored patch. `Publishing` runs the final
+   diff gate again on the final patch before the commit.
+5. **The commit.** The control plane builds the commit from the patch that the gate read, never from a file of the
+   sandbox, on the fork, with the Git Data API ([GitHub: blobs], [GitHub: trees], [GitHub: commits],
+   [GitHub: references]). A blob accepts `utf-8` or `base64` content. A tree entry has a mode: `100644`, `100755`,
+   `040000`, `160000` or `120000`; the final diff gate rejects the modes it does not allow before any of these calls. See
+   [Pull Requests from a Fork](#pull-requests-from-a-fork).
+6. **The pull request.** It opens from the branch of the run on the fork to the branch of the base.
+7. No GitHub token appears in the sandbox environment, files or logs ([#7]). The control plane passes the container no
+   variable (its startup options set none), the agent passes each job only `PATH`, `HOME`, the locale and the
+   directories of the toolchain, and no request of the control plane to the agent carries an installation token, the App
+   JWT or the link of a tarball. A test runs a whole
+   run, from the intent to the pull request, with the real GitHub client over a fake GitHub, and looks for each of them
+   in every request to the sandbox agent, in the logs, in the artifacts and in the state of the run. Commands that
+   reach GitHub, such as `git clone`, `git fetch` and `git push`, are denied in the sandbox ([#12]).
 
 ## 6. Run Lifecycle
 
@@ -1256,20 +1269,20 @@ Every artifact records the time and identifiers that the Durable Object passed i
 
 ### `intent.json`
 
-| Field                              | Meaning                                                                                                                    |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `run_id`                           | The run identifier ([#20]).                                                                                                |
-| `source`                           | `label`, `schedule` or `command`.                                                                                          |
-| `delivery_id`                      | The `X-GitHub-Delivery` header of the triggering delivery, in lowercase, for a label ([#20]).                              |
-| `repository`                       | Owner and name. It must be in `managed_repositories` ([ADR-0003]).                                                         |
-| `issue`                            | Number, title and body. Title and body are untrusted.                                                                      |
-| `requester`                        | Login of the sender of the label event ([ADR-0003]).                                                                       |
-| `authorized_by`                    | The rule that allowed the sender: `allow_list`, or `repository_role` with its `role` ([ADR-0003], [#20]).                  |
-| `base`                             | Default branch, from the payload of the trigger ([#20]), and target commit ([#7]).                                         |
-| `allowed_paths`, `forbidden_paths` | Scope of the change ([#10], [#11]), from the settings of the queue consumer ([#20]).                                       |
-| `overrides`                        | Entries of the built-in forbidden list that a maintainer lifted for one path each, in this run, with who and when ([#11]). |
-| `limits`                           | Budget, maximum duration, plan attempts, remediation rounds ([#19]), from the settings of the queue consumer.              |
-| `received_at`                      | When the ingress accepted the trigger, in milliseconds since the Unix epoch.                                               |
+| Field                              | Meaning                                                                                                                                                         |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run_id`                           | The run identifier ([#20]).                                                                                                                                     |
+| `source`                           | `label`, `schedule` or `command`.                                                                                                                               |
+| `delivery_id`                      | The `X-GitHub-Delivery` header of the triggering delivery, in lowercase, for a label ([#20]).                                                                   |
+| `repository`                       | Owner and name. It must be in `managed_repositories` ([ADR-0003]).                                                                                              |
+| `issue`                            | Number, title and body. Title and body are untrusted.                                                                                                           |
+| `requester`                        | Login of the sender of the label event ([ADR-0003]).                                                                                                            |
+| `authorized_by`                    | The rule that allowed the sender: `allow_list`, or `repository_role` with its `role` ([ADR-0003], [#20]).                                                       |
+| `base`                             | `branch`, the default branch from the trigger payload, and `commit`, the target commit as 40 lowercase hexadecimal digits. Either may be missing ([#7], [#20]). |
+| `allowed_paths`, `forbidden_paths` | Scope of the change, from the queue consumer settings ([#10], [#11], [#20]).                                                                                    |
+| `overrides`                        | Entries of the built-in forbidden list that a maintainer lifted for one path each, in this run, with who and when ([#11]).                                      |
+| `limits`                           | Budget, maximum duration, plan attempts, remediation rounds, from the queue consumer settings ([#19], [#20]).                                                   |
+| `received_at`                      | When the ingress accepted the trigger, in milliseconds since the Unix epoch.                                                                                    |
 
 ### `plan.json`
 
@@ -1323,29 +1336,15 @@ runs/<run_id>/
 
 ### `run_id`
 
-Built in [#20], for the label trigger.
+Proposed in [#20].
 
 - A `run_id` starts with `krixis-` and uses only `[a-z0-9-]`, so it is safe in R2 keys.
-- It is derived from the trigger. The `run_id` of a label trigger is `krixis-` and the first 32 lowercase hexadecimal
-  digits, 128 bits, of the SHA-256 digest of five lines joined by `\n`: `krixis-run-id/v1`, `label`, `<owner>/<name>` in
-  lowercase, the issue number in decimal, and the `X-GitHub-Delivery` header in lowercase. For example, issue 42 of
-  `mechanema/krixis` delivered as `72d3162e-cc78-11e3-81ab-4c9367dc0958` is
-  `krixis-9081e9644185d1153ebede846efaad8f`.
-  - The first line versions the digest, and the second names the kind of trigger, so a schedule or a command never
-    shares the id of a label.
-  - No line can hold `\n`: the ingress checks the repository as GitHub names one, and the delivery id as 1 to 64
-    hexadecimal digits and hyphens, before the digest. Two different triggers never digest the same lines.
-  - GitHub compares owners and names without case, and a delivery id is a GUID: lowercase gives each one value.
-  - Among a billion runs, the chance that two share 128 bits is about 10^-21.
-- The inputs of schedules and commands are open: a schedule has no delivery id, and the command surface has no ADR
-  ([ADR-0003]).
+- It is derived from the trigger, for example a digest of the repository, the issue and the delivery id. The digest and
+  the inputs for schedules and commands are open.
 - It names the run's Durable Object through `id_from_name`, so creating the same run twice reaches the same object
-  ([ADR-0001]). The event id of the start is the delivery id, so the object drops a redelivered start.
+  ([ADR-0001]).
 - A redelivered webhook keeps the same `X-GitHub-Delivery` header, so a redelivery does not start a second run
-  ([ADR-0003]). Applying the label again is a new delivery, so a new run.
-- The signature covers the body, not the headers. Whoever holds a signed delivery, such as an administrator of the
-  webhook who reads its delivery log, can send it again under another `X-GitHub-Delivery` header and start a second
-  run for the same trigger, as the same requester. This is open: see [Open Questions](#13-open-questions).
+  ([ADR-0003]).
 
 ## 9. GitHub Integration
 
@@ -1353,47 +1352,19 @@ Decided by [ADR-0003]. Proposed in [#14] and [#15].
 
 ### Triggers and Authorization
 
-Decided by [ADR-0003]. Built in `krixis-ingress` ([#20]). The ingress handles each delivery in this order. An error at
-any step denies, and nothing is enqueued.
+Decided by [ADR-0003]. The ingress handles each delivery in this order. An error at any step denies, and nothing is
+enqueued.
 
 1. Read the raw body. Verify `X-Hub-Signature-256` with the webhook secret, in constant time. Answer `401` to a missing
-   or wrong signature, before any JSON parsing. The check is HMAC-SHA256 in pure Rust (`hmac` 0.13.0 and `sha2`
-   0.11.3), whose `verify_slice` compares in constant time, so the native tests run the code of the Worker, against
-   the test vector of
-   [GitHub: validating webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries).
-2. Check the kill switch ([#16]). Until [#16] decides where it lives, it is the `KRIXIS_KILL_SWITCH` variable, read as
-   `krixis-worker` reads it: only `off` lets a delivery in.
+   or wrong signature, before any JSON parsing.
+2. Check the kill switch ([#16]).
 3. Keep only `issues` with `labeled` and the label `krixis/run`, and `issue_comment` with `created`. Answer `2XX` and
    drop every other event.
-4. Check that the repository is in `managed_repositories`, ignoring case. The ingress keeps its own copy, in the
-   `KRIXIS_INGRESS_SETTINGS` variable.
-5. Deny the factory's own GitHub App and bot account: the logins of `factory_logins` in the same variable, such as
-   `<slug>[bot]`, compared without case. Settings without them are invalid, so step 5 always runs.
+4. Check that the repository is in `managed_repositories`.
+5. Deny the factory's own GitHub App and bot account.
 6. Authorize the sender.
 7. Enqueue the normalized intent, with the requester's login, the rule that allowed it and the delivery id. Answer
    `2XX`.
-
-| Outcome                                                                     | Status |
-| --------------------------------------------------------------------------- | ------ |
-| The intent is enqueued                                                      | `202`  |
-| The kill switch is on, another event, an unmanaged repository               | `200`  |
-| A denied sender, the factory, a comment checked and not delivered           | `200`  |
-| A signed body that is not the payload of its event, no valid delivery id    | `400`  |
-| A missing or wrong signature                                                | `401`  |
-| A queue message too large                                                   | `413`  |
-| A secret, the settings, the role lookup App or the queue binding is missing | `500`  |
-| The role lookup failed: no reply, another status, a token that reaches more | `502`  |
-| The queue refused the message                                               | `503`  |
-
-The errors show in the delivery log of the webhook. GitHub does not redeliver a failed delivery on its own, so an
-operator redelivers it once the cause is fixed, and the redelivery names the same run. The headers of a delivery are
-not signed: the ingress logs them only once the signature holds.
-
-**Comments.** A `created` comment is checked up to step 6, then logged and dropped: how a comment finds its run is
-open, see [Waiting for a Human](#waiting-for-a-human). A comment on an issue without the label `krixis/run` is dropped
-before step 6, since no run waits there, so the comments of strangers cost no role lookup. Step 6 then reads whether
-the author is a maintainer: on the static maintainer list, or with the Maintain or Admin role. Whether the author is the
-requester needs the run of the comment.
 
 **Labels.** The trigger label is `krixis/run`. Every GitHub label that the factory defines or applies follows the
 form `krixis/<name>`.
@@ -1407,13 +1378,6 @@ form `krixis/<name>`.
 
 A sender of type `Bot` or `Organization` passes only through the static allow-list. Repositories owned by a personal
 account rely on the static allow-list until their `role_name` values are confirmed.
-
-The ingress reads the role through the role lookup App, never the factory's App: a JWT, an installation token for the
-one repository with `metadata: read` only, then the permission of the sender. A `404` is a sender that is not a
-collaborator, so a denial. GitHub documents `role_name` only as the name of the assigned role, with the example
-`admin`. Until the other strings are confirmed ([ADR-0003], follow-up 1), the check accepts exactly `triage`, `write`,
-`maintain` and `admin`, and denies any other string. No call is made for a sender that the allow-list names, for a bot
-or an organization, or on a repository that no organization owns.
 
 **Who may resume a run.** The requester or a maintainer. See [Waiting for a Human](#waiting-for-a-human).
 
@@ -1560,19 +1524,22 @@ name of the managed repository. The client refuses a fork owner that owns the ma
 - Each write gets its own token, for one repository named in `repositories`, with the permissions of that write in
   `permissions`:
 
-| Write             | Repository of the token | Permissions            |
-| ----------------- | ----------------------- | ---------------------- |
-| `Question`        | The managed repository  | `issues: write`        |
-| `Notice`          | The managed repository  | `issues: write`        |
-| `PushToFork`      | The fork                | `contents: write`      |
-| `OpenPullRequest` | The managed repository  | `pull_requests: write` |
+| Write or read           | Repository of the token | Permissions            |
+| ----------------------- | ----------------------- | ---------------------- |
+| `Question`              | The managed repository  | `issues: write`        |
+| `Notice`                | The managed repository  | `issues: write`        |
+| `PushToFork`            | The fork                | `contents: write`      |
+| `OpenPullRequest`       | The managed repository  | `pull_requests: write` |
+| The base of the run     | The managed repository  | `contents: read`       |
+| The tarball of the base | The managed repository  | `contents: read`       |
 
 - Every token also has `metadata: read`. No token asks for `workflows`: GitHub refuses a reference update that touches a
   workflow file without it ([GitHub: permissions for GitHub Apps]), behind the final diff gate.
 - The client checks the reply before it uses the token: one repository, the one asked for, and no permission beyond the
   request and `metadata: read`. A wider token is never used.
 - The permissions of an App apply to all its installations, so the installation on the managed repositories also grants
-  `contents: write`. The client never asks for it there, and a test checks that only a token of the fork carries it.
+  `contents: write`. The client never asks for it there, and a test checks that only a token of the fork carries it. The
+  reads of [Git Flow](#git-flow) ask there for `contents: read`.
 
 **Token lifetime.** An installation token expires one hour after it is created ([GitHub: installation tokens]). The
 client mints one per write, not per run.
@@ -1621,25 +1588,90 @@ list.
 
 **The check point.** Every write goes through one client, and passes one check point after its routing and before any
 request: `managed_repositories` and the daily write cap ([Managed Repositories and Daily Write
-Cap](#managed-repositories-and-daily-write-cap)). The question and the notice are written. The commit and the pull
-request fail with `CommandFailed` and an error that names [#7], which builds them.
+Cap](#managed-repositories-and-daily-write-cap)). The question, the notice, the commit and the pull request are
+written. What the client can check alone, it checks before the check point, which takes a slot: the patch of a push
+and the text of a pull request too.
+
+The two reads of a run, its base and the tarball of its target commit, pass the same check point ([#7]):
+`managed_repositories`, ignoring case, and nothing else, since a read reaches the managed repository itself. A read
+takes no slot of the daily write cap: the cap is a brake on what the factory changes on GitHub, and a read changes
+nothing. A run makes them once, before its first sandbox call, and again only on the retries of that call. A read
+denied by the check point mints no token, like a write.
 
 - The fork is checked through its managed repository: a push is checked against the managed repository of its run, and
   its fork derives from it by a fixed rule and is checked at use.
 - The token of each write reaches one repository: a managed repository, or its fork. That is narrower than a token
   whose repository selection equals `managed_repositories`.
 
+**The commit.** Built in [#7], with the token of the fork, after the check of the fork:
+
+1. **The parent.** `GET /repos/{fork}/git/commits/{base}`, whose documented statuses are 200, 404 and 409. On a 404,
+   the client syncs the branch of the base on the fork
+   once (`POST /repos/{fork}/merge-upstream` with that `branch`, `contents: write`), then reads the parent again. A
+   parent still missing fails the push.
+2. **The old files.** The client reads the tree of the parent one directory at a time, along the paths of the patch
+   only (`GET /repos/{fork}/git/trees/{sha}`, never recursive, so never cut by the limit of 100,000 entries and 7 MB of a
+   recursive listing). Each file that the patch changes or deletes must be in the base with the mode and the full blob id
+   of the old side of the patch, and each file that it creates must not be there. Otherwise the patch was not computed
+   against the target commit, and the push fails before any write.
+3. **The new files.** The control plane applies the patch itself, section by section as the parser of the final diff
+   gate delimits them: the hunks of a text change to the old file, byte for byte, with no fuzz; the first block of a
+   `GIT binary patch`, base85 then zlib, as a literal or a Git delta against the old file. An old file whose content the
+   patch needs is read from the fork (`GET /repos/{fork}/git/blobs/{sha}`) and checked against its blob id, once its
+   tree entry gives a `size` under the cap: the schema makes `size` optional, so an entry without one fails the push. Each result
+   must have the full blob id of the `index` line: the SHA-1 of `blob <size>`, a NUL byte and the content. A file that
+   only changes its mode keeps the blob of the base. Each new blob is created in base64 (`POST /repos/{fork}/git/blobs`), and
+   GitHub must answer the same blob id. A file above 8 MiB, old or new, fails the push, and so does a patch of more than
+   1,000 files: the Worker holds one file and its base64 at a time.
+4. **The tree.** `POST /repos/{fork}/git/trees` with the tree of the parent as `base_tree`, and one entry per path of the
+   patch: its mode and its blob, or a `null` blob for a deletion.
+5. **The commit and the branch.** The branch of a run is its `run_id`. If it exists, its commit must have the tree of
+   step 4 and the base as its only parent, and the write is found; any other commit fails the push, and the branch is
+   never moved. Otherwise the client creates the commit (`POST /repos/{fork}/git/commits`), with the base as its only
+   parent, the fixed message of the run, and `Krixis <noreply@krixis.invalid>` as author and committer, at the date that
+   the run stored before the first attempt, then the branch (`POST /repos/{fork}/git/refs`, `refs/heads/<run_id>`).
+
+The commit holds exactly the bytes that the final diff gate read. Reading each changed file back from the sandbox, and
+checking its blob id against the `index` line, would bind the commit to the `index` line only: a process of the sandbox
+can change the Git directory of the agent, so that the hunks of a patch, which the secret scan, the Critic and the pull
+request review gate read, do not match its `index` line. Applying the patch in the control plane binds the commit to
+the hunks, and checking the blob id of each result against the `index` line and the old side against the base commit
+makes any disagreement fail the push, never commit something else. It costs a read of each old file that a text change
+or a binary delta needs, and the code of the applier, which the tests run against the output of `git diff`.
+
+The final diff gate rejects symbolic links, gitlinks and new executables, and `git diff --no-renames` writes no rename
+or copy: the commit refuses each of them again.
+
+**The parent on the fork.** GitHub documents that "repositories in the network share Git data", and that "commits pushed
+to any repository in a network can be accessible from other repositories in that network"
+([GitHub: about forks](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/about-forks),
+checked on 2026-12-04). It does not say whether the Git Data API of a fork resolves a commit that only the upstream
+holds, as a parent or a `base_tree`, so the client checks it, and syncs the branch of the base on the fork when it does
+not ([GitHub: sync a fork branch](https://docs.github.com/en/rest/branches/branches#sync-a-fork-branch-with-the-upstream-repository)).
+The sync merges the upstream branch into the branch of the same name on the fork: the fork copies its default branch
+only, so a base on another branch fails the push.
+
+**The pull request.** Built in [#7], with the token of the managed repository, after the check of the rulesets of the
+base branch. The title and the description are fixed text, with the run id, the issue number and the base: no model
+output and no text of the issue. `head` is `<fork owner>:<run_id>`, `base` the branch of the base of the run, and
+`draft` follows the pull request review gate.
+
 **Retries.** A `WriteGitHub` cut by an eviction comes back as `CommandFailed`, and the retry rule sends it again with
 the same idempotency key ([Run Orchestrator](#run-orchestrator)). Each write must find the one that already happened:
 
 - a comment ends with a hidden marker made of the `run_id` and the command id, and a retry looks for it on the issue
   before it posts;
-- the branch of a run is its `run_id`. A retry reads the reference before it creates it. A 422 reply never counts as
-  done: when its errors carry the code `already_exists` ([GitHub: troubleshooting the REST API]), it only sends the
-  retry to that lookup;
-- a pull request is looked up by its `head` (`GET /repos/{owner}/{repo}/pulls?head=<owner>:<branch>`) before it opens;
-- [#7] keeps the commit identical on a retry: the same tree and parent, and author and committer dates taken from the
-  stored state, never from the clock of the retry.
+- the blobs and the tree of a push are content-addressed, so a retry creates the same objects again. The branch of a run
+  is its `run_id`: a retry reads it before it creates a commit, and finds the push of an earlier attempt when its commit
+  has the same tree and the base as its only parent. A reply other than 201 to the creation of the branch, a 422
+  included, never counts as done: when its errors carry the code `already_exists`
+  ([GitHub: troubleshooting the REST API]) or the reply is lost, the client reads the branch again and applies the same
+  check. A commit created by an attempt that a crash cut before its branch stays unreferenced;
+- a pull request is looked up by its `head` (`GET /repos/{owner}/{repo}/pulls?head=<owner>:<branch>&state=all`) before
+  it opens, and again after any reply other than 201. One from the branch of the run to another base fails the write;
+- the commit is identical on a retry when GitHub signs nothing: the same tree and parent, the same message, and author
+  and committer dates taken from the stored state, never from the clock of the retry. The check of the branch compares
+  the tree and the parent, not the commit id, so a retry holds even if the commit id differs.
 
 ## 10. Operations
 
@@ -1819,7 +1851,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 
 | Issue | Open points                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Section                                                           |
 | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| [#7]  | Whether the tarball reaches the sandbox through R2 or through the sandbox agent. The patch format.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | [Git Flow](#git-flow)                                             |
+| [#7]  | Settled in [Git Flow](#git-flow): the tarball reaches the sandbox through the sandbox agent, streamed by the control plane under caps, not through R2; the patch is the output of `git diff --binary --full-index --no-renames`, stored as is, and the commit applies it in the control plane. To confirm on the first call to GitHub: whether a fork resolves a commit that only its upstream holds (the client syncs it when it does not); whether a non-recursive tree gives the `size` of a blob, optional in the schema (without it, each modified file fails the push); whether GitHub signs a commit of an App; what the `Location` of a tarball holds. Open: a base other than the default branch; the author `Krixis <noreply@krixis.invalid>`; files above 8 MiB; `export-ignore`, `export-subst`; a streamed body to a container, not run on Cloudflare.                                                             | [Git Flow](#git-flow)                                             |
 | [#9]  | Settled: gitleaks v8.30.1 on the added lines of the stored patch ([Secret Scan](#secret-scan)). Open: a process left behind by code of the change, under the same `sandbox` user, could forge the verdict. A fresh container for the scan, two users, or a second check in the control plane would close it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | [Hard Gates](#hard-gates)                                         |
 | [#10] | The rules are implemented in `krixis-policy`, and wait for approval. [#7] must build the commit from the files that the gate read, or check the tree again.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | [Final Diff Gate](#final-diff-gate)                               |
 | [#11] | How to complete the list: a manifest can name another build script, and add dependencies whose build scripts run, and `pyproject.toml` and `Cargo.toml` can hold a prek configuration. Who may set an override, and where the Durable Object logs it. Whether to also deny the names that HFS+ and NTFS map to `.git`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | [Forbidden Paths](#forbidden-paths)                               |
@@ -1830,7 +1862,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 | [#17] | Hash chain, bucket locks or both. Retention values. Redaction rules for exports.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | [Audit Trail](#audit-trail-and-retention)                         |
 | [#18] | The calibrated thresholds of each provider, model and rubric version ([#50]). The full question list of each rubric, and how many questions one call may carry ([#50], [#21]). The maintainer's review of the departures listed in [Resolution of #18](#resolution-of-18).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | [Decision Gates](#decision-gates)                                 |
 | [#19] | The maintainer's answer on [Removing the Label](#removing-the-label). The default budget and maximum duration. The number of command retries and their delays. How a resume comment or a label removal finds its run: the `run_id` digests the label's delivery id, and each of these events has its own.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | [Run Lifecycle](#6-run-lifecycle)                                 |
-| [#20] | Settled in [`run_id`](#run_id) and [Ingress Worker and Queue](#ingress-worker-and-queue): the digest of a label (SHA-256 of a versioned, lowercased repository, issue and delivery id, 128 bits); retries that double from 15 seconds to 15 minutes, `max_retries` 8, then `krixis-intake-dlq`; the scope and the `RunConfig` of an issue-triggered run come from `KRIXIS_INTAKE_SETTINGS` of the consumer, per repository. Open: the inputs of schedules and commands; how a comment finds its run, so no comment is delivered; `X-GitHub-Delivery` is not signed, so the holder of a signed delivery can send it again under another id and start a second run; the `role_name` strings of the base roles; one token client instead of two; `intent.json` lacks `requester`, `authorized_by`, `delivery_id`, `received_at` and `base` until the `Intent` of the loop holds them.                                              | [`run_id`](#run_id)                                               |
+| [#20] | The digest and its inputs for each trigger kind. Retry, backoff and dead-letter settings. Where an issue-triggered intent gets its `allowed_paths`, `forbidden_paths` and budget.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | [`run_id`](#run_id)                                               |
 | [#21] | The bundle size budget, and the crates to avoid.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)             |
 | [#22] | The size threshold and the preview size.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | [Agent Context](#agent-context)                                   |
 | [#23] | Settled: `krixis-decider` builds natively as it is, and `krixis-sandbox-client` too, with its `container` module and the `worker` crate behind a default feature that the local runner turns off. Open: a Docker container of the sandbox image, whose agent the runner reaches while the container has no network; the hard gates in a local run, which need the toolchain of the repository and gitleaks owned by root; scripted answers of the mock decider; the `limits` of `intent.json`, which the intent of the loop does not hold, so a local run reads them from its configuration.                                                                                                                                                                                                                                                                                                                                    | [Local Mode](#local-mode)                                         |
