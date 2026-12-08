@@ -40,7 +40,7 @@ As an owner of the fork owner account, register a new GitHub App ([GitHub: regis
 | Repository permission "Issues"            | Read and write | The question and the notice, posted as issue comments, and the lookup of a comment that a retry already posted.                                                            |
 | Repository permission "Metadata"          | Read-only      | Mandatory. It reads the fork and the rulesets of the base branch.                                                                                                          |
 | Every other permission                    | No access      | Above all "Administration", which edits rulesets and branch protection, and "Workflows". Krixis needs no organization or account permission.                               |
-| Webhook "Active"                          | Cleared        | The App only authenticates the factory. The webhook of the ingress has its own guide (see Related).                                                                         |
+| Webhook "Active"                          | Cleared        | The App only authenticates the factory. The webhook of the ingress has its own guide (see Related).                                                                        |
 | "Where can this GitHub App be installed?" | Any account    | A private App installs only on the account that owns it ([GitHub: public or private App]), and the managed repositories belong to others.                                  |
 
 A public App can be installed by anyone on their own repositories. Such an installation gives Krixis nothing to act on:

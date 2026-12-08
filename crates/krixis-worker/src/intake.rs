@@ -36,7 +36,7 @@ use krixis_core::id::{EventId, RunId};
 use krixis_core::intake::{Intake, IntakeMessage};
 use krixis_core::run::{RunConfig, Start};
 use krixis_orchestrator::github::Repository;
-use krixis_orchestrator::{Intent, IntentIssue, IntentRepository};
+use krixis_orchestrator::{Intent, IntentBase, IntentIssue, IntentRepository};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use worker::js_sys::Uint8Array;
@@ -254,8 +254,9 @@ pub fn prepare(intake: &Intake, settings: &IntakeSettings) -> Result<Prepared, O
             "{SETTINGS_VAR} gives {repository} no scope: add it to `repositories`"
         ))
     })?;
-    // `base` of the message waits for the intent of the loop to hold it (issue #7). The requester,
-    // the rule that allowed it, the source and the time of the trigger are logged, not stored.
+    // The message carries the default branch only: the loop resolves the target commit once,
+    // before the first sandbox call (issue #7). The requester, the rule that allowed it, the
+    // source and the time of the trigger are logged, not stored.
     let intent = Intent {
         run_id: intake.run_id.clone(),
         title: intake.issue.title.clone(),
@@ -269,6 +270,10 @@ pub fn prepare(intake: &Intake, settings: &IntakeSettings) -> Result<Prepared, O
         }),
         issue: Some(IntentIssue {
             number: intake.issue.number,
+        }),
+        base: Some(IntentBase {
+            branch: Some(intake.base.default_branch.clone()),
+            commit: None,
         }),
     };
     let start = Start {
@@ -453,8 +458,8 @@ mod tests {
     use similar_asserts::assert_eq;
 
     use super::{
-        BASE_DELAY_S, Decision, IntakeSettings, MAX_DELAY_S, MAX_RETRIES, Outcome, Prepared,
-        RunDelivery, classify, decide, decode, prepare, process, retry_delay,
+        BASE_DELAY_S, Decision, IntakeSettings, IntentBase, MAX_DELAY_S, MAX_RETRIES, Outcome,
+        Prepared, RunDelivery, classify, decide, decode, prepare, process, retry_delay,
     };
     use crate::run::Delivery;
 
@@ -564,6 +569,14 @@ mod tests {
             ("Mechanema", "krixis")
         );
         assert_eq!(intent.issue.map(|issue| issue.number), Some(42));
+        assert_eq!(
+            intent.base,
+            Some(IntentBase {
+                branch: Some("main".to_owned()),
+                commit: None,
+            }),
+            "the loop resolves the target commit"
+        );
         assert_eq!(start.requester.as_str(), "octocat");
         assert_eq!(start.config, settings().run);
     }
