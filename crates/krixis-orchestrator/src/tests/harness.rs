@@ -18,9 +18,9 @@ use krixis_decider::{
 };
 use krixis_policy::Calibrations;
 use krixis_sandbox_agent::protocol::{
-    BaselineResponse, Content, DiffRequest, ErrorCode, ExecRequest, JobEnd, JobId, JobState,
-    JobStatus, Output, ReadRequest, ReadResponse, SecretFinding, SecretScanResponse, SeedResponse,
-    WriteRequest, WriteResponse,
+    BaselineResponse, Content, CrateResponse, CratesResponse, DiffRequest, ErrorCode, ExecRequest,
+    HeldCrate, JobEnd, JobId, JobState, JobStatus, Output, ReadRequest, ReadResponse,
+    SecretFinding, SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
 };
 use serde_json::{Value, json};
 
@@ -29,10 +29,12 @@ use crate::github::{
     WriteRequest as GitHubRequest, Written,
 };
 use crate::intent::{Intent, IntentIssue, IntentRepository};
+use crate::lockfile::LockedCrate;
 use crate::orchestrator::{Orchestrator, Ports, Report};
 use crate::ports::{
-    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, KillSwitchSource, Sandbox,
-    SandboxError, Stored, StoredRange, SwitchError, WorkspaceOrigin,
+    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, CrateRegistry,
+    KillSwitchSource, RegistryError, Sandbox, SandboxError, Stored, StoredRange, SwitchError,
+    WorkspaceOrigin,
 };
 use crate::settings::{GitHubWriteSettings, HardGateCommands, Rubrics, SandboxSettings, Settings};
 use crate::store::{Commit, MemoryStore, RunStore, Snapshot, StoreError};
@@ -54,6 +56,14 @@ pub(crate) struct TestClock {
 }
 
 impl TestClock {
+    /// A clock at `now`, which moves `tick` forward at each read.
+    pub(crate) const fn new(now: Timestamp, tick: DurationMs) -> Self {
+        Self {
+            now: Cell::new(now),
+            tick: Cell::new(tick),
+        }
+    }
+
     pub(crate) fn set(&self, now: Timestamp) {
         self.now.set(now);
     }
@@ -223,6 +233,9 @@ impl ArtifactStore for TestArtifacts {
 pub(crate) struct TestSandbox {
     /// The files of the workspace.
     pub(crate) files: RefCell<BTreeMap<String, String>>,
+    /// The files of the base commit that the seed wrote, such as `Cargo.lock`: a read finds
+    /// them, and no patch holds them, as the baseline does.
+    pub(crate) base_files: RefCell<BTreeMap<String, String>>,
     /// Every call, in order, such as `exec cmd-4` or `write src/lib.rs`.
     pub(crate) calls: RefCell<Vec<String>>,
     /// The jobs, by id.
@@ -250,10 +263,25 @@ pub(crate) struct TestSandbox {
     pub(crate) diff_limits: RefCell<Vec<Option<u64>>>,
     /// Whether the agent ignores the limit of a diff request: it sends one byte more.
     pub(crate) ignores_diff_limit: Cell<bool>,
+    /// The crates of the crate directory: their checksum, by directory (issue #51).
+    pub(crate) crates: RefCell<BTreeMap<String, String>>,
+    /// The bodies of the crates that the sandbox took, by directory.
+    pub(crate) crate_bodies: RefCell<BTreeMap<String, Vec<u8>>>,
+    /// The boot id that the crate calls answer, when it is not [`TestSandbox::BOOT_ID`].
+    pub(crate) crate_boot: RefCell<Option<String>>,
+    /// The directories of the crates that the agent refuses.
+    pub(crate) refused_crates: RefCell<BTreeSet<String>>,
 }
 
 impl TestSandbox {
     pub(crate) const BOOT_ID: &'static str = "boot-1";
+
+    fn crate_boot_id(&self) -> String {
+        self.crate_boot
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| Self::BOOT_ID.to_owned())
+    }
 
     /// The calls whose text starts with `prefix`.
     pub(crate) fn calls_of(&self, prefix: &str) -> Vec<String> {
@@ -337,6 +365,64 @@ impl Sandbox for TestSandbox {
         })
     }
 
+    async fn crates(&self) -> Result<CratesResponse, SandboxError> {
+        self.calls.borrow_mut().push("crates".to_owned());
+        Ok(CratesResponse {
+            boot_id: self.crate_boot_id(),
+            crates: self
+                .crates
+                .borrow()
+                .iter()
+                .map(|(directory, checksum)| HeldCrate {
+                    directory: directory.clone(),
+                    checksum: checksum.clone(),
+                })
+                .collect(),
+        })
+    }
+
+    async fn install_crate<A: ArchiveStream + 'static>(
+        &self,
+        krate: &LockedCrate,
+        mut body: A,
+    ) -> Result<CrateResponse, SandboxError> {
+        let directory = krate.directory();
+        self.calls.borrow_mut().push(format!("install {directory}"));
+        // As the transport of the Worker: an error of the body aborts the request.
+        let mut bytes = Vec::new();
+        loop {
+            match body.next_chunk().await {
+                Ok(Some(chunk)) => bytes.extend(chunk),
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(SandboxError::Unreachable(format!(
+                        "the body of the request failed: {error}"
+                    )));
+                }
+            }
+        }
+        if self.refused_crates.borrow().contains(&directory) {
+            return Err(SandboxError::Agent {
+                code: ErrorCode::InvalidArchive,
+                message: "the crate holds an entry that the agent does not extract".to_owned(),
+            });
+        }
+        let size = u64::try_from(bytes.len()).expect("the crate should be short");
+        self.crates
+            .borrow_mut()
+            .insert(directory.clone(), krate.checksum.clone());
+        self.crate_bodies
+            .borrow_mut()
+            .insert(directory.clone(), bytes);
+        Ok(CrateResponse {
+            boot_id: self.crate_boot_id(),
+            directory,
+            checksum: krate.checksum.clone(),
+            bytes: size,
+            held: false,
+        })
+    }
+
     async fn baseline(&self) -> Result<BaselineResponse, SandboxError> {
         self.calls.borrow_mut().push("baseline".to_owned());
         Ok(BaselineResponse {
@@ -398,8 +484,10 @@ impl Sandbox for TestSandbox {
             .borrow_mut()
             .push(format!("read {}", request.path));
         let files = self.files.borrow();
+        let base_files = self.base_files.borrow();
         let text = files
             .get(&request.path)
+            .or_else(|| base_files.get(&request.path))
             .ok_or_else(|| SandboxError::Agent {
                 code: ErrorCode::NotFound,
                 message: format!("{} does not exist", request.path),
@@ -743,6 +831,75 @@ impl AuditTrail for FlakyTrail {
 }
 
 /// A run with its ports.
+/// The registry of the crates of the tests (issue #51): the body of each crate, by directory.
+#[derive(Debug, Default)]
+pub(crate) struct TestRegistry {
+    /// The `.crate` files, by directory: `<name>-<version>`.
+    pub(crate) bodies: RefCell<BTreeMap<String, Vec<u8>>>,
+    /// The status that the next download of a crate answers instead of its body, by directory:
+    /// once, then the body.
+    pub(crate) statuses: RefCell<BTreeMap<String, u16>>,
+    /// The crates whose body stops after its first chunk, by directory.
+    pub(crate) cut: RefCell<BTreeSet<String>>,
+    /// The URL of each download, in order.
+    pub(crate) downloads: RefCell<Vec<String>>,
+}
+
+impl TestRegistry {
+    /// Adds the crate `name` at `version`, whose `.crate` file is `body`, and returns it as the
+    /// lockfile lists it.
+    pub(crate) fn add(&self, name: &str, version: &str, body: &[u8]) -> LockedCrate {
+        let krate = LockedCrate {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            checksum: crate::trail::hash(body),
+        };
+        self.bodies
+            .borrow_mut()
+            .insert(krate.directory(), body.to_vec());
+        krate
+    }
+}
+
+/// One download of [`TestRegistry`]: its body in chunks of 4 bytes, or an error.
+#[derive(Debug)]
+pub(crate) struct TestDownload(VecDeque<Result<Vec<u8>, ArchiveError>>);
+
+impl ArchiveStream for TestDownload {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ArchiveError> {
+        self.0.pop_front().transpose()
+    }
+}
+
+impl CrateRegistry for TestRegistry {
+    type Download = TestDownload;
+
+    async fn download(&self, krate: &LockedCrate) -> Result<TestDownload, RegistryError> {
+        let directory = krate.directory();
+        self.downloads
+            .borrow_mut()
+            .push(crate::prefetch::download_url(krate));
+        if let Some(status) = self.statuses.borrow_mut().remove(&directory) {
+            return Err(RegistryError::Status(status));
+        }
+        let body = self
+            .bodies
+            .borrow()
+            .get(&directory)
+            .cloned()
+            .ok_or(RegistryError::Status(404))?;
+        let mut chunks: VecDeque<Result<Vec<u8>, ArchiveError>> =
+            body.chunks(4).map(|chunk| Ok(chunk.to_vec())).collect();
+        if self.cut.borrow().contains(&directory) {
+            chunks.truncate(1);
+            chunks.push_back(Err(ArchiveError(
+                "the stream of the response failed".to_owned(),
+            )));
+        }
+        Ok(TestDownload(chunks))
+    }
+}
+
 pub(crate) struct Harness<M, D> {
     pub(crate) store: FlakyStore,
     pub(crate) model: M,
@@ -753,6 +910,7 @@ pub(crate) struct Harness<M, D> {
     pub(crate) github: TestGitHub,
     pub(crate) switch: TestSwitch,
     pub(crate) trail: FlakyTrail,
+    pub(crate) registry: TestRegistry,
     pub(crate) settings: Settings,
 }
 
@@ -764,13 +922,11 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
             sandbox: TestSandbox::default(),
             decider,
             artifacts: TestArtifacts::default(),
-            clock: TestClock {
-                now: Cell::new(T0),
-                tick: Cell::new(DurationMs::ZERO),
-            },
+            clock: TestClock::new(T0, DurationMs::ZERO),
             github: TestGitHub::default(),
             switch: TestSwitch::default(),
             trail: FlakyTrail::default(),
+            registry: TestRegistry::default(),
             settings: settings(),
         }
     }
@@ -790,6 +946,7 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
         TestGitHub,
         TestSwitch,
         FlakyTrail,
+        TestRegistry,
     > {
         Orchestrator::new(
             Ports {
@@ -802,6 +959,7 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
                 github: &self.github,
                 switch: &self.switch,
                 trail: &self.trail,
+                registry: &self.registry,
             },
             &self.settings,
         )
@@ -894,6 +1052,7 @@ pub(crate) fn settings() -> Settings {
             read_max_bytes: None,
             diff_max_bytes: None,
             archive_max_bytes: crate::settings::DEFAULT_ARCHIVE_MAX_BYTES,
+            prefetch: crate::settings::PrefetchSettings::default(),
             cost_per_second: Cost(1),
         },
         hard_gates: HardGateCommands {

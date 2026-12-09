@@ -23,6 +23,7 @@ server = [
   "dep:http-body-util",
   "dep:rustix",
   "dep:serde_json",
+  "dep:sha2",
   "dep:tar",
   "dep:tokio",
   "dep:tracing",
@@ -63,6 +64,8 @@ http-body-util = { version = "0.1.5", optional = true }
 rustix = { version = "1.1.6", optional = true, features = ["process"] }
 # Reads the JSON report of the secret scanner, gitleaks: the rule and the line of each finding.
 serde_json = { version = "1.0.157", optional = true }
+# Checks the checksum of each crate of the lockfile against its body (issue #51), as krixis-orchestrator does.
+sha2 = { version = "0.11.3", optional = true, default-features = false }
 # Reads the entries of the tarball of the seed: the agent checks and writes each one itself, never `unpack`. Without
 # its default `xattr` feature: the agent writes no extended attribute.
 tar = { version = "0.4.46", optional = true, default-features = false }

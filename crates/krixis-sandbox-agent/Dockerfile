@@ -56,9 +56,11 @@ COPY --chown=root:root --chmod=0444 crates/krixis-sandbox-agent/gitleaks.toml /e
 
 USER sandbox
 WORKDIR /workspace
-ENV HOME=/home/sandbox
+# The jobs inherit both. The agent writes the config.toml of this Cargo home, which points Cargo
+# to the crates that the control plane fetched (--cargo-home, issue #51).
+ENV HOME=/home/sandbox CARGO_HOME=/home/sandbox/.cargo
 
 # wrangler dev reaches only the ports that the image exposes.
 EXPOSE 8080
 
-CMD ["/usr/bin/tini", "--", "/usr/local/bin/krixis-sandbox-agent", "--listen", "0.0.0.0:8080", "--workspace", "/workspace", "--state-dir", "/var/lib/krixis-sandbox"]
+CMD ["/usr/bin/tini", "--", "/usr/local/bin/krixis-sandbox-agent", "--listen", "0.0.0.0:8080", "--workspace", "/workspace", "--state-dir", "/var/lib/krixis-sandbox", "--cargo-home", "/home/sandbox/.cargo"]

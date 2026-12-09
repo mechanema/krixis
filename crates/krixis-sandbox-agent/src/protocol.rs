@@ -4,8 +4,8 @@
 //! The HTTP protocol between `krixis-sandbox-client` and `krixis-sandbox-agent`.
 //!
 //! Requests and responses are JSON, except the patch, as raw bytes, that [`DIFF`] returns and
-//! [`SECRET_SCAN`] takes, and the gzip tarball, as raw bytes, that [`SEED`] takes. Every error is
-//! an [`ErrorBody`].
+//! [`SECRET_SCAN`] takes, and the gzip tarballs, as raw bytes, that [`SEED`] and [`CRATES`] take.
+//! Every error is an [`ErrorBody`].
 //!
 //! A command runs as a job, so that each step of the run's Durable Object fits in one alarm:
 //!
@@ -65,6 +65,28 @@ pub const SEED: &str = "/v1/workspace/seed";
 pub const ARCHIVE_CONTENT_TYPE: &str = "application/gzip";
 /// The query parameter of [`seed_path`] that names the commit of the tarball.
 pub const COMMIT: &str = "commit";
+/// `GET`: the crates that the agent holds, as a [`CratesResponse`]. `POST` one `.crate` file of
+/// crates.io, a gzip tarball, as raw bytes, on [`crate_path`]: check it and unpack it into the
+/// crate directory. Answers a [`CrateResponse`] (issue #51).
+///
+/// The control plane reads the lockfile of the workspace, downloads each crate and streams it
+/// here: the sandbox reaches no host. The agent checks the SHA-256 of the body against the
+/// checksum of the path, then unpacks the crate outside the workspace with the checks of [`SEED`],
+/// under caps of its own: one top-level directory, `<name>-<version>`, and no symbolic link. It
+/// writes the `.cargo-checksum.json` of the crate, then the source replacement and `net.offline`
+/// in the `config.toml` of the Cargo home.
+///
+/// A crate that the agent holds already, with the same checksum, is the same crate: the agent
+/// answers it again, and keeps the copy it holds.
+pub const CRATES: &str = "/v1/crates";
+/// The query parameter of [`crate_path`] that names the crate.
+pub const CRATE_NAME: &str = "name";
+/// The query parameter of [`crate_path`] that names the version of the crate.
+pub const CRATE_VERSION: &str = "version";
+/// The query parameter of [`crate_path`] that holds the checksum of the crate.
+pub const CRATE_CHECKSUM: &str = "checksum";
+/// The longest crate name or version that the agent takes, in bytes.
+pub const CRATE_PART_MAX_LEN: usize = 64;
 /// The content type of every other body.
 pub const JSON_CONTENT_TYPE: &str = "application/json";
 /// The query parameter of [`job_path`] that sets how long the request waits for the job to end.
@@ -92,10 +114,87 @@ pub fn seed_path(commit: &str) -> String {
 /// Whether `value` is the id of a Git commit as GitHub names it: 40 lowercase hexadecimal digits,
 /// a SHA-1.
 pub fn is_commit_id(value: &str) -> bool {
-    value.len() == 40
+    value.len() == 40 && is_lower_hex(value)
+}
+
+/// The path of [`CRATES`] that takes the crate `name` at `version`, whose `.crate` file has the
+/// SHA-256 `checksum`. The `+` of a version is escaped: a query string reads it as a space.
+pub fn crate_path(name: &str, version: &str, checksum: &str) -> String {
+    let version = version.replace('+', "%2B");
+    format!("{CRATES}?{CRATE_NAME}={name}&{CRATE_VERSION}={version}&{CRATE_CHECKSUM}={checksum}")
+}
+
+/// The directory of the crate `name` at `version` in the crate directory: `<name>-<version>`, as
+/// `cargo vendor` names it, and as the top-level directory of its `.crate` file.
+pub fn crate_directory(name: &str, version: &str) -> String {
+    format!("{name}-{version}")
+}
+
+/// Whether `value` is a crate name that Krixis takes: 1 to [`CRATE_PART_MAX_LEN`] ASCII letters,
+/// digits, `-` or `_`, the first one a letter. It is a segment of a URL and of a path.
+pub fn is_crate_name(value: &str) -> bool {
+    value.len() <= CRATE_PART_MAX_LEN
         && value
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Whether `value` is a crate version that Krixis takes: up to [`CRATE_PART_MAX_LEN`] bytes, three
+/// decimal numbers separated by `.`, then an optional `-` pre-release and an optional `+` build,
+/// each of ASCII letters, digits, `.` or `-`. It is a segment of a URL and of a path.
+pub fn is_crate_version(value: &str) -> bool {
+    let is_label = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+    };
+    if value.len() > CRATE_PART_MAX_LEN {
+        return false;
+    }
+    let (rest, build) = match value.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (value, None),
+    };
+    let (core, pre) = match rest.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (rest, None),
+    };
+    let mut numbers = 0;
+    for number in core.split('.') {
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        numbers += 1;
+    }
+    numbers == 3 && pre.is_none_or(is_label) && build.is_none_or(is_label)
+}
+
+/// Whether `value` is the checksum of a crate as `Cargo.lock` writes it: the SHA-256 of its
+/// `.crate` file, in 64 lowercase hexadecimal digits.
+pub fn is_checksum(value: &str) -> bool {
+    value.len() == 64 && is_lower_hex(value)
+}
+
+/// `bytes` in lowercase hexadecimal, as [`is_checksum`] reads a checksum.
+pub fn lower_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        hex.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        hex.push(char::from(DIGITS[usize::from(byte & 0xf)]));
+    }
+    hex
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// The longest job id, in bytes.
@@ -375,6 +474,41 @@ pub struct SeedResponse {
     pub bytes: u64,
 }
 
+/// The answer of a `GET` of [`CRATES`]: the crates of the crate directory. A retry of the
+/// control plane skips them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CratesResponse {
+    /// The boot id of the agent: the crates of another boot are gone.
+    pub boot_id: String,
+    /// The crates, in the order of their directory names.
+    pub crates: Vec<HeldCrate>,
+}
+
+/// One crate of the crate directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldCrate {
+    /// Its directory, as [`crate_directory`] names it.
+    pub directory: String,
+    /// The checksum that its `.cargo-checksum.json` holds.
+    pub checksum: String,
+}
+
+/// The answer of a `POST` of [`CRATES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrateResponse {
+    /// The boot id of the agent. It must be the boot id of the seed: another one means that the
+    /// container restarted, and the workspace is gone.
+    pub boot_id: String,
+    /// The directory of the crate, as [`crate_directory`] names it.
+    pub directory: String,
+    /// The checksum of the crate, which its body hashed to.
+    pub checksum: String,
+    /// The bytes of the body, the `.crate` file, as the agent received them.
+    pub bytes: u64,
+    /// Whether the agent held the crate already, from an earlier request of this boot.
+    pub held: bool,
+}
+
 /// The body of [`DIFF`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffRequest {
@@ -482,8 +616,10 @@ pub enum ErrorCode {
     /// extract. HTTP 422.
     InvalidArchive,
     /// The tarball of [`SEED`] is larger than a cap of the agent: its bytes, its entries or the
-    /// bytes of its files. HTTP 413.
+    /// bytes of its files. HTTP 413. The caps of a crate of [`CRATES`] answer it too.
     ArchiveTooLarge,
+    /// The body of [`CRATES`] does not hash to the checksum of its path. HTTP 422.
+    ChecksumMismatch,
     /// A file system error. HTTP 500.
     Io,
 }
@@ -497,7 +633,7 @@ impl ErrorCode {
             Self::NotFound | Self::JobNotFound => 404,
             Self::JobConflict | Self::NoBaseline | Self::WorkspaceNotEmpty => 409,
             Self::PayloadTooLarge | Self::PatchTooLarge | Self::ArchiveTooLarge => 413,
-            Self::SpawnFailed | Self::InvalidArchive => 422,
+            Self::SpawnFailed | Self::InvalidArchive | Self::ChecksumMismatch => 422,
             Self::TooManyJobs => 429,
             Self::DiffFailed | Self::SecretScanFailed | Self::Io => 500,
         }
@@ -511,7 +647,8 @@ mod tests {
 
     use super::{
         Content, ErrorCode, ExecRequest, JOB_ID_MAX_LEN, JobEnd, JobId, JobState, JobStatus,
-        Output, RefusedFile, SecretFinding, SecretScanResponse, is_commit_id, job_path, seed_path,
+        Output, RefusedFile, SecretFinding, SecretScanResponse, crate_directory, crate_path,
+        is_checksum, is_commit_id, is_crate_name, is_crate_version, job_path, lower_hex, seed_path,
     };
 
     #[test]
@@ -655,6 +792,7 @@ mod tests {
         assert_eq!(ErrorCode::WorkspaceNotEmpty.status(), 409);
         assert_eq!(ErrorCode::ArchiveTooLarge.status(), 413);
         assert_eq!(ErrorCode::InvalidArchive.status(), 422);
+        assert_eq!(ErrorCode::ChecksumMismatch.status(), 422);
     }
 
     #[test]
@@ -676,5 +814,89 @@ mod tests {
         ] {
             assert!(!is_commit_id(value), "should refuse {value:?}");
         }
+    }
+
+    const CHECKSUM: &str = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4";
+
+    #[test]
+    fn a_crate_path_names_the_crate_its_version_and_its_checksum() {
+        assert_eq!(
+            crate_path("itoa", "1.0.19", CHECKSUM),
+            format!("/v1/crates?name=itoa&version=1.0.19&checksum={CHECKSUM}")
+        );
+        assert_eq!(crate_directory("itoa", "1.0.19"), "itoa-1.0.19");
+    }
+
+    #[test]
+    fn the_plus_of_a_version_is_escaped_in_the_query() {
+        let path = crate_path("demo", "1.0.0+build.5", CHECKSUM);
+
+        assert!(
+            path.contains("version=1.0.0%2Bbuild.5&"),
+            "a query reads a bare + as a space: {path}"
+        );
+    }
+
+    #[test]
+    fn crate_names_are_plain_ascii_and_start_with_a_letter() {
+        for name in ["itoa", "serde_json", "windows-sys", "a", &"a".repeat(64)] {
+            assert!(is_crate_name(name), "should take {name:?}");
+        }
+        for name in [
+            "",
+            "1password",
+            "_private",
+            "-dash",
+            "../etc",
+            "a/b",
+            "a b",
+            "a.b",
+            "caf\u{e9}",
+            &"a".repeat(65),
+        ] {
+            assert!(!is_crate_name(name), "should refuse {name:?}");
+        }
+    }
+
+    #[test]
+    fn crate_versions_are_three_numbers_with_an_optional_pre_release_and_build() {
+        for version in [
+            "1.0.19",
+            "0.0.0",
+            "10.200.3000",
+            "1.0.0-alpha.1",
+            "1.0.0-rc-2",
+            "1.0.0+build.5",
+            "1.0.0-beta+exp.sha.5114f85",
+        ] {
+            assert!(is_crate_version(version), "should take {version:?}");
+        }
+        for version in [
+            "",
+            "1",
+            "1.0",
+            "1.0.0.0",
+            "1..0",
+            "v1.0.0",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0-a/b",
+            "1.0.0/../x",
+            "1.0.0 ",
+            "1.0.0-a_b",
+            &format!("1.0.0-{}", "a".repeat(60)),
+        ] {
+            assert!(!is_crate_version(version), "should refuse {version:?}");
+        }
+    }
+
+    #[test]
+    fn a_checksum_is_64_lowercase_hexadecimal_digits() {
+        assert!(is_checksum(CHECKSUM));
+        assert!(!is_checksum(&CHECKSUM.to_uppercase()));
+        assert!(!is_checksum(&CHECKSUM[1..]));
+        assert!(!is_checksum(&format!("{CHECKSUM}0")));
+        assert!(!is_checksum(&CHECKSUM.replace('3', "g")));
+        assert_eq!(lower_hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
     }
 }

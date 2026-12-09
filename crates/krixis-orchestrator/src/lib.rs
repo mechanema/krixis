@@ -146,9 +146,11 @@ pub mod github;
 mod index;
 mod intent;
 pub mod layout;
+pub mod lockfile;
 mod orchestrator;
 mod policy;
 mod ports;
+pub mod prefetch;
 pub mod redact;
 mod settings;
 mod store;
@@ -165,12 +167,13 @@ pub use intent::{Intent, IntentBase, IntentIssue, IntentOverride, IntentReposito
 pub use orchestrator::{Orchestrator, Ports, Report, TRAIL_ALERT, TRAIL_RETRY};
 pub use policy::{Checked, RunPolicy};
 pub use ports::{
-    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, FixedSwitch,
-    KillSwitchSource, Sandbox, SandboxError, Stored, StoredRange, SwitchError, WorkspaceOrigin,
+    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, CrateRegistry, FixedSwitch,
+    KillSwitchSource, RegistryError, Sandbox, SandboxError, Stored, StoredRange, SwitchError,
+    WorkspaceOrigin,
 };
 pub use settings::{
     DEFAULT_DAILY_WRITE_CAP, DEFAULT_OUTPUT_LIMIT, DEFAULT_PREVIEW_LIMIT, GitHubWriteSettings,
-    HardGateCommands, MAX_PATCH_BYTES, Rubrics, SandboxSettings, Settings,
+    HardGateCommands, MAX_PATCH_BYTES, PrefetchSettings, Rubrics, SandboxSettings, Settings,
 };
 pub use store::{
     Attempt, Commit, Dispatch, MemoryStore, Row, RunStore, ScheduleChange, Slot, Snapshot, Started,

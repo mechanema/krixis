@@ -11,6 +11,7 @@ mod events;
 mod gateway;
 mod github;
 pub(crate) mod harness;
+mod prefetch;
 mod run;
 mod secret_scan;
 mod seed;

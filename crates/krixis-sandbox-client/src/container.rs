@@ -16,7 +16,7 @@
 use core::pin::Pin;
 
 use futures_util::StreamExt as _;
-use krixis_sandbox_agent::protocol::{self, SeedResponse};
+use krixis_sandbox_agent::protocol::{self, CrateResponse, SeedResponse};
 use worker::js_sys::Uint8Array;
 use worker::wasm_bindgen::JsValue;
 use worker::{
@@ -24,7 +24,7 @@ use worker::{
     Response, ResponseBody,
 };
 
-use crate::client::{ClientError, check_commit, decode};
+use crate::client::{ClientError, check_commit, check_crate, decode};
 use crate::transport::{
     BodyChunks, HttpRequest, HttpResponse, MAX_REPLY_BYTES, Method, Transport, TransportError,
     read_body,
@@ -47,7 +47,7 @@ pub const AGENT_BINARY: &str = "/usr/local/bin/krixis-sandbox-agent";
 /// Docker as the command of the container (`Cmd`), and Docker runs it after the `ENTRYPOINT` of
 /// the image: with one, the agent got the whole entrypoint again as arguments, refused them and
 /// exited (issue #52).
-pub const AGENT_ENTRYPOINT: [&str; 9] = [
+pub const AGENT_ENTRYPOINT: [&str; 11] = [
     "/usr/bin/tini",
     "--",
     AGENT_BINARY,
@@ -57,6 +57,8 @@ pub const AGENT_ENTRYPOINT: [&str; 9] = [
     "/workspace",
     "--state-dir",
     "/var/lib/krixis-sandbox",
+    "--cargo-home",
+    "/home/sandbox/.cargo",
 ];
 
 /// How a sandbox container starts.
@@ -164,6 +166,30 @@ impl ContainerTransport {
         check_commit(commit)?;
         let response = self
             .fetch_stream(&protocol::seed_path(commit), chunks)
+            .await
+            .map_err(transport_error)?;
+        decode(reply(response).await?)
+    }
+
+    /// Streams the `.crate` file of the crate `name` at `version`, whose SHA-256 is `checksum`, to
+    /// the crate directory of the agent, one chunk at a time, as [`Self::seed_stream`] streams
+    /// the tarball (issue #51). A chunk that fails aborts the body: the agent then refuses the
+    /// crate, cut.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidRequest`] for a name, a version or a checksum that Krixis
+    /// does not take, and a [`ClientError`] when the agent cannot be reached or refuses the crate.
+    pub async fn install_crate_stream<C: BodyChunks + 'static>(
+        &self,
+        name: &str,
+        version: &str,
+        checksum: &str,
+        chunks: C,
+    ) -> Result<CrateResponse, ClientError> {
+        check_crate(name, version, checksum)?;
+        let response = self
+            .fetch_stream(&protocol::crate_path(name, version, checksum), chunks)
             .await
             .map_err(transport_error)?;
         decode(reply(response).await?)

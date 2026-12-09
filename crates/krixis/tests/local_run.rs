@@ -17,13 +17,14 @@ use krixis_agent::{MessagesResponse, OutputLimit};
 use krixis_core::gate::HardGateOutcome;
 use krixis_core::run::{ActivePhase, Agent, EscalationReason, Phase};
 use krixis_core::units::DurationMs;
+use krixis_orchestrator::lockfile::LockedCrate;
 use krixis_orchestrator::{
     ArchiveStream, ArtifactStore as _, RunStore as _, Sandbox, SandboxError, StoredRange,
     WorkspaceOrigin,
 };
 use krixis_sandbox_agent::protocol::{
-    BaselineResponse, DiffRequest, ExecRequest, JobId, JobStatus, ReadRequest, ReadResponse,
-    SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
+    BaselineResponse, CrateResponse, CratesResponse, DiffRequest, ExecRequest, JobId, JobStatus,
+    ReadRequest, ReadResponse, SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
 };
 use similar_asserts::assert_eq;
 
@@ -79,6 +80,20 @@ impl<S: Sandbox> Sandbox for Recording<S> {
     ) -> Result<SeedResponse, SandboxError> {
         self.record(format!("seed {commit}"));
         self.inner.seed(commit, archive).await
+    }
+
+    async fn crates(&self) -> Result<CratesResponse, SandboxError> {
+        self.record("crates".to_owned());
+        self.inner.crates().await
+    }
+
+    async fn install_crate<A: ArchiveStream + 'static>(
+        &self,
+        krate: &LockedCrate,
+        body: A,
+    ) -> Result<CrateResponse, SandboxError> {
+        self.record(format!("install {}", krate.directory()));
+        self.inner.install_crate(krate, body).await
     }
 
     async fn baseline(&self) -> Result<BaselineResponse, SandboxError> {

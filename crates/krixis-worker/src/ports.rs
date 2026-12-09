@@ -3,7 +3,8 @@
 
 //! The ports of the run loop in the Worker: the sandbox Container, R2, the clock, AI Gateway over
 //! `Fetch`, and the decider. [`FetchHttp`] also carries the calls of the GitHub client, and streams
-//! the tarball of the target commit: see [`crate::github`].
+//! the tarball of the target commit: see [`crate::github`]. [`StaticCrates`] streams the crates of
+//! the lockfile from crates.io (issue #51).
 //!
 //! Each one is thin: the loop of `krixis-orchestrator` does the work, and these only move bytes.
 
@@ -23,14 +24,17 @@ use krixis_orchestrator::gateway::{
 use krixis_orchestrator::github::{
     ArchiveLink, DownloadReply, GitHubHttp, Method as GitHubMethod, RedirectReply,
 };
+use krixis_orchestrator::lockfile::LockedCrate;
+use krixis_orchestrator::prefetch::download_url;
 use krixis_orchestrator::{
-    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, AuditTrail, Clock, Sandbox,
-    SandboxError, Stored, StoredRange, StoredRecord, TrailError, WorkspaceOrigin, layout,
+    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, AuditTrail, Clock, CrateRegistry,
+    RegistryError, Sandbox, SandboxError, Stored, StoredRange, StoredRecord, TrailError,
+    WorkspaceOrigin, layout,
 };
 use krixis_sandbox_client::container::{self, ContainerTransport};
 use krixis_sandbox_client::protocol::{
-    BaselineResponse, DiffRequest, ExecRequest, JobId, JobStatus, ReadRequest, ReadResponse,
-    SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
+    BaselineResponse, CrateResponse, CratesResponse, DiffRequest, ExecRequest, JobId, JobStatus,
+    ReadRequest, ReadResponse, SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
 };
 use krixis_sandbox_client::{BodyChunks, ClientError, SandboxClient};
 use worker::js_sys::Uint8Array;
@@ -125,10 +129,11 @@ const _: () = assert!(
     "the transport of the container must read the largest patch"
 );
 
-/// The tarball of the seed, as the transport of the container streams it.
-struct SeedChunks<A>(A);
+/// The tarball of the seed, or the `.crate` file of a crate, as the transport of the container
+/// streams it: one chunk at a time.
+struct BodyStream<A>(A);
 
-impl<A: ArchiveStream> BodyChunks for SeedChunks<A> {
+impl<A: ArchiveStream> BodyChunks for BodyStream<A> {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
         self.0.next_chunk().await.map_err(|error| error.to_string())
     }
@@ -148,7 +153,29 @@ impl Sandbox for ContainerSandbox<'_> {
         self.client()
             .await?
             .transport()
-            .seed_stream(commit, SeedChunks(archive))
+            .seed_stream(commit, BodyStream(archive))
+            .await
+            .map_err(sandbox_error)
+    }
+
+    async fn crates(&self) -> Result<CratesResponse, SandboxError> {
+        self.client().await?.crates().await.map_err(sandbox_error)
+    }
+
+    async fn install_crate<A: ArchiveStream + 'static>(
+        &self,
+        krate: &LockedCrate,
+        body: A,
+    ) -> Result<CrateResponse, SandboxError> {
+        self.client()
+            .await?
+            .transport()
+            .install_crate_stream(
+                &krate.name,
+                &krate.version,
+                &krate.checksum,
+                BodyStream(body),
+            )
             .await
             .map_err(sandbox_error)
     }
@@ -435,6 +462,38 @@ impl ArchiveStream for FetchDownload {
             .await
             .transpose()
             .map_err(|_| ArchiveError("the stream of the response failed".to_owned()))
+    }
+}
+
+/// The registry of the crates of the lockfile: crates.io, through the `fetch` of the runtime
+/// (issue #51). Each download is one `GET` of [`download_url`], on `static.crates.io`, with no
+/// header and no credential. Its body streams to the sandbox, one chunk at a time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StaticCrates;
+
+impl CrateRegistry for StaticCrates {
+    type Download = FetchDownload;
+
+    async fn download(&self, krate: &LockedCrate) -> Result<FetchDownload, RegistryError> {
+        let response = async {
+            let mut init = RequestInit::new();
+            init.with_method(Method::Get);
+            // `manual`: a download goes to no other host than the one of its URL.
+            init.with_redirect(RequestRedirect::Manual);
+            let request = Request::new_with_init(&download_url(krate), &init)?;
+            Fetch::Request(request).send().await
+        };
+        let mut response = response
+            .await
+            .map_err(|error| RegistryError::Unreachable(error.to_string()))?;
+        let status = response.status_code();
+        if status != 200 {
+            return Err(RegistryError::Status(status));
+        }
+        response
+            .stream()
+            .map(FetchDownload)
+            .map_err(|error| RegistryError::Unreachable(error.to_string()))
     }
 }
 

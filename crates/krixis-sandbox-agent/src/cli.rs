@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! krixis-sandbox-agent [--listen ADDR] [--workspace DIR] [--state-dir DIR]
-//!                      [--gitleaks PATH] [--gitleaks-config PATH]
+//!                      [--gitleaks PATH] [--gitleaks-config PATH] [--cargo-home DIR]
 //! krixis-sandbox-agent probe-tcp ADDR [--timeout-ms N]
 //! krixis-sandbox-agent probe-http ADDR [--timeout-ms N]
 //! krixis-sandbox-agent --help | --version
@@ -19,11 +19,17 @@
 //! `--gitleaks` and `--gitleaks-config` name the secret scanner and its configuration. The image
 //! of the sandbox sets them, through the defaults: each must belong to root, with its directory,
 //! and be writable by no one else ([`crate::scan`]).
+//!
+//! `--cargo-home` turns on the crate directory, `crates` in the state directory, and names the
+//! Cargo home whose `config.toml` the agent writes ([`crate::crates`]). It must be the Cargo home
+//! of the jobs. Without it, the agent takes no crate: a native agent never writes the
+//! `config.toml` of a developer.
 
 use core::time::Duration;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use crate::crates::{CrateConfig, CrateLimits};
 use crate::probe::Probe;
 use crate::server::AgentConfig;
 
@@ -31,7 +37,7 @@ use crate::server::AgentConfig;
 pub const USAGE: &str = "\
 Usage:
   krixis-sandbox-agent [--listen ADDR] [--workspace DIR] [--state-dir DIR]
-                       [--gitleaks PATH] [--gitleaks-config PATH]
+                       [--gitleaks PATH] [--gitleaks-config PATH] [--cargo-home DIR]
   krixis-sandbox-agent probe-tcp ADDR [--timeout-ms N]
   krixis-sandbox-agent probe-http ADDR [--timeout-ms N]
   krixis-sandbox-agent --help | --version
@@ -43,6 +49,7 @@ Options:
   --gitleaks PATH    Secret scanner, owned by root [default: /usr/local/bin/gitleaks]
   --gitleaks-config PATH
                      Its configuration, owned by root [default: /etc/krixis/gitleaks.toml]
+  --cargo-home DIR   Cargo home of the jobs: turns on the crate directory [default: none]
   --timeout-ms N     Timeout of a probe, in milliseconds [default: 3000]
 ";
 
@@ -103,6 +110,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, CliEr
         return parse_probe(probe, args);
     }
     let mut config = Box::<AgentConfig>::default();
+    let mut cargo_home = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => return Ok(Invocation::Help),
@@ -116,12 +124,20 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, CliEr
             "--gitleaks-config" => {
                 config.secret_scan.config = PathBuf::from(value(&arg, args.next())?);
             }
+            "--cargo-home" => cargo_home = Some(PathBuf::from(value(&arg, args.next())?)),
             _ => return Err(CliError::Unexpected(arg)),
         }
     }
+    config.crates = cargo_home.map(|cargo_home| CrateConfig {
+        directory: config.state_dir.join(CRATE_DIRECTORY),
+        cargo_home,
+        limits: CrateLimits::default(),
+    });
     Ok(Invocation::Serve(config))
 }
 
+/// The crate directory, in the state directory.
+const CRATE_DIRECTORY: &str = "crates";
 /// The subcommand of [`Probe::Tcp`].
 const PROBE_TCP: &str = "probe-tcp";
 /// The subcommand of [`Probe::Http`].
@@ -173,6 +189,7 @@ mod tests {
     use similar_asserts::assert_eq;
 
     use super::{CliError, Invocation, parse};
+    use crate::crates::{CrateConfig, CrateLimits};
     use crate::probe::Probe;
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -216,6 +233,39 @@ mod tests {
         assert!(
             config.secret_scan.require_root,
             "no option should turn off the check of the scanner files"
+        );
+    }
+
+    #[test]
+    fn the_crate_directory_is_off_without_a_cargo_home() {
+        let invocation = parse(args(&["--state-dir", "/s"])).expect("should parse");
+
+        let Invocation::Serve(config) = invocation else {
+            panic!("should serve: {invocation:?}");
+        };
+        assert_eq!(config.crates, None);
+    }
+
+    #[test]
+    fn a_cargo_home_turns_on_the_crate_directory_in_the_state_directory() {
+        let invocation = parse(args(&[
+            "--cargo-home",
+            "/home/sandbox/.cargo",
+            "--state-dir",
+            "/s",
+        ]))
+        .expect("should parse");
+
+        let Invocation::Serve(config) = invocation else {
+            panic!("should serve: {invocation:?}");
+        };
+        assert_eq!(
+            config.crates,
+            Some(CrateConfig {
+                directory: PathBuf::from("/s/crates"),
+                cargo_home: PathBuf::from("/home/sandbox/.cargo"),
+                limits: CrateLimits::default(),
+            })
         );
     }
 

@@ -14,6 +14,8 @@
 //! - [`diff`] computes the binary-safe patch of the workspace from a baseline.
 //! - [`seed`] extracts the tarball of the target commit, which the control plane streams, into the
 //!   empty workspace.
+//! - [`crates`] unpacks the crates of the lockfile, which the control plane streams, into the
+//!   crate directory outside the workspace, and points the Cargo home to it.
 //! - [`probe`] holds the network probes of the binary, which check that the container has no
 //!   direct egress.
 //! - [`scan`] runs the secret scanner of the `SecretScan` hard gate on the lines that a patch adds,
@@ -33,6 +35,8 @@ pub mod protocol;
 pub mod added;
 #[cfg(feature = "server")]
 pub mod cli;
+#[cfg(feature = "server")]
+pub mod crates;
 #[cfg(feature = "server")]
 pub mod diff;
 #[cfg(feature = "server")]

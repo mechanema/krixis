@@ -87,7 +87,7 @@ pub(crate) struct Excerpt {
     pub(crate) total: usize,
 }
 
-impl<S, M, X, D, A, C, G, K, T> Orchestrator<'_, S, M, X, D, A, C, G, K, T>
+impl<S, M, X, D, A, C, G, K, T, R> Orchestrator<'_, S, M, X, D, A, C, G, K, T, R>
 where
     A: ArtifactStore,
 {

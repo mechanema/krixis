@@ -27,7 +27,8 @@ use crate::github::GitHubWriter;
 use crate::index::IndexRow;
 use crate::intent::Intent;
 use crate::layout;
-use crate::ports::{ArtifactStore, Clock, KillSwitchSource, Sandbox};
+use crate::ports::{ArtifactStore, Clock, CrateRegistry, KillSwitchSource, Sandbox};
+use crate::prefetch::CrateFetch;
 use crate::settings::Settings;
 use crate::store::{
     Attempt, Commit, Dispatch, Row, RunStore, ScheduleChange, Slot, Snapshot, Started, StoreError,
@@ -36,7 +37,7 @@ use crate::trail::{AuditTrail, Chain};
 
 /// The ports of the loop: everything it reads and calls, brought by the host.
 #[derive(Debug)]
-pub struct Ports<'a, S, M, X, D, A, C, G, K, T> {
+pub struct Ports<'a, S, M, X, D, A, C, G, K, T, R> {
     /// The storage of the run.
     pub store: &'a S,
     /// The model of the agents: [`GatewayClient`](crate::gateway::GatewayClient) in the Worker,
@@ -61,6 +62,10 @@ pub struct Ports<'a, S, M, X, D, A, C, G, K, T> {
     /// Worker, a directory in the local runner, [`MemoryTrail`](crate::trail::MemoryTrail) in the
     /// tests.
     pub trail: &'a T,
+    /// The registry of the crates of the lockfile (issue #51): crates.io through the `fetch` of
+    /// the runtime in the Worker. The crate prefetch reads it only for a sandbox that starts
+    /// empty: the local runner passes [`NoRegistry`](crate::prefetch::NoRegistry).
+    pub registry: &'a R,
 }
 
 /// What one call of the loop did, for the logs of the host.
@@ -89,6 +94,9 @@ pub struct Report {
     /// The tool outputs and hard gate logs that R2 did not take (issue #22). The model read their
     /// preview, and the run went on: the host logs [`CONTEXT_ALERT`](crate::CONTEXT_ALERT) for each.
     pub unstored: Vec<Unstored>,
+    /// The downloads of crates of the crate prefetch (issue #51), whatever their outcome. The
+    /// host logs one line for each, with the run: never a byte of a body.
+    pub crate_fetches: Vec<CrateFetch>,
 }
 
 /// The alert of a record of the audit trail that could not be appended (issue #17).
@@ -106,8 +114,8 @@ pub const TRAIL_RETRY: DurationMs = DurationMs(60_000);
 /// Durable Object, the alarm handler. [`start`](Self::start) and [`deliver`](Self::deliver) apply an
 /// event and store it, then the host sets the alarm to [`next_alarm`](Self::next_alarm).
 #[derive(Debug)]
-pub struct Orchestrator<'a, S, M, X, D, A, C, G, K, T> {
-    pub(crate) ports: Ports<'a, S, M, X, D, A, C, G, K, T>,
+pub struct Orchestrator<'a, S, M, X, D, A, C, G, K, T, R> {
+    pub(crate) ports: Ports<'a, S, M, X, D, A, C, G, K, T, R>,
     pub(crate) settings: &'a Settings,
 }
 
@@ -163,7 +171,7 @@ struct Applying {
     fired: Option<Slot>,
 }
 
-impl<'a, S, M, X, D, A, C, G, K, T> Orchestrator<'a, S, M, X, D, A, C, G, K, T>
+impl<'a, S, M, X, D, A, C, G, K, T, R> Orchestrator<'a, S, M, X, D, A, C, G, K, T, R>
 where
     S: RunStore,
     M: ModelClient,
@@ -174,10 +182,14 @@ where
     G: GitHubWriter,
     K: KillSwitchSource,
     T: AuditTrail,
+    R: CrateRegistry,
 {
     /// The loop of the run that `ports.store` holds.
     #[must_use]
-    pub const fn new(ports: Ports<'a, S, M, X, D, A, C, G, K, T>, settings: &'a Settings) -> Self {
+    pub const fn new(
+        ports: Ports<'a, S, M, X, D, A, C, G, K, T, R>,
+        settings: &'a Settings,
+    ) -> Self {
         Self { ports, settings }
     }
 
@@ -706,7 +718,10 @@ where
                 self.apply(report, applying, KillSwitch::On)?;
                 continue;
             }
-            if let Some(outcome) = self.ensure_baseline(&dispatch, &snapshot).await? {
+            if let Some(outcome) = self
+                .ensure_baseline(report, &dispatch, &snapshot, began)
+                .await?
+            {
                 self.settle(report, &dispatch, outcome, kill_switch)?;
                 continue;
             }

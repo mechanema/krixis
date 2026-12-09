@@ -14,10 +14,11 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt as _;
+use krixis_orchestrator::lockfile::LockedCrate;
 use krixis_orchestrator::{ArchiveStream, Sandbox, SandboxError, WorkspaceOrigin};
 use krixis_sandbox_agent::protocol::{
-    BaselineResponse, DiffRequest, ExecRequest, JobId, JobStatus, ReadRequest, ReadResponse,
-    SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
+    BaselineResponse, CrateResponse, CratesResponse, DiffRequest, ExecRequest, JobId, JobStatus,
+    ReadRequest, ReadResponse, SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
 };
 use krixis_sandbox_agent::server::{AgentConfig, AppState, router};
 use krixis_sandbox_client::{
@@ -181,6 +182,32 @@ impl Sandbox for HostSandbox {
             bytes.extend(chunk);
         }
         self.client.seed(commit, bytes).await.map_err(sandbox_error)
+    }
+
+    async fn crates(&self) -> Result<CratesResponse, SandboxError> {
+        self.client.crates().await.map_err(sandbox_error)
+    }
+
+    /// Forwards the crate to the agent, which refuses it: the agent of a local run has no crate
+    /// directory, so that it never writes the Cargo configuration of the machine. The loop never
+    /// prefetches for a host workspace: Cargo there uses the network and the cache of the user.
+    async fn install_crate<A: ArchiveStream + 'static>(
+        &self,
+        krate: &LockedCrate,
+        mut body: A,
+    ) -> Result<CrateResponse, SandboxError> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body
+            .next_chunk()
+            .await
+            .map_err(|error| SandboxError::Unreachable(error.to_string()))?
+        {
+            bytes.extend(chunk);
+        }
+        self.client
+            .install_crate(&krate.name, &krate.version, &krate.checksum, bytes)
+            .await
+            .map_err(sandbox_error)
     }
 
     async fn baseline(&self) -> Result<BaselineResponse, SandboxError> {

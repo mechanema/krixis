@@ -133,11 +133,25 @@ impl SeedError {
 
 /// What one extraction wrote.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Counts {
-    files: u64,
-    directories: u64,
-    symlinks: u64,
-    bytes: u64,
+pub(crate) struct Counts {
+    pub(crate) files: u64,
+    pub(crate) directories: u64,
+    pub(crate) symlinks: u64,
+    pub(crate) bytes: u64,
+}
+
+/// What an archive must hold, beyond the rules of [the module](self).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout<'a> {
+    /// The tarball of a repository, as GitHub writes it: any one top-level directory, and
+    /// symbolic links that stay inside the tree.
+    Repository,
+    /// A `.crate` file of crates.io (issue #51): the top-level directory `top`, regular files and
+    /// directories only, and one file at least.
+    Crate {
+        /// The top-level directory: `<name>-<version>`.
+        top: &'a str,
+    },
 }
 
 /// The seed of one workspace, for the life of one boot.
@@ -261,7 +275,7 @@ impl Seeder {
         drop(file);
         let tree = self.staging.join(TREE_DIR);
         let limits = self.limits;
-        tokio::task::spawn_blocking(move || extract(&archive, &tree, &limits))
+        tokio::task::spawn_blocking(move || extract(&archive, &tree, &limits, Layout::Repository))
             .await
             .map_err(|error| SeedError::Io {
                 what: "the extraction did not complete".to_owned(),
@@ -297,7 +311,7 @@ fn is_empty(directory: &Path) -> Result<bool, SeedError> {
 }
 
 /// Removes `path` and everything under it, if it exists.
-fn remove_all(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_all(path: &Path) -> io::Result<()> {
     match std::fs::remove_dir_all(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
@@ -327,8 +341,13 @@ impl<R: Read> Read for Capped<R> {
 }
 
 /// Extracts the gzip tarball at `archive` into the directory `tree`, which is empty, under the
-/// rules of [the module](self).
-fn extract(archive: &Path, tree: &Path, limits: &SeedLimits) -> Result<Counts, SeedError> {
+/// rules of [the module](self) and of `layout`.
+pub(crate) fn extract(
+    archive: &Path,
+    tree: &Path,
+    limits: &SeedLimits,
+    layout: Layout<'_>,
+) -> Result<Counts, SeedError> {
     let file = File::open(archive).map_err(SeedError::io("cannot open the spooled tarball"))?;
     let reader = Capped {
         inner: GzDecoder::new(io::BufReader::new(file)),
@@ -340,6 +359,7 @@ fn extract(archive: &Path, tree: &Path, limits: &SeedLimits) -> Result<Counts, S
     let mut extractor = Extractor {
         tree,
         limits,
+        layout,
         top: None,
         symlinks: HashSet::new(),
         seen: HashSet::new(),
@@ -353,6 +373,11 @@ fn extract(archive: &Path, tree: &Path, limits: &SeedLimits) -> Result<Counts, S
     if extractor.top.is_none() {
         return Err(SeedError::InvalidArchive(
             "the tarball holds no entry".to_owned(),
+        ));
+    }
+    if matches!(layout, Layout::Crate { .. }) && extractor.counts.files == 0 {
+        return Err(SeedError::InvalidArchive(
+            "the crate holds no file".to_owned(),
         ));
     }
     // Each target was checked on its own, lexically. A target can still go through another link of
@@ -478,6 +503,7 @@ fn invalid(error: io::Error) -> SeedError {
 struct Extractor<'a> {
     tree: &'a Path,
     limits: &'a SeedLimits,
+    layout: Layout<'a>,
     /// The top-level directory of every entry, which is stripped.
     top: Option<PathBuf>,
     /// The symbolic links written so far, relative to the tree: no entry may go through one.
@@ -547,6 +573,12 @@ impl Extractor<'_> {
                 self.counts.directories += 1;
             }
             EntryType::Regular => self.file(&mut entry, &relative, &target, mode)?,
+            EntryType::Symlink if matches!(self.layout, Layout::Crate { .. }) => {
+                return Err(SeedError::InvalidArchive(format!(
+                    "{}: a crate holds no symbolic link",
+                    relative.display()
+                )));
+            }
             EntryType::Symlink => {
                 let link = entry
                     .link_name()
@@ -604,7 +636,16 @@ impl Extractor<'_> {
                 ));
             }
             Some(_) => {}
-            None => self.top = Some(PathBuf::from(first)),
+            None => {
+                if let Layout::Crate { top } = self.layout
+                    && first != top
+                {
+                    return Err(refuse(&format!(
+                        "the top-level directory of the crate is not {top}"
+                    )));
+                }
+                self.top = Some(PathBuf::from(first));
+            }
         }
         let mut relative = PathBuf::new();
         for component in components {
