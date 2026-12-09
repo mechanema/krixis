@@ -11,12 +11,16 @@
 //! Architect, [`Tool::FinishCoding`] for the Coder and [`Tool::SubmitReview`] for the Critic. The
 //! outcome of the turn comes from the structured input of that tool, never from the prose of the
 //! reply.
+//!
+//! [`Tool::RetrieveContext`] reaches no sandbox: the run's Durable Object reads a byte range of an
+//! output that it stored in R2 (issue #22), named by a [`ContextRef`].
 
 use krixis_core::gate::CriticOutcome;
 use krixis_core::run::{Agent, AgentStep};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::context::{ContextRef, ContextRefError};
 use crate::messages::ToolDefinition;
 
 /// A tool that an agent may call.
@@ -30,6 +34,8 @@ pub enum Tool {
     WriteFile,
     /// `show_diff`: the patch of the workspace against the base commit.
     ShowDiff,
+    /// `retrieve_context`: a byte range of an output that the run stored outside the conversation.
+    RetrieveContext,
     /// `submit_plan`: the Architect ends its turn with a plan.
     SubmitPlan,
     /// `finish_coding`: the Coder ends its turn.
@@ -39,30 +45,38 @@ pub enum Tool {
 }
 
 /// The tools of the Architect.
-const ARCHITECT: [Tool; 3] = [Tool::ReadFile, Tool::RunCommand, Tool::SubmitPlan];
+const ARCHITECT: [Tool; 4] = [
+    Tool::ReadFile,
+    Tool::RunCommand,
+    Tool::RetrieveContext,
+    Tool::SubmitPlan,
+];
 /// The tools of the Coder.
-const CODER: [Tool; 5] = [
+const CODER: [Tool; 6] = [
     Tool::ReadFile,
     Tool::WriteFile,
     Tool::RunCommand,
     Tool::ShowDiff,
+    Tool::RetrieveContext,
     Tool::FinishCoding,
 ];
 /// The tools of the Critic.
-const CRITIC: [Tool; 4] = [
+const CRITIC: [Tool; 5] = [
     Tool::ReadFile,
     Tool::RunCommand,
     Tool::ShowDiff,
+    Tool::RetrieveContext,
     Tool::SubmitReview,
 ];
 
 impl Tool {
     /// Every tool.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ReadFile,
         Self::RunCommand,
         Self::WriteFile,
         Self::ShowDiff,
+        Self::RetrieveContext,
         Self::SubmitPlan,
         Self::FinishCoding,
         Self::SubmitReview,
@@ -70,7 +84,7 @@ impl Tool {
 
     /// The tools of `agent`, in the order of the request. Only the Coder writes files. The
     /// Architect and the Critic run commands too: the policy checks decide which commands they may
-    /// run.
+    /// run. Each agent reads its long tool outputs back with `retrieve_context`.
     #[must_use]
     pub const fn of(agent: Agent) -> &'static [Self] {
         match agent {
@@ -98,6 +112,7 @@ impl Tool {
             Self::RunCommand => "run_command",
             Self::WriteFile => "write_file",
             Self::ShowDiff => "show_diff",
+            Self::RetrieveContext => "retrieve_context",
             Self::SubmitPlan => "submit_plan",
             Self::FinishCoding => "finish_coding",
             Self::SubmitReview => "submit_review",
@@ -136,6 +151,12 @@ impl Tool {
                  relative to the root of the repository."
             }
             Self::ShowDiff => "Show the patch of the repository against the base commit.",
+            Self::RetrieveContext => {
+                "Read a byte range of an output that was too long for the conversation. A long tool \
+                 result, or a hard gate log, comes as a preview whose marker names the id of the \
+                 whole output. Each result says the range it holds, the size of the output and the \
+                 offset to read next."
+            }
             Self::SubmitPlan => {
                 "Submit the plan of the change and end your turn. Call it alone, when the plan is \
                  complete."
@@ -189,6 +210,16 @@ impl Tool {
             Self::ShowDiff => json!({
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }),
+            Self::RetrieveContext => json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The id that the marker of a preview names, such as context/output-12.txt or logs/30-tests.log." },
+                    "offset": { "type": "integer", "minimum": 0, "description": "The first byte to read. The start of the output when absent." },
+                    "length": { "type": "integer", "minimum": 1, "description": "How many bytes to read. The largest range when absent." }
+                },
+                "required": ["id"],
                 "additionalProperties": false
             }),
             Self::SubmitPlan => json!({
@@ -247,8 +278,12 @@ impl Tool {
 /// | [`ToolInput::WriteFile`]  | `WriteRequest`: `path`, `content` as UTF-8 text                  |
 /// | [`ToolInput::ShowDiff`]   | `DiffRequest`: the byte limit                                    |
 ///
+/// [`ToolInput::RetrieveContext`] makes no sandbox request: the Durable Object reads the range
+/// from R2.
+///
 /// The input reaches the policy checks before the sandbox. Nothing in it is checked here beyond its
-/// shape: the paths and the argv are untrusted.
+/// shape: the paths and the argv are untrusted. The id of `retrieve_context` is checked here too,
+/// so that the model reads why it names nothing, and the policy checks parse it again.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case")]
 pub enum ToolInput {
@@ -260,6 +295,8 @@ pub enum ToolInput {
     WriteFile(WriteFile),
     /// `show_diff`.
     ShowDiff,
+    /// `retrieve_context`.
+    RetrieveContext(RetrieveContext),
 }
 
 impl ToolInput {
@@ -271,6 +308,7 @@ impl ToolInput {
             Self::ReadFile(_) => Tool::ReadFile,
             Self::WriteFile(_) => Tool::WriteFile,
             Self::ShowDiff => Tool::ShowDiff,
+            Self::RetrieveContext(_) => Tool::RetrieveContext,
         }
     }
 }
@@ -299,6 +337,32 @@ pub struct WriteFile {
     pub path: String,
     /// The whole new content of the file.
     pub content: String,
+}
+
+/// The input of `retrieve_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RetrieveContext {
+    /// The id of the stored output, as a preview names it. Untrusted: read it with
+    /// [`RetrieveContext::reference`].
+    pub id: String,
+    /// The first byte to read. 0 is the start of the output.
+    #[serde(default)]
+    pub offset: u64,
+    /// How many bytes to read, from 1. `None` is the largest range. The loop never reads more
+    /// than its own bound, whatever this says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<u64>,
+}
+
+impl RetrieveContext {
+    /// The part of the context that the id names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextRefError`] when the id names none: see [`ContextRef::parse`].
+    pub fn reference(&self) -> Result<ContextRef, ContextRefError> {
+        ContextRef::parse(&self.id)
+    }
 }
 
 /// What an agent ended its turn with: the input of its finish tool.
@@ -403,6 +467,12 @@ pub(crate) enum InputError {
     /// `run_command` with an empty argv.
     #[error("The argv of `run_command` must name a program.")]
     EmptyArgv,
+    /// `retrieve_context` with an id that names no stored output.
+    #[error("The input of `retrieve_context` is invalid: {0}")]
+    Context(#[from] ContextRefError),
+    /// `retrieve_context` with a length of 0.
+    #[error("The length of `retrieve_context` must be at least 1.")]
+    EmptyRange,
 }
 
 /// Reads the `tool_use` block named `name`, with `input`, of a reply of `agent`.
@@ -430,6 +500,14 @@ pub(crate) fn parse_call(agent: Agent, name: &str, input: &Value) -> Result<Call
             WriteFile::deserialize(input).map_err(invalid)?,
         )),
         Tool::ShowDiff => Call::Tool(ToolInput::ShowDiff),
+        Tool::RetrieveContext => {
+            let read = RetrieveContext::deserialize(input).map_err(invalid)?;
+            read.reference()?;
+            if read.length == Some(0) {
+                return Err(InputError::EmptyRange);
+            }
+            Call::Tool(ToolInput::RetrieveContext(read))
+        }
         Tool::SubmitPlan => Call::Finish(Outcome::Plan(Plan::deserialize(input).map_err(invalid)?)),
         Tool::FinishCoding => Call::Finish(Outcome::Code {
             summary: FinishCoding::deserialize(input).map_err(invalid)?.summary,
@@ -448,7 +526,9 @@ mod tests {
     use serde_json::json;
     use similar_asserts::assert_eq;
 
-    use super::{Call, InputError, Outcome, Review, RunCommand, Tool, ToolInput, parse_call};
+    use super::{
+        Call, InputError, Outcome, RetrieveContext, Review, RunCommand, Tool, ToolInput, parse_call,
+    };
 
     #[test]
     fn each_agent_has_one_finish_tool_and_only_the_coder_writes() {
@@ -494,6 +574,79 @@ mod tests {
                 cwd: Some("crates/a".to_owned()),
             }))
         );
+    }
+
+    #[test]
+    fn every_agent_reads_its_stored_outputs_back() {
+        for agent in [Agent::Architect, Agent::Coder, Agent::Critic] {
+            assert!(
+                Tool::of(agent).contains(&Tool::RetrieveContext),
+                "{agent:?} should have retrieve_context"
+            );
+        }
+    }
+
+    #[test]
+    fn a_context_read_names_a_stored_output_and_a_range() {
+        let call = parse_call(
+            Agent::Critic,
+            "retrieve_context",
+            &json!({"id": "logs/30-tests.log", "offset": 4096, "length": 1024}),
+        )
+        .expect("should read the call");
+        let whole = parse_call(
+            Agent::Architect,
+            "retrieve_context",
+            &json!({"id": "context/output-12.txt"}),
+        )
+        .expect("should read the call");
+
+        assert_eq!(
+            call,
+            Call::Tool(ToolInput::RetrieveContext(RetrieveContext {
+                id: "logs/30-tests.log".to_owned(),
+                offset: 4096,
+                length: Some(1024),
+            }))
+        );
+        assert_eq!(
+            whole,
+            Call::Tool(ToolInput::RetrieveContext(RetrieveContext {
+                id: "context/output-12.txt".to_owned(),
+                offset: 0,
+                length: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_context_read_that_names_nothing_says_why() {
+        let traversal = parse_call(
+            Agent::Coder,
+            "retrieve_context",
+            &json!({"id": "../../audit/krixis-a/decisions/1-triage.json"}),
+        )
+        .expect_err("should refuse the id");
+        let empty = parse_call(
+            Agent::Coder,
+            "retrieve_context",
+            &json!({"id": "context/output-12.txt", "length": 0}),
+        )
+        .expect_err("should refuse an empty range");
+        let negative = parse_call(
+            Agent::Coder,
+            "retrieve_context",
+            &json!({"id": "context/output-12.txt", "offset": -1}),
+        )
+        .expect_err("should refuse a negative offset");
+
+        assert!(matches!(traversal, InputError::Context(_)), "{traversal}");
+        assert!(
+            traversal.to_string().contains("context/output-<n>.txt"),
+            "the model should read the form of an id: {traversal}"
+        );
+        assert!(matches!(empty, InputError::EmptyRange), "{empty}");
+        assert!(matches!(negative, InputError::Invalid { .. }), "{negative}");
     }
 
     #[test]

@@ -229,6 +229,9 @@ impl Driver {
                 write.path
             )),
             Some(ToolInput::ShowDiff) => ToolOutput::success("+pub fn greet(name: &str) -> String"),
+            Some(ToolInput::RetrieveContext(read)) => {
+                ToolOutput::success(format!("bytes from {} of {}", read.offset, read.id))
+            }
             None => panic!("tool call {call} should have an input"),
         };
         loaded
@@ -464,7 +467,15 @@ fn each_request_sends_the_replies_back_unchanged_and_the_results_in_one_message(
         "both results should come back in one user message, in the order of the calls"
     );
     let names: Vec<_> = second.tools.iter().map(|tool| tool.name.as_str()).collect();
-    assert_eq!(names, vec!["read_file", "run_command", "submit_plan"]);
+    assert_eq!(
+        names,
+        vec![
+            "read_file",
+            "run_command",
+            "retrieve_context",
+            "submit_plan"
+        ]
+    );
 }
 
 #[test]

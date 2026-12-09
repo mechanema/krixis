@@ -3,14 +3,14 @@
 
 //! The run artifacts and the audit trail in a directory, instead of R2.
 
-use std::fs;
-use std::io::{self, Write as _};
+use std::fs::{self, File};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use krixis_core::id::RunId;
 use krixis_orchestrator::layout::{self, DECISIONS, TRANSITIONS};
 use krixis_orchestrator::{
-    ArtifactError, ArtifactStore, AuditTrail, Stored, StoredRecord, TrailError,
+    ArtifactError, ArtifactStore, AuditTrail, Stored, StoredRange, StoredRecord, TrailError,
 };
 
 /// The prefix of the temporary file of each write, next to its key.
@@ -103,6 +103,35 @@ impl ArtifactStore for DirArtifacts {
             Err(error) => Err(ArtifactError(format!("cannot read {key}: {error}"))),
         }
     }
+
+    /// Seeks to `offset` and reads `length` bytes at most, as R2 sends a range: the file is never
+    /// read whole.
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<StoredRange>, ArtifactError> {
+        let path = self.path(key)?;
+        let failed = |error: io::Error| ArtifactError(format!("cannot read {key}: {error}"));
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        };
+        let size = file.metadata().map_err(failed)?.len();
+        let length = length.min(size.saturating_sub(offset));
+        let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or_default());
+        if length > 0 {
+            file.seek(SeekFrom::Start(offset)).map_err(failed)?;
+            file.take(length).read_to_end(&mut bytes).map_err(failed)?;
+        }
+        Ok(Some(StoredRange {
+            offset,
+            bytes,
+            size,
+        }))
+    }
 }
 
 /// The audit trail under `<root>/audit/`, as in R2: each record is written once.
@@ -165,7 +194,7 @@ mod tests {
 
     use krixis_core::id::RunId;
     use krixis_orchestrator::{
-        ArtifactStore as _, AuditTrail as _, Stored, StoredRecord, TrailError,
+        ArtifactStore as _, AuditTrail as _, Stored, StoredRange, StoredRecord, TrailError,
     };
     use similar_asserts::assert_eq;
 
@@ -225,6 +254,50 @@ mod tests {
             names,
             vec!["1.json".to_owned()],
             "no temporary file should be left"
+        );
+    }
+
+    #[test]
+    fn a_range_reads_only_the_bytes_asked_for() {
+        let root = tempfile::tempdir().expect("should create a directory");
+        let store = DirArtifacts::new(root.path());
+        let key = "runs/krixis-a/context/output-7.txt";
+        block_on(store.put(key, b"0123456789".to_vec())).expect("should write");
+
+        let middle = block_on(store.get_range(key, 3, 4)).expect("should read");
+        let tail = block_on(store.get_range(key, 8, 100)).expect("should read");
+        let past = block_on(store.get_range(key, 10, 5)).expect("should read");
+        let missing = block_on(store.get_range("runs/krixis-a/logs/1-tests.log", 0, 5))
+            .expect("should answer");
+
+        assert_eq!(
+            middle,
+            Some(StoredRange {
+                offset: 3,
+                bytes: b"3456".to_vec(),
+                size: 10,
+            })
+        );
+        assert_eq!(
+            tail,
+            Some(StoredRange {
+                offset: 8,
+                bytes: b"89".to_vec(),
+                size: 10,
+            })
+        );
+        assert_eq!(
+            past,
+            Some(StoredRange {
+                offset: 10,
+                bytes: Vec::new(),
+                size: 10,
+            })
+        );
+        assert_eq!(missing, None);
+        assert!(
+            block_on(store.get_range("../escape", 0, 1)).is_err(),
+            "a key that leaves the directory should be refused"
         );
     }
 

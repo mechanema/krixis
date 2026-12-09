@@ -13,10 +13,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use krixis::local::{FileStore, HostSandbox, Inputs, LocalError, OutputDir, Stop, run_local};
+use krixis_agent::{MessagesResponse, OutputLimit};
 use krixis_core::gate::HardGateOutcome;
 use krixis_core::run::{ActivePhase, Agent, EscalationReason, Phase};
 use krixis_core::units::DurationMs;
-use krixis_orchestrator::{ArchiveStream, RunStore as _, Sandbox, SandboxError, WorkspaceOrigin};
+use krixis_orchestrator::{
+    ArchiveStream, ArtifactStore as _, RunStore as _, Sandbox, SandboxError, StoredRange,
+    WorkspaceOrigin,
+};
 use krixis_sandbox_agent::protocol::{
     BaselineResponse, DiffRequest, ExecRequest, JobId, JobStatus, ReadRequest, ReadResponse,
     SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
@@ -338,5 +342,112 @@ fn a_second_run_in_the_same_output_is_refused() {
     assert!(
         matches!(result, Err(LocalError::RunExists { .. })),
         "the second run should be refused: {result:?}"
+    );
+}
+
+/// The inputs with a threshold of 256 bytes, below the size of `src/lib.rs`, so that the read of
+/// the Architect is stored.
+fn small_threshold() -> Inputs {
+    let mut inputs = inputs();
+    inputs.config.settings.output_limit = OutputLimit::new(256);
+    inputs.config.settings.preview_limit = OutputLimit::new(64);
+    inputs
+}
+
+/// The `tool_result` blocks of the conversation of `agent` in the run storage of `run`.
+fn tool_results(output: &OutputDir, run: &krixis_core::id::RunId, agent: Agent) -> Vec<String> {
+    let store = FileStore::open(output.state(run)).expect("should open the storage");
+    let snapshot = store.load().expect("should load");
+    let conversation = snapshot
+        .conversation(agent)
+        .expect("the agent should have a conversation");
+    let messages = serde_json::to_value(conversation.messages()).expect("should encode");
+    messages
+        .as_array()
+        .expect("the messages should be an array")
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .filter_map(|block| block["content"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_long_tool_output_is_stored_under_the_output_directory_and_read_back_by_range() {
+    // Arrange: a first run stores the read of the Architect, and gives its id.
+    let probe_out = tempfile::tempdir().expect("should create the output directory");
+    let probe = OutputDir::new(probe_out.path());
+    let sandbox = HostSandbox::start(&fixture("repo")).expect("the sandbox should start");
+    let outcome = run_local(&small_threshold(), &sandbox, &probe).expect("the run should run");
+    let source = fs::read(fixture("repo/src/lib.rs")).expect("should read the fixture");
+    let stored: Vec<String> = files(&probe.run_dir(&outcome.run_id))
+        .into_iter()
+        .filter(|file| file.starts_with("context/output-"))
+        .collect();
+    let read = stored
+        .iter()
+        .find(|file| {
+            fs::read(probe.run_dir(&outcome.run_id).join(file)).ok() == Some(source.clone())
+        })
+        .unwrap_or_else(|| panic!("the read of src/lib.rs should be stored: {stored:?}"))
+        .clone();
+    let key = format!("runs/{RUN}/{read}");
+    let range = pollster::block_on(probe.artifacts().get_range(&key, 0, 16))
+        .expect("should read the range");
+    assert_eq!(
+        range,
+        Some(StoredRange {
+            offset: 0,
+            bytes: source[..16].to_vec(),
+            size: u64::try_from(source.len()).expect("a short file"),
+        })
+    );
+    assert!(
+        tool_results(&probe, &outcome.run_id, Agent::Architect)
+            .iter()
+            .any(|result| result.contains(&format!("is stored as `{read}`"))),
+        "the Architect should read the preview: {:?}",
+        tool_results(&probe, &outcome.run_id, Agent::Architect)
+    );
+
+    // Arrange: the same run, where the Architect reads the stored output back. The commands are
+    // numbered in order, so the read keeps its id.
+    let out = tempfile::tempdir().expect("should create the output directory");
+    let output = OutputDir::new(out.path());
+    let mut inputs = small_threshold();
+    let retrieve: MessagesResponse = serde_json::from_value(serde_json::json!({
+        "id": "msg_01LocalArchitectRetrieve",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5-5",
+        "content": [{
+            "type": "tool_use",
+            "id": "toolu_01LocalRetrieve",
+            "name": "retrieve_context",
+            "input": {"id": read, "offset": 16, "length": 32}
+        }],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 1900, "output_tokens": 40}
+    }))
+    .expect("the response should decode");
+    inputs.responses.insert(1, retrieve);
+    let sandbox = HostSandbox::start(&fixture("repo")).expect("the sandbox should start");
+
+    // Act
+    let outcome = run_local(&inputs, &sandbox, &output).expect("the run should run");
+
+    // Assert: the Architect read the 32 bytes from offset 16, and the run went on to the patch.
+    let text = String::from_utf8(source[16..48].to_vec()).expect("the fixture is text");
+    let size = source.len();
+    assert!(
+        tool_results(&output, &outcome.run_id, Agent::Architect).contains(&format!(
+            "[krixis: bytes 16 to 48 of the {size} bytes of `{read}`. Read on from offset 48.]\n{text}"
+        )),
+        "the Architect should read the range"
+    );
+    assert!(
+        outcome.passed(),
+        "the run should reach the patch: {outcome:?}"
     );
 }

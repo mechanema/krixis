@@ -25,7 +25,7 @@ use krixis_orchestrator::github::{
 };
 use krixis_orchestrator::{
     ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, AuditTrail, Clock, Sandbox,
-    SandboxError, Stored, StoredRecord, TrailError, WorkspaceOrigin, layout,
+    SandboxError, Stored, StoredRange, StoredRecord, TrailError, WorkspaceOrigin, layout,
 };
 use krixis_sandbox_client::container::{self, ContainerTransport};
 use krixis_sandbox_client::protocol::{
@@ -35,7 +35,7 @@ use krixis_sandbox_client::protocol::{
 use krixis_sandbox_client::{BodyChunks, ClientError, SandboxClient};
 use worker::js_sys::Uint8Array;
 use worker::{
-    Bucket, ByteStream, Date, Delay, Env, Fetch, Headers, Method, Request, RequestInit,
+    Bucket, ByteStream, Date, Delay, Env, Fetch, Headers, Method, Range, Request, RequestInit,
     RequestRedirect, State,
 };
 
@@ -249,6 +249,47 @@ impl ArtifactStore for R2Artifacts {
             .await
             .map(Some)
             .map_err(|error| ArtifactError(format!("cannot read {key}: {error}")))
+    }
+
+    /// A `head` for the size, then a ranged `get` of the bytes that exist: R2 sends the range
+    /// only, so the object never crosses into the isolate whole (issue #22). A key is written once
+    /// and never overwritten, so the size cannot change between the two calls.
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<StoredRange>, ArtifactError> {
+        let failed = |error: worker::Error| ArtifactError(format!("cannot read {key}: {error}"));
+        let Some(head) = self.bucket.head(key).await.map_err(failed)? else {
+            return Ok(None);
+        };
+        let size = head.size();
+        let length = length.min(size.saturating_sub(offset));
+        if length == 0 {
+            return Ok(Some(StoredRange {
+                offset,
+                bytes: Vec::new(),
+                size,
+            }));
+        }
+        let object = self
+            .bucket
+            .get(key)
+            .range(Range::OffsetWithLength { offset, length })
+            .execute()
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| ArtifactError(format!("{key} is gone")))?;
+        let body = object
+            .body()
+            .ok_or_else(|| ArtifactError(format!("{key} has no body")))?;
+        let bytes = body.bytes().await.map_err(failed)?;
+        Ok(Some(StoredRange {
+            offset,
+            bytes,
+            size,
+        }))
     }
 }
 

@@ -189,8 +189,8 @@ impl Conversation {
     /// In a new conversation, the task is the first user message. After a turn, it is the result
     /// of the finish tool call of that turn.
     ///
-    /// The task is not cut to an [`OutputLimit`]: the Durable Object cuts a long gate log itself
-    /// before it passes it here.
+    /// The task is not cut to an [`OutputLimit`]: the Durable Object trims a long gate log to its
+    /// first errors before it passes it here, and stores the whole log (issue #22).
     ///
     /// # Errors
     ///
@@ -372,6 +372,9 @@ impl Conversation {
     }
 
     /// Records the output of the tool call `id`, cut to `limit`.
+    ///
+    /// The Durable Object passes an output within the size threshold, or the preview of an output
+    /// that it stored: `limit` is the threshold, and cuts only what escaped both (issue #22).
     ///
     /// Once every tool call of the reply has its result, the results form the next user message,
     /// and the next request is due.

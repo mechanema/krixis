@@ -203,7 +203,10 @@ Decided by [ADR-0002]. The crate, the provider and the credentials are decided i
 - The Durable Object reads the usage of each model call from the `usage` field of its response, and stops the run when
   the budget is spent.
 - The conversation of each agent lives in the SQLite storage of the run's Durable Object. It is stored in the same
-  transaction as the state that its step produces ([#60]). Moving large tool outputs to R2 stays with [#22].
+  transaction as the state that its step produces ([#60]). A tool output above the size threshold is stored in R2, and
+  the conversation holds its preview ([Agent Context](#agent-context), [#22]).
+- `retrieve_context` is the one tool that does not reach the sandbox: it reads a range of a stored output of its run from
+  R2. It goes through the policy checks like the other tools.
 
 ### Sandbox
 
@@ -226,14 +229,14 @@ Proposed in [#6] and built in [#49]. Credentials decided by [ADR-0002].
 
 Decided by [ADR-0001] and [ADR-0003]. Proposed in [#7], [#8], [#14], [#21] and [#22].
 
-| Store                              | Holds                                                                                                                                                                                  |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Durable Object SQLite storage      | Run state, applied event ids, pending commands, schedule table ([ADR-0001]). The head of the run's hash chain, and the records of the audit trail not yet in R2 ([#17]).               |
-| R2                                 | Run artifacts under `runs/<run_id>/`: intent, plans, patches, large tool outputs, full logs. The audit trail under `audit/<run_id>/`: decision records and transition records ([#17]). |
-| D1, bound to `krixis-worker`       | Run index, one row per run, written on each state change ([ADR-0001], [Run Index](#run-index)). Calibration scores ([#8]).                                                             |
-| D1, bound only to `krixis-ingress` | Requester records ([ADR-0003]).                                                                                                                                                        |
-| A Durable Object for GitHub writes | Daily write count per repository ([#14]).                                                                                                                                              |
-| Workers KV, bound to both Workers  | The global kill switch, under the key `state` ([#16]).                                                                                                                                 |
+| Store                              | Holds                                                                                                                                                                                                    |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Durable Object SQLite storage      | Run state, applied event ids, pending commands, schedule table ([ADR-0001]). The head of the run's hash chain, and the records of the audit trail not yet in R2 ([#17]).                                 |
+| R2                                 | Run artifacts under `runs/<run_id>/`: intent, plans, patches, large tool outputs, full hard gate logs ([#22]). The audit trail under `audit/<run_id>/`: decision records and transition records ([#17]). |
+| D1, bound to `krixis-worker`       | Run index, one row per run, written on each state change ([ADR-0001], [Run Index](#run-index)). Calibration scores ([#8]).                                                                               |
+| D1, bound only to `krixis-ingress` | Requester records ([ADR-0003]).                                                                                                                                                                          |
+| A Durable Object for GitHub writes | Daily write count per repository ([#14]).                                                                                                                                                                |
+| Workers KV, bound to both Workers  | The global kill switch, under the key `state` ([#16]).                                                                                                                                                   |
 
 The run index is a derived view. When it disagrees with the run's Durable Object, the Durable Object wins
 ([ADR-0001]). Workers stream artifacts from and to R2, and never hold a whole repository or diff in memory ([#21]).
@@ -1428,8 +1431,8 @@ revisions of a run's records are contiguous from 1, and an event that changes no
 ### R2 Layout
 
 Proposed here: each key is written once and never overwritten. R2 bucket locks block overwrites, so this layout keeps
-them usable ([#17]). [#7] puts the patch under `runs/<run_id>/`, and [#22] names the `context/` prefix. The audit trail
-has its own prefix, `audit/`, so that a lock and a retention cover it alone
+them usable ([#17]). [#7] puts the patch under `runs/<run_id>/`, and [#22] names the `context/` and `logs/` keys. The
+audit trail has its own prefix, `audit/`, so that a lock and a retention cover it alone
 ([Audit Trail and Retention](#audit-trail-and-retention)).
 
 ```text
@@ -1438,8 +1441,9 @@ runs/<run_id>/
   plans/<attempt>.json
   questions/<seq>.json          the question of a clarify outcome, while GitHub writes are off (#60)
   patches/<iteration>.patch
-  context/<id>                  large tool outputs (#22), the patch of each iteration (#60)
-  logs/<seq>-<gate>.log         full hard gate logs (#22)
+  context/patch-<iteration>.patch  the patch of each iteration (#60)
+  context/output-<command>.txt     a tool output above the size threshold (#22)
+  logs/<command>-<gate>.log        the whole log of a hard gate that fails (#22)
 audit/<run_id>/
   decisions/<seq>-<gate>.json   the decision records (#17)
   transitions/<revision>.json   the transition records (#17)
@@ -1450,6 +1454,9 @@ audit/<run_id>/
   leaves no record: its `seq` stays a gap, and the retry takes the next one, so no key is written twice ([#60], [#17]).
 - The patch of each `Coding` iteration is kept under `context/` for the Critic and the pull request review gate.
   `Publishing` copies the final one to `patches/` ([#60]).
+- `<command>` is the `CommandId` of the command that ran the tool call or the hard gate, in decimal. A retry of the
+  command keeps it, so a crash replay writes the same key, finds it written, and writes nothing
+  ([Agent Context](#agent-context)). `<gate>` is `format`, `lint` or `tests`.
 
 ### `run_id`
 
@@ -1875,6 +1882,7 @@ routes them all, and each deployment routes it to a person.
 | `krixis.audit.comment`          | The audit job, once it lists | A comment of the App that no command of the factory wrote.       |
 | `krixis.audit.unreadable`       | The audit job                | The audit could not run.                                         |
 | `krixis.audit_trail.unwritten`  | The run's Durable Object     | A record of the audit trail is not in R2 yet ([#17]).            |
+| `krixis.context.unstored`       | The run's Durable Object     | R2 did not take a tool output or a hard gate log ([#22]).        |
 
 ### Audit Trail and Retention
 
@@ -1931,7 +1939,7 @@ with Wrangler, and a test checks the documented commands against the constants.
 
 | Data kind                                         | Kept     | Why                                                                                                                                                                                                                                                                             |
 | ------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Run artifacts, `runs/`                            | 90 days  | Long enough to read back a run whose pull request is still open. A lifecycle rule deletes them, and no lock covers them: a leaked secret must stay deletable.                                                                                                                   |
+| Run artifacts, `runs/`                            | 90 days  | Long enough to read back a run whose pull request is still open. A lifecycle rule deletes them, and no lock covers them: a leaked secret must stay deletable. The stored tool outputs and hard gate logs ([#22]) are run artifacts.                                             |
 | Decision records and transition records, `audit/` | 365 days | A year covers a yearly review of the factory. A lock holds each record 365 days, and a lifecycle rule deletes it when the lock ends.                                                                                                                                            |
 | Traces                                            | 7 days   | Off: both `wrangler.jsonc` files turn Workers traces off explicitly. Turned on, Workers traces keep 7 days ([Workers traces]).                                                                                                                                                  |
 | Logs                                              | 7 days   | Workers Logs and the logs of the containers keep 7 days at most ([Workers Logs], [Observability datasets]). So does AI Gateway, for a gateway created since September 24, 2026; an older one keeps Legacy Logs until they are deleted, without payloads ([AI Gateway logging]). |
@@ -1956,6 +1964,8 @@ Decided by [ADR-0001]. The exports and the redaction rule are decided in [#17].
   logs ([Workers OpenTelemetry export]).
 - **The redaction rule.** No log line, span or error message holds a prompt, a model response, a diff or file contents.
   Each of them stays in its store: the conversation in the run's Durable Object, the patch and the tool outputs in R2.
+  - A stored tool output or hard gate log is logged by its key, its size and the error of its store, never by a byte of
+    its content ([Agent Context](#agent-context)).
   - An error of a reply keeps its HTTP status, and sometimes the length of its body, never a byte of the body: AI
     Gateway, GitHub and the sandbox agent.
   - An error that decodes JSON keeps its kind, line and column, never the message of `serde_json`, which can quote the
@@ -1973,7 +1983,8 @@ Decided by [ADR-0001]. The exports and the redaction rule are decided in [#17].
 Proposed in [#21].
 
 - **Memory.** An isolate has 128 MB, and several Durable Objects of the same class can share it ([ADR-0002]). Workers
-  stream artifacts from and to R2.
+  stream artifacts from and to R2. The loop holds one large tool output at a time, and reads a stored one back by range
+  ([Agent Context](#agent-context)).
 - **Bundle size.** Heavy crates, such as a regex engine, a YAML parser or a full HTTP client, grow the Worker and its
   startup time. CI tracks the Worker bundle size.
 - **Clock.** `std::time::SystemTime::now()` panics on `wasm32-unknown-unknown`: the standard library uses its
@@ -2004,12 +2015,97 @@ Decided by [ADR-0002]. Proposed in [#6].
 
 ### Agent Context
 
-Proposed in [#22].
+Decided in [#22]. The conversation of an agent is sent whole with each of its model calls, and stored with the run state
+after each step ([ADR-0002], [#60]). So a long tool output costs its tokens again on every later call of the agent, and
+grows the storage of the run's Durable Object. The loop keeps long outputs in R2, and the conversation keeps a preview.
 
-- A tool output above a size threshold is stored under `runs/<run_id>/context/`. The conversation keeps a preview and a
-  reference.
-- A `retrieve_context` tool reads a stored output back, by range.
-- Hard gate diagnostics sent to the Coder keep the first errors. The full log stays in R2.
+**The size threshold.** A tool output whose text is above `output_limit`, 16 KiB by default, is stored under
+`runs/<run_id>/context/output-<command>.txt` ([R2 Layout](#r2-layout)).
+
+- 16 KiB, about 4,000 tokens, holds a source file of a few hundred lines, or the output of a short command, whole: the
+  common reads need no second call.
+- Every tool output of the sandbox is checked: `run_command`, `read_file`, `show_diff` and `write_file`. The result of
+  `retrieve_context` never is.
+- What is stored is what the control plane received. The sandbox agent keeps the first 64 KiB of each stream of a
+  command by default, 4 MiB at most; the first 1 MiB of a file by default; and refuses a patch above 16 MiB by default
+  ([#6]). A stream or a file that the agent cut keeps its note in the stored text.
+
+**The preview.** The conversation holds the first and the last bytes of a stored output, `preview_limit` in all: 4 KiB
+by default, a quarter of the threshold.
+
+- The start of an output says what ran and how it ended. Its end usually holds the error: a compiler, a test runner and
+  `git` print their summary last.
+- A marker between them says what was cut, and names the id of the whole output:
+  ``[krixis: <cut> of <size> bytes cut from this output. The whole output is stored as `context/output-<command>.txt`: read it with retrieve_context]``.
+- The preview shrinks when its marker would take it above the threshold, so the conversation always keeps the marker
+  whole.
+
+**The reference.** The id that the model reads is the key of the output relative to `runs/<run_id>/`:
+`context/output-<command>.txt` for a tool output, `logs/<command>-<gate>.log` for a hard gate log.
+
+- `<command>` is the `CommandId` of the command that ran the tool call or the gate. A retry keeps it, so a crash replay
+  writes the same key. A key is written once: a replay finds it written, and skips the write. The tool call id is not
+  used: the model writes it.
+- A replay finds the same job by its id, or reads the same workspace again, so the stored bytes are its own. When the
+  container restarted between the two attempts, the retry runs on a new workspace: the key keeps the output of the first
+  attempt, and the preview is the one of the retry.
+- `retrieve_context` takes an id only in this exact form: 64 bytes at most, `<command>` a decimal number from 1, `<gate>`
+  one of `format`, `lint` and `tests`. Any other id is refused, and its error never quotes it.
+- The loop builds the key from the parsed id and the run of the call. So a call reads only the context of its own run,
+  and never a path that the model wrote.
+
+**`retrieve_context`.** Every agent has it: the Architect, the Coder and the Critic each read outputs that the loop
+stored. It reads R2, never the sandbox, and costs nothing.
+
+- Its input is `id`, `offset` in bytes, 0 by default, and `length` in bytes, 1 at least. Without `length`, it reads the
+  most that one call may.
+- The id and the range are checked three times: when the reply is read, so that the model gets an error it can act on;
+  by the policy checks of the run, which deny a call that the first check would refuse; and when the call runs.
+- One call reads the size threshold at most, whatever `length` asks. So its result fits in the conversation whole, and
+  is never stored again.
+- The loop reads only the range from R2: a `head` for the size, then a ranged `get`. It never reads a stored output
+  whole again.
+- The range is snapped to whole UTF-8 characters. Its result starts with a header:
+  ``[krixis: bytes <start> to <end> of the <size> bytes of `<id>`. Read on from offset <end>.]``, or
+  `This is the end of the output.` at the end.
+- An id that names nothing in the run, or an offset at or past the end, is a failed tool call that the model reads. A
+  read that R2 fails is a failed command, and the retry rule of the state machine applies
+  ([Run Lifecycle](#6-run-lifecycle)).
+
+**Hard gate logs.** The whole log of a hard gate that fails is stored under `runs/<run_id>/logs/<command>-<gate>.log`,
+whatever its size. The Coder gets its first errors.
+
+- An error is a line that holds one of the words `error`, `failed`, `fail` or `panicked`, whole and without case, and
+  the lines that follow it up to the next blank line: 20 lines at most. 20 lines hold a compiler error with its snippet
+  and its notes, or a panic with its assertion.
+- The Coder gets the first line of the log, which says how the command ended, then the first 10 errors. The first errors
+  cause most of the others: a compiler reports errors that follow from an earlier one, and a fix of the first ones
+  changes the rest. 10 errors fit in a few kilobytes, and the whole log is one `retrieve_context` call away.
+- The errors fit in the smaller of `output_limit` and `context_limit`, less 512 bytes for the header of the finding. A
+  first error that is longer alone is cut.
+- A log that names no error, such as the diff of `cargo fmt --check`, gives its start and its end instead.
+- The finding names the whole log first, then counts the errors:
+  ``The Format hard gate failed. Its whole log, <size> bytes, is stored as `logs/<command>-format.log`: read it with retrieve_context. The first 10 of its 15 errors follow.``
+
+**A store that fails.** R2 can refuse a write. The output is never lost silently.
+
+- The model reads the preview, with a marker that says that the whole output could not be stored and that
+  `retrieve_context` cannot read the rest. A hard gate finding says that its whole log could not be stored, and still
+  gives the first errors.
+- The loop reports the key, the size and the error, and the run's Durable Object logs the alert
+  `krixis.context.unstored` as one JSON line with them ([Alerts](#alerts)).
+- The run goes on. The preview holds what the model needs most, and a fault of R2 should not spend the retries of the
+  command or escalate the run.
+
+**Memory.** An isolate has 128 MB, and several Durable Objects can share it ([ADR-0002]). The loop holds one large output
+at a time: it builds the preview from a borrow, then moves the text into the body of the write. The streams of a job move
+into its text with no copy, and `retrieve_context` reads one range.
+
+**Logs.** No log line holds a stored byte. A log line names the key, the size and the error of the store
+([Observability](#observability)).
+
+**Local mode.** `krixis run --local` stores and reads the same keys under its output directory
+([Local Mode](#local-mode)).
 
 ### Local Mode
 
@@ -2085,7 +2181,8 @@ From [ADR-0002]:
 4. How `krixis-sandbox-agent` runs a long command. Answered by [#49]: the Durable Object starts a job, then polls its
    status, so that each step fits in one alarm.
 5. Where the conversation lives between steps. Decided in [#60]: in the SQLite storage of the Durable Object, with the
-   state. Moving large tool outputs to R2 stays with [#22].
+   state. Decided in [#22]: a tool output above the size threshold lives in R2, and the conversation keeps its preview
+   ([Agent Context](#agent-context)).
 6. Which existing harness, if any, would justify reopening the decision.
 7. How the sandbox fetches dependencies while `enable_internet(false)` is on ([#51]).
 8. Which crate holds the agent loop. Decided in [#33]: `krixis-agent`, which builds for Wasm and native, so the local
@@ -2119,7 +2216,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 | [#19] | The maintainer's answer on [Removing the Label](#removing-the-label). The default budget and maximum duration. The number of command retries and their delays. How a resume comment or a label removal finds its run: the `run_id` digests the label's delivery id, and each of these events has its own.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | [Run Lifecycle](#6-run-lifecycle)                                 |
 | [#20] | The digest and its inputs for each trigger kind. Retry, backoff and dead-letter settings. Where an issue-triggered intent gets its `allowed_paths`, `forbidden_paths` and budget.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | [`run_id`](#run_id)                                               |
 | [#21] | The bundle size budget, and the crates to avoid.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)             |
-| [#22] | The size threshold and the preview size.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | [Agent Context](#agent-context)                                   |
+| [#22] | Settled in [Agent Context](#agent-context): a threshold of 16 KiB, a preview of 4 KiB, its first and its last bytes; an id derived from the command, read back by range, from the run of the call only; the first 10 errors of a failed hard gate, with the whole log in R2; a failed store leaves the preview and the alert `krixis.context.unstored`. Still open: a summary of the old turns of a conversation, which keeps every turn with each output whole or as its preview; the first 64 KiB of each stream of a hard gate, which the sandbox agent keeps by default, so the stored log can miss its end.                                                                                                                                                                                                                                                                                                                                                                    | [Agent Context](#agent-context)                                   |
 | [#23] | Settled: `krixis-decider` builds natively as it is, and `krixis-sandbox-client` too, with its `container` module and the `worker` crate behind a default feature that the local runner turns off. Open: a Docker container of the sandbox image, whose agent the runner reaches while the container has no network; the hard gates in a local run, which need the toolchain of the repository and gitleaks owned by root; scripted answers of the mock decider; the `limits` of `intent.json`, which the intent of the loop does not hold, so a local run reads them from its configuration.                                                                                                                                                                                                                                                                                                                                                                                        | [Local Mode](#local-mode)                                         |
 | [#24] | The phases and the MVP, written in parallel in `docs/roadmap.md`. Where a managed repository declares its hard gate commands. Where the evaluation harness reads which pull requests a human merged: the run index does not hold it ([Run Index](#run-index)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | [Roadmap and Evaluation](#12-roadmap-and-evaluation)              |
 | [#50] | Which provider comes first, after reading its contract. The fallback model. The labelled set used for calibration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | [Decision Providers](#decision-providers)                         |

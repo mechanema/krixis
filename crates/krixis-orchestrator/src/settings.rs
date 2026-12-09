@@ -31,9 +31,17 @@ pub struct Settings {
     /// The bytes added to the conversation of an agent before its next request, at most: the task
     /// of a turn or the results of tool calls. The estimate of a model call counts them.
     pub prompt_margin_bytes: u64,
-    /// The largest tool output that a `tool_result` block holds, until the context strategy of
-    /// issue #22 replaces it.
+    /// The size threshold of a tool output (issue #22): the largest output that a `tool_result`
+    /// block holds whole. A longer one is stored under `runs/<run_id>/context/`, and the
+    /// conversation holds its preview. It also bounds the range of one `retrieve_context` call and
+    /// the first errors of a hard gate log. 16 KiB when absent: [`DEFAULT_OUTPUT_LIMIT`].
+    #[serde(default = "default_output_limit")]
     pub output_limit: OutputLimit,
+    /// The size of the preview of a stored tool output: its first and its last bytes, around a
+    /// marker that names the id of the whole output. 4 KiB when absent:
+    /// [`DEFAULT_PREVIEW_LIMIT`].
+    #[serde(default = "default_preview_limit")]
+    pub preview_limit: OutputLimit,
     /// The largest text of a finding, cut beyond it, and the largest patch that the pull request
     /// review gate reads: a longer patch is never cut for it, the call fails instead.
     pub context_limit: OutputLimit,
@@ -60,6 +68,30 @@ pub struct Settings {
     /// denied.
     #[serde(default)]
     pub github: GitHubWriteSettings,
+}
+
+/// The default size threshold of a tool output: 16 KiB (section 11 of the specification, "Agent
+/// Context").
+///
+/// The conversation of an agent is sent again with each of its model calls, and stored with the
+/// run state after each step. 16 KiB, about 4,000 tokens, holds a source file of a few hundred
+/// lines or the output of a short command whole: the common reads need no second call. A longer
+/// output would cost its tokens again on every later call of the agent.
+pub const DEFAULT_OUTPUT_LIMIT: OutputLimit = OutputLimit::new(16 * 1024);
+
+/// The default size of the preview of a stored tool output: 4 KiB, its first 2 KiB and its last
+/// 2 KiB.
+///
+/// The start of a command output says how the command ended, and its end usually holds the error.
+/// A quarter of the threshold keeps a stored output well below the cost of one kept whole.
+pub const DEFAULT_PREVIEW_LIMIT: OutputLimit = OutputLimit::new(4 * 1024);
+
+const fn default_output_limit() -> OutputLimit {
+    DEFAULT_OUTPUT_LIMIT
+}
+
+const fn default_preview_limit() -> OutputLimit {
+    DEFAULT_PREVIEW_LIMIT
 }
 
 /// The default daily write cap of a managed repository: 20 writes a UTC day.
@@ -234,7 +266,8 @@ mod tests {
     use similar_asserts::assert_eq;
 
     use super::{
-        DEFAULT_ARCHIVE_MAX_BYTES, DEFAULT_DAILY_WRITE_CAP, GitHubWriteSettings, SandboxSettings,
+        DEFAULT_ARCHIVE_MAX_BYTES, DEFAULT_DAILY_WRITE_CAP, DEFAULT_OUTPUT_LIMIT,
+        DEFAULT_PREVIEW_LIMIT, GitHubWriteSettings, SandboxSettings,
     };
     use crate::github::Repository;
 
@@ -269,6 +302,15 @@ mod tests {
         );
         assert!(
             serde_json::from_value::<GitHubWriteSettings>(json!({"daily_write_cap": -1})).is_err()
+        );
+    }
+
+    #[test]
+    fn the_preview_is_a_quarter_of_the_threshold() {
+        assert_eq!(DEFAULT_OUTPUT_LIMIT.max_bytes(), 16 * 1024);
+        assert_eq!(
+            DEFAULT_PREVIEW_LIMIT.max_bytes() * 4,
+            DEFAULT_OUTPUT_LIMIT.max_bytes()
         );
     }
 

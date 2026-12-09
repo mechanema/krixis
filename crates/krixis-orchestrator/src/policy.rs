@@ -26,6 +26,7 @@ use crate::intent::Intent;
 /// | `read_file`   | [`RepoPath`]: the path stays in the repository.                                      |
 /// | `run_command` | [`RepoPath`] on `cwd`, then [`check_command`] (#12): allow, review or deny.          |
 /// | `show_diff`   | None: it reads the patch, and names no path.                                         |
+/// | `retrieve_context` | [`ContextRef`]: the id names a stored output of this run; the range is not empty. |
 ///
 /// - `allowed_paths` matches with [`Case::Sensitive`]: the final diff gate can match exactly
 ///   (section 7, "Case"), and this check is early feedback to the Coder. An empty list, or an
@@ -37,6 +38,11 @@ use crate::intent::Intent;
 /// - A `cwd` that names the repository root, such as `.`, is the root: [`RepoPath`] refuses it as
 ///   empty, and it escapes nothing. Every other `cwd` that does not normalize is denied.
 /// - A `review` verdict asks the tool watchdog before the command runs.
+/// - `retrieve_context` reads R2, never the sandbox. Its id was parsed when the reply was read,
+///   and is parsed again here; the loop builds the key from the parsed id and the run id, and
+///   bounds the range itself (issue #22).
+///
+/// [`ContextRef`]: krixis_agent::ContextRef
 #[derive(Debug, Clone)]
 pub struct RunPolicy {
     forbidden: ForbiddenPaths,
@@ -95,6 +101,11 @@ impl RunPolicy {
             ToolInput::WriteFile(WriteFile { path, .. }) => self.check_write(agent, path),
             ToolInput::RunCommand(RunCommand { argv, cwd }) => check_run(argv, cwd.as_deref()),
             ToolInput::ShowDiff => Checked::allow(),
+            ToolInput::RetrieveContext(read) => match read.reference() {
+                Ok(_) if read.length == Some(0) => Checked::deny("the range is empty"),
+                Ok(_) => Checked::allow(),
+                Err(error) => Checked::deny(error.to_string()),
+            },
         }
     }
 
@@ -175,7 +186,7 @@ impl PolicyCheck for RunPolicy {
 #[cfg(test)]
 mod tests {
     use krixis_agent::ToolInput;
-    use krixis_agent::tool::{ReadFile, RunCommand, WriteFile};
+    use krixis_agent::tool::{ReadFile, RetrieveContext, RunCommand, WriteFile};
     use krixis_core::gate::PolicyVerdict;
     use krixis_core::id::{Login, RunId};
     use krixis_core::run::Agent;
@@ -396,6 +407,49 @@ mod tests {
         assert_eq!(
             verdict(&policy, Agent::Critic, &ToolInput::ShowDiff),
             PolicyVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn a_context_read_names_a_stored_output_of_the_run_and_a_range() {
+        let policy = RunPolicy::new(&intent(&[], &[]));
+        let read = |id: &str, length: Option<u64>| {
+            ToolInput::RetrieveContext(RetrieveContext {
+                id: id.to_owned(),
+                offset: 0,
+                length,
+            })
+        };
+
+        for agent in [Agent::Architect, Agent::Coder, Agent::Critic] {
+            assert_eq!(
+                verdict(&policy, agent, &read("context/output-12.txt", None)),
+                PolicyVerdict::Allow
+            );
+            assert_eq!(
+                verdict(&policy, agent, &read("logs/30-lint.log", Some(1_024))),
+                PolicyVerdict::Allow
+            );
+        }
+        for id in [
+            "runs/krixis-other/context/output-12.txt",
+            "context/output-12.txt/../../../audit/krixis-policy/transitions/1.json",
+            "context/patch-1.patch",
+            "intent.json",
+        ] {
+            assert_eq!(
+                verdict(&policy, Agent::Coder, &read(id, None)),
+                PolicyVerdict::Deny,
+                "{id} should be denied"
+            );
+        }
+        assert_eq!(
+            verdict(
+                &policy,
+                Agent::Coder,
+                &read("context/output-12.txt", Some(0))
+            ),
+            PolicyVerdict::Deny
         );
     }
 }

@@ -20,6 +20,7 @@ use krixis_core::run::{
 use krixis_core::units::{DurationMs, Timestamp};
 use krixis_decider::Decider;
 
+use crate::agent_context::Unstored;
 use crate::context::{CommandError, RunContext};
 use crate::error::LoopError;
 use crate::github::GitHubWriter;
@@ -85,6 +86,9 @@ pub struct Report {
     /// The records of the audit trail that could not be appended, and why. They stay in the outbox
     /// of the run, and a later wake appends them: the host logs [`TRAIL_ALERT`] for each.
     pub trail_errors: Vec<String>,
+    /// The tool outputs and hard gate logs that R2 did not take (issue #22). The model read their
+    /// preview, and the run went on: the host logs [`CONTEXT_ALERT`](crate::CONTEXT_ALERT) for each.
+    pub unstored: Vec<Unstored>,
 }
 
 /// The alert of a record of the audit trail that could not be appended (issue #17).
@@ -121,9 +125,21 @@ pub(crate) enum Outcome {
         staged: Staged,
         /// Why the attempt failed, when the event is `CommandFailed`.
         error: Option<CommandError>,
+        /// The tool output or the hard gate log of the attempt that R2 did not take.
+        unstored: Option<Unstored>,
     },
     /// A sandbox job still runs: the next wake polls it.
     Running,
+}
+
+impl Outcome {
+    /// The outcome, with `failed`, a tool output or a hard gate log that R2 did not take.
+    pub(crate) fn with_unstored(mut self, failed: Option<Unstored>) -> Self {
+        if let Self::Done { unstored, .. } = &mut self {
+            *unstored = failed;
+        }
+        self
+    }
 }
 
 /// The changes that an attempt brings to the stored rows. They are stored in the commit that
@@ -744,6 +760,7 @@ where
             event,
             staged,
             error,
+            unstored,
         } = outcome
         else {
             return Ok(());
@@ -751,6 +768,7 @@ where
         if let Some(error) = error {
             report.failures.push(error);
         }
+        report.unstored.extend(unstored);
         let applying = Applying {
             id: EventId::new(format!("command-{}", dispatch.attempt)),
             event,

@@ -208,6 +208,33 @@ pub trait ArtifactStore {
     ///
     /// Returns an [`ArtifactError`] when the store fails.
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ArtifactError>;
+
+    /// At most `length` bytes of the body stored under `key`, from byte `offset`, or `None` when
+    /// the key does not exist. An offset at or past the end reads no byte.
+    ///
+    /// The store reads the range only, never the whole body: `retrieve_context` reads a large
+    /// output this way, and the run's Durable Object never holds it whole (issue #22, ADR-0002).
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ArtifactError`] when the store fails.
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<StoredRange>, ArtifactError>;
+}
+
+/// A byte range of a stored body, as [`ArtifactStore::get_range`] read it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StoredRange {
+    /// The offset of the first byte of `bytes` in the body.
+    pub offset: u64,
+    /// The bytes of the range: empty when the offset is at or past the end.
+    pub bytes: Vec<u8>,
+    /// The size of the whole body, in bytes.
+    pub size: u64,
 }
 
 /// What [`ArtifactStore::put`] did.
