@@ -5,9 +5,10 @@
 //! section 7, "Rubrics").
 //!
 //! The gate, the version and the kind of each question are the types of `krixis-core`, which the
-//! stored decision record also holds. The build validates a rubric as a whole: unique ids, the
-//! questions each gate needs, the pass mark (#21). These types only check what each field holds on
-//! its own.
+//! stored decision record also holds. These types only check what each field holds on its own. The
+//! rules of a whole rubric, such as unique ids, the questions each gate needs and the pass mark,
+//! are `krixis_policy::check_rubric`: the build runs them on `rubrics/<gate>.yaml` before it
+//! writes its JSON (`krixis-rubrics`), and each gate runs them again on the rubric it gets (#21).
 
 use alloc::string::String;
 use alloc::vec::Vec;

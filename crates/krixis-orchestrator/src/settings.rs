@@ -11,7 +11,7 @@ use krixis_core::gate::{Gate, HardGate};
 use krixis_core::units::Cost;
 use krixis_decider::Rubric;
 use krixis_policy::Calibrations;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::github::Repository;
 
@@ -154,8 +154,14 @@ pub struct SandboxSettings {
     /// How many bytes of a file `read_file` returns. `None` is the agent default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_max_bytes: Option<u64>,
-    /// The largest patch, in bytes. `None` is the agent default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The largest patch, in bytes: at most [`MAX_PATCH_BYTES`], and the settings refuse a
+    /// larger one. `None` is [`MAX_PATCH_BYTES`]. The loop asks the agent for this limit, for the
+    /// patch of each iteration and for `show_diff`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "patch_limit"
+    )]
     pub diff_max_bytes: Option<u64>,
     /// The largest tarball of the target commit that the loop streams to the sandbox, in bytes
     /// (issue #7). A larger one stops the download and fails the seed. The agent has caps of its
@@ -164,6 +170,29 @@ pub struct SandboxSettings {
     pub archive_max_bytes: u64,
     /// The cost of one second of command run time.
     pub cost_per_second: Cost,
+}
+
+/// The largest patch that the loop takes from the sandbox, in bytes: 16 MiB (section 11 of the
+/// specification, "Rust as Wasm in a Worker", issue #21).
+///
+/// The loop holds a patch whole: it hashes it, parses it for the final diff gate, sends it to the
+/// secret scan and builds the commit from it. It bounds it instead of streaming it. 16 MiB is the
+/// default limit of the sandbox agent, so the cap refuses no patch that the agent sends by
+/// default. A few copies of it, about 48 MiB, stay well within the 128 MB of memory of an isolate.
+/// A larger patch fails its command, which escalates the run once its retries run out: it is never
+/// cut.
+pub const MAX_PATCH_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads [`SandboxSettings::diff_max_bytes`], refusing a limit above [`MAX_PATCH_BYTES`].
+fn patch_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let limit = Option::<u64>::deserialize(deserializer)?;
+    match limit {
+        Some(limit) if limit > MAX_PATCH_BYTES => Err(serde::de::Error::custom(format_args!(
+            "diff_max_bytes is {limit}, above the {MAX_PATCH_BYTES} bytes of a patch that the \
+             loop holds (MAX_PATCH_BYTES)"
+        ))),
+        _ => Ok(limit),
+    }
 }
 
 /// The default of [`SandboxSettings::archive_max_bytes`]: 256 MiB, the cap of the agent.
@@ -187,6 +216,16 @@ impl SandboxSettings {
     #[must_use]
     pub fn estimate(&self) -> Cost {
         self.cost(self.timeout_ms)
+    }
+
+    /// The largest patch that the loop asks the agent for: [`diff_max_bytes`], at most
+    /// [`MAX_PATCH_BYTES`].
+    ///
+    /// [`diff_max_bytes`]: Self::diff_max_bytes
+    #[must_use]
+    pub fn patch_max_bytes(&self) -> u64 {
+        self.diff_max_bytes
+            .map_or(MAX_PATCH_BYTES, |limit| limit.min(MAX_PATCH_BYTES))
     }
 }
 
@@ -228,8 +267,11 @@ impl HardGateCommands {
 
 /// The rubric of each decision gate.
 ///
-/// The rubrics are YAML files compiled to JSON at build time (section 7, "Rubrics"), which issue
-/// #21 builds: until then the host passes them in. A gate with no rubric fails its `CallDecider`.
+/// The host passes them in, with the rest of the settings. The rubrics of the repository are
+/// `rubrics/<gate>.yaml`, which the build validates and compiles to JSON, and
+/// [`krixis_policy::compiled_rubric`] reads (section 7, "Rubrics", issue #21): the host that wires
+/// the first Decision Model provider fills these from it. A gate with no rubric fails its
+/// `CallDecider`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rubrics {
     /// The triage gate.
@@ -267,7 +309,7 @@ mod tests {
 
     use super::{
         DEFAULT_ARCHIVE_MAX_BYTES, DEFAULT_DAILY_WRITE_CAP, DEFAULT_OUTPUT_LIMIT,
-        DEFAULT_PREVIEW_LIMIT, GitHubWriteSettings, SandboxSettings,
+        DEFAULT_PREVIEW_LIMIT, GitHubWriteSettings, MAX_PATCH_BYTES, SandboxSettings,
     };
     use crate::github::Repository;
 
@@ -331,5 +373,51 @@ mod tests {
         assert_eq!(sandbox.cost(1), Cost(1));
         assert_eq!(sandbox.cost(1_500), Cost(1_500));
         assert_eq!(sandbox.estimate(), Cost(60_000));
+    }
+
+    fn sandbox_json(diff_max_bytes: Option<u64>) -> serde_json::Value {
+        let mut sandbox = json!({
+            "timeout_ms": 60_000,
+            "wait_ms": 1_000,
+            "poll_interval_ms": 5_000,
+            "cost_per_second": 1_000,
+        });
+        if let Some(limit) = diff_max_bytes {
+            sandbox["diff_max_bytes"] = json!(limit);
+        }
+        sandbox
+    }
+
+    #[test]
+    fn the_loop_asks_for_the_patch_cap_unless_the_settings_set_a_lower_limit() {
+        let default: SandboxSettings =
+            serde_json::from_value(sandbox_json(None)).expect("the settings should parse");
+        let lower: SandboxSettings =
+            serde_json::from_value(sandbox_json(Some(1_024))).expect("the settings should parse");
+        let cap: SandboxSettings = serde_json::from_value(sandbox_json(Some(MAX_PATCH_BYTES)))
+            .expect("the settings should parse");
+
+        assert_eq!(MAX_PATCH_BYTES, 16 * 1024 * 1024);
+        assert_eq!(default.patch_max_bytes(), MAX_PATCH_BYTES);
+        assert_eq!(lower.patch_max_bytes(), 1_024);
+        assert_eq!(cap.patch_max_bytes(), MAX_PATCH_BYTES);
+    }
+
+    #[test]
+    fn the_settings_refuse_a_patch_limit_above_the_cap() {
+        let error =
+            serde_json::from_value::<SandboxSettings>(sandbox_json(Some(MAX_PATCH_BYTES + 1)))
+                .expect_err("a limit above the cap should be refused");
+
+        assert!(error.to_string().contains("MAX_PATCH_BYTES"), "{error}");
+    }
+
+    #[test]
+    fn a_patch_limit_set_in_code_above_the_cap_still_asks_for_the_cap() {
+        let mut sandbox: SandboxSettings =
+            serde_json::from_value(sandbox_json(None)).expect("the settings should parse");
+        sandbox.diff_max_bytes = Some(u64::MAX);
+
+        assert_eq!(sandbox.patch_max_bytes(), MAX_PATCH_BYTES);
     }
 }

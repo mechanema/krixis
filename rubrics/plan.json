@@ -1,0 +1,21 @@
+{
+  "gate": "plan",
+  "version": 1,
+  "pass_mark": 85,
+  "questions": [
+    {
+      "id": "PLAN-01",
+      "text": "Does the plan do what the intent asks?",
+      "kind": "predicate",
+      "expected": true,
+      "blocking": true
+    },
+    {
+      "id": "PLAN-02",
+      "text": "Does the plan leave out every change the intent does not ask for?",
+      "kind": "predicate",
+      "expected": true,
+      "blocking": true
+    }
+  ]
+}

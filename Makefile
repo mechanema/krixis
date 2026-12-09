@@ -82,6 +82,21 @@ wasm-check: ## Check the Wasm crates on wasm32-unknown-unknown (rustup target ad
 	@echo -e "$(INFO)$(INFO_COLOR)[Wasm] Checking $(WASM_CRATES) $(NO_COLOR)"
 	@cargo check --target $(WASM_TARGET) $(addprefix --package ,$(WASM_CRATES))
 
+.PHONY: wasm-deps
+wasm-deps: ## Fail when a Wasm crate depends on a regex engine, a YAML parser or a full HTTP client
+	@echo -e "$(INFO)$(INFO_COLOR)[Wasm] Checking the dependencies of $(WASM_CRATES) $(NO_COLOR)"
+	@hack/wasm-deps.sh $(WASM_CRATES)
+
+.PHONY: wasm-size
+wasm-size: ## Build the Workers as wrangler.jsonc does and check their size against the budget
+	@echo -e "$(INFO)$(INFO_COLOR)[Wasm] Measuring the Workers $(NO_COLOR)"
+	@hack/wasm-size.sh
+
+.PHONY: rubrics
+rubrics: ## Validate rubrics/*.yaml and compile them to rubrics/*.json
+	@echo -e "$(INFO)$(INFO_COLOR)[Rubrics] Compiling $(NO_COLOR)"
+	@cargo run --quiet --package krixis-rubrics -- rubrics
+
 .PHONY: fmt
 fmt: ## Format the code
 	@echo -e "$(INFO)$(INFO_COLOR)[Fmt] Processing $(NO_COLOR)"

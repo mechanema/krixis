@@ -35,8 +35,8 @@ use krixis_sandbox_client::protocol::{
 use krixis_sandbox_client::{BodyChunks, ClientError, SandboxClient};
 use worker::js_sys::Uint8Array;
 use worker::{
-    Bucket, ByteStream, Date, Delay, Env, Fetch, Headers, Method, Range, Request, RequestInit,
-    RequestRedirect, State,
+    Bucket, ByteStream, Date, Delay, Env, Fetch, FixedLengthStream, Headers, Method, Range,
+    Request, RequestInit, RequestRedirect, State,
 };
 
 /// The secret binding that holds the AI Gateway token: the only credential of the Worker for
@@ -118,6 +118,13 @@ fn sandbox_error(error: ClientError) -> SandboxError {
     }
 }
 
+// The transport of the container reads the largest patch that the loop asks for: a patch that
+// the settings allow never fails on the cap of the transport (issue #21).
+const _: () = assert!(
+    krixis_orchestrator::MAX_PATCH_BYTES <= krixis_sandbox_client::MAX_REPLY_BYTES,
+    "the transport of the container must read the largest patch"
+);
+
 /// The tarball of the seed, as the transport of the container streams it.
 struct SeedChunks<A>(A);
 
@@ -190,10 +197,10 @@ impl Sandbox for ContainerSandbox<'_> {
             .map_err(sandbox_error)
     }
 
-    async fn secret_scan(&self, patch: &[u8]) -> Result<SecretScanResponse, SandboxError> {
+    async fn secret_scan(&self, patch: Vec<u8>) -> Result<SecretScanResponse, SandboxError> {
         self.client()
             .await?
-            .secret_scan(patch.to_vec())
+            .secret_scan(patch)
             .await
             .map_err(sandbox_error)
     }
@@ -290,6 +297,38 @@ impl ArtifactStore for R2Artifacts {
             bytes,
             size,
         }))
+    }
+
+    /// A `head` of `to`, then the body of `from` streamed into a `put` of `to` (issue #21).
+    ///
+    /// R2 takes a stream of a known length only: the body goes through a `FixedLengthStream` of
+    /// the size of `from`, which errors on a body of another length, so a short read fails the
+    /// write instead of storing a cut patch. The isolate holds one chunk of the body at a time.
+    async fn copy(&self, from: &str, to: &str) -> Result<Option<Stored>, ArtifactError> {
+        let existing = self
+            .bucket
+            .head(to)
+            .await
+            .map_err(|error| ArtifactError(format!("cannot check {to}: {error}")))?;
+        if existing.is_some() {
+            return Ok(Some(Stored::Existing));
+        }
+        let failed = |error: worker::Error| ArtifactError(format!("cannot read {from}: {error}"));
+        let Some(object) = self.bucket.get(from).execute().await.map_err(failed)? else {
+            return Ok(None);
+        };
+        let size = object.size();
+        let stream = object
+            .body()
+            .ok_or_else(|| ArtifactError(format!("{from} has no body")))?
+            .stream()
+            .map_err(failed)?;
+        self.bucket
+            .put(to, FixedLengthStream::wrap(stream, size))
+            .execute()
+            .await
+            .map_err(|error| ArtifactError(format!("cannot write {to}: {error}")))?;
+        Ok(Some(Stored::Created))
     }
 }
 

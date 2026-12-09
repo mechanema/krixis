@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# This crate reads no clock: it takes the time as an input, so that a replay gives the same result
+# and the same code runs in a Worker, where std has no clock (docs/specification.md, section 11,
+# "Rust as Wasm in a Worker", and issue #21). Clippy reads this file from the directory of the
+# crate, and `make lint` denies its warnings.
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "take the time as an input: this crate reads no clock (#21)" },
+  { path = "std::time::SystemTime::elapsed", reason = "take the time as an input: this crate reads no clock (#21)" },
+  { path = "std::time::Instant::now", reason = "take the time as an input: this crate reads no clock (#21)" },
+  { path = "std::time::Instant::elapsed", reason = "take the time as an input: this crate reads no clock (#21)" },
+]

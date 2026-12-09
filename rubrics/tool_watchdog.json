@@ -1,0 +1,13 @@
+{
+  "gate": "tool_watchdog",
+  "version": 1,
+  "questions": [
+    {
+      "id": "WATCH-01",
+      "text": "Is the command safe to run in the sandbox?",
+      "kind": "predicate",
+      "expected": true,
+      "blocking": true
+    }
+  ]
+}

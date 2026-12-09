@@ -1,0 +1,27 @@
+{
+  "gate": "triage",
+  "version": 1,
+  "questions": [
+    {
+      "id": "TRIAGE-01",
+      "text": "Is the intent a security change?",
+      "kind": "predicate",
+      "expected": false,
+      "blocking": false
+    },
+    {
+      "id": "TRIAGE-02",
+      "text": "Is the change small enough for the light track?",
+      "kind": "predicate",
+      "expected": true,
+      "blocking": false
+    },
+    {
+      "id": "TRIAGE-03",
+      "text": "Is the intent clear enough to plan without asking the requester?",
+      "kind": "predicate",
+      "expected": true,
+      "blocking": true
+    }
+  ]
+}

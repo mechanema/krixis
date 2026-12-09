@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# The rubric of the plan gate: docs/specification.md, section 7, "Plan Gate" and "Rubrics".
+#
+# Edit this file, then run `make rubrics`: it validates the rubric and writes plan.json, which the
+# Workers embed. Never edit the JSON by hand: a test fails when it is not the compiled YAML.
+#
+# The texts are the plain texts of the decision table. Their wording and the full question list
+# belong to #8 and the evaluation harness (#34), and so does the calibration of the thresholds of
+# each version. Raise `version` on every change to a question.
+gate: plan
+version: 1
+# The percent of questions met that passes the gate: 85, as section 7 proposes.
+pass_mark: 85
+questions:
+- id: PLAN-01
+  text: Does the plan do what the intent asks?
+  kind: predicate
+  expected: true
+  blocking: true
+- id: PLAN-02
+  text: Does the plan leave out every change the intent does not ask for?
+  kind: predicate
+  expected: true
+  blocking: true

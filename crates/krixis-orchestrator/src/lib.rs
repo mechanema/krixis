@@ -170,7 +170,7 @@ pub use ports::{
 };
 pub use settings::{
     DEFAULT_DAILY_WRITE_CAP, DEFAULT_OUTPUT_LIMIT, DEFAULT_PREVIEW_LIMIT, GitHubWriteSettings,
-    HardGateCommands, Rubrics, SandboxSettings, Settings,
+    HardGateCommands, MAX_PATCH_BYTES, Rubrics, SandboxSettings, Settings,
 };
 pub use store::{
     Attempt, Commit, Dispatch, MemoryStore, Row, RunStore, ScheduleChange, Slot, Snapshot, Started,

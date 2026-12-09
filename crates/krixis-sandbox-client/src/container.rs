@@ -13,13 +13,22 @@
 //! With internet access off, the container reaches no host. An outbound intercept, which would let
 //! a build reach a controlled proxy, has no API in `workers-rs` v0.9.0 (ADR-0002).
 
+use core::pin::Pin;
+
+use futures_util::StreamExt as _;
 use krixis_sandbox_agent::protocol::{self, SeedResponse};
 use worker::js_sys::Uint8Array;
 use worker::wasm_bindgen::JsValue;
-use worker::{Container, ContainerStartupOptions, Fetcher, Headers, Request, RequestInit};
+use worker::{
+    ByteStream, Container, ContainerStartupOptions, Fetcher, Headers, Request, RequestInit,
+    Response, ResponseBody,
+};
 
 use crate::client::{ClientError, check_commit, decode};
-use crate::transport::{BodyChunks, HttpRequest, HttpResponse, Method, Transport, TransportError};
+use crate::transport::{
+    BodyChunks, HttpRequest, HttpResponse, MAX_REPLY_BYTES, Method, Transport, TransportError,
+    read_body,
+};
 
 /// The port the agent listens on, in the container.
 pub const AGENT_PORT: u16 = 8080;
@@ -113,7 +122,7 @@ impl ContainerTransport {
         Ok(Self { port })
     }
 
-    async fn fetch(&self, request: HttpRequest) -> worker::Result<HttpResponse> {
+    async fn fetch(&self, request: HttpRequest) -> worker::Result<Response> {
         let mut init = RequestInit::new();
         init.with_method(match request.method {
             Method::Get => worker::Method::Get,
@@ -127,14 +136,9 @@ impl ContainerTransport {
             init.with_body(Some(Uint8Array::from(body.as_slice()).into()));
         }
         let url = format!("http://{AGENT_HOST}{}", request.path);
-        let mut response = self
-            .port
+        self.port
             .fetch_request(Request::new_with_init(&url, &init)?)
-            .await?;
-        Ok(HttpResponse {
-            status: response.status_code(),
-            body: response.bytes().await?,
-        })
+            .await
     }
 }
 
@@ -156,15 +160,15 @@ impl ContainerTransport {
         let response = self
             .fetch_stream(&protocol::seed_path(commit), chunks)
             .await
-            .map_err(|err| ClientError::Transport(TransportError(err.to_string())))?;
-        decode(response)
+            .map_err(transport_error)?;
+        decode(reply(response).await?)
     }
 
     async fn fetch_stream<C: BodyChunks + 'static>(
         &self,
         path: &str,
         chunks: C,
-    ) -> worker::Result<HttpResponse> {
+    ) -> worker::Result<Response> {
         // `None` once the body ended or failed: the stream yields nothing after.
         let stream = futures_util::stream::unfold(Some(chunks), |state| async move {
             let mut chunks = state?;
@@ -185,22 +189,74 @@ impl ContainerTransport {
         init.with_headers(headers);
         init.with_body(Some(body.into()));
         let url = format!("http://{AGENT_HOST}{path}");
-        let mut response = self
-            .port
+        self.port
             .fetch_request(Request::new_with_init(&url, &init)?)
-            .await?;
-        Ok(HttpResponse {
-            status: response.status_code(),
-            body: response.bytes().await?,
-        })
+            .await
     }
 }
 
 impl Transport for ContainerTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        self.fetch(request)
+        let response = self.fetch(request).await.map_err(transport_error)?;
+        reply(response).await
+    }
+}
+
+fn transport_error(error: worker::Error) -> TransportError {
+    TransportError(error.to_string())
+}
+
+/// The answer of the agent, its body read chunk by chunk with [`read_body`]: at most
+/// [`MAX_REPLY_BYTES`], and exactly its `Content-Length` when it declares one.
+///
+/// The length check matters: the `ByteStream` of `workers-rs` v0.9.0 ends a body that the runtime
+/// aborts as if it were whole. An encoded body has another length than the decoded one: its
+/// declared length is not checked, its size is.
+async fn reply(mut response: Response) -> Result<HttpResponse, TransportError> {
+    let status = response.status_code();
+    let headers = response.headers();
+    let declared = match headers.get("content-encoding") {
+        Ok(None) => headers
+            .get("content-length")
+            .ok()
+            .flatten()
+            .and_then(|length| length.trim().parse::<u64>().ok()),
+        _ => None,
+    };
+    let body = if matches!(response.body(), ResponseBody::Stream(_)) {
+        let stream = response.stream().map_err(transport_error)?;
+        read_body(
+            &mut ReplyChunks(Box::pin(stream)),
+            declared,
+            MAX_REPLY_BYTES,
+        )
+        .await?
+    } else {
+        let body = response.bytes().await.map_err(transport_error)?;
+        read_body(&mut WholeBody(Some(body)), declared, MAX_REPLY_BYTES).await?
+    };
+    Ok(HttpResponse { status, body })
+}
+
+/// The body of an answer, as the runtime streams it.
+struct ReplyChunks(Pin<Box<ByteStream>>);
+
+impl BodyChunks for ReplyChunks {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        self.0
+            .next()
             .await
-            .map_err(|err| TransportError(err.to_string()))
+            .transpose()
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The body of an answer that the runtime already holds whole.
+struct WholeBody(Option<Vec<u8>>);
+
+impl BodyChunks for WholeBody {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.0.take())
     }
 }
 

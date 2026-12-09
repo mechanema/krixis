@@ -251,7 +251,11 @@ fn a_rubric_without_a_question_of_the_table_fails_closed() {
     assert_eq!(watchdog.outcome(), WatchdogOutcome::Deny);
     assert_eq!(
         errors(&watchdog),
-        vec![GateError::MissingQuestion { id: "WATCH-01" }]
+        vec![
+            GateError::NoBlockingQuestion,
+            GateError::MissingQuestion { id: "WATCH-01" },
+        ],
+        "WATCH-01 is the only blocking question of the tool watchdog"
     );
 }
 
@@ -334,11 +338,12 @@ fn a_question_that_differs_from_its_table_fails_closed() {
         };
 
         assert!(escalates, "{question} of another kind should fail closed");
-        assert_eq!(
-            found,
-            vec![GateError::QuestionMismatch { id: question }],
-            "{question} should be named in the error"
-        );
+        let mut expected = vec![GateError::QuestionMismatch { id: question }];
+        if !rubric.questions.iter().any(|question| question.blocking) {
+            // TRIAGE-03 is the only blocking question of the triage rubric.
+            expected.insert(0, GateError::NoBlockingQuestion);
+        }
+        assert_eq!(found, expected, "{question} should be named in the error");
     }
 }
 

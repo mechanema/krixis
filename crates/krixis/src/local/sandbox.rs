@@ -207,11 +207,8 @@ impl Sandbox for HostSandbox {
         self.client.diff(request).await.map_err(sandbox_error)
     }
 
-    async fn secret_scan(&self, patch: &[u8]) -> Result<SecretScanResponse, SandboxError> {
-        self.client
-            .secret_scan(patch.to_vec())
-            .await
-            .map_err(sandbox_error)
+    async fn secret_scan(&self, patch: Vec<u8>) -> Result<SecretScanResponse, SandboxError> {
+        self.client.secret_scan(patch).await.map_err(sandbox_error)
     }
 }
 

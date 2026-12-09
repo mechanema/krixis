@@ -13,7 +13,7 @@ use super::harness::{
     Harness, T0, confident_decider, config, finish_coding, happy_replies, intent, run_id,
     write_file,
 };
-use crate::{IndexRow, Intent, layout};
+use crate::{IndexRow, Intent, MAX_PATCH_BYTES, layout};
 
 #[test]
 fn a_run_goes_from_the_intent_to_the_stored_patch() {
@@ -57,6 +57,19 @@ fn a_run_goes_from_the_intent_to_the_stored_patch() {
             "runs/krixis-loop-test/patches/1.patch",
             "runs/krixis-loop-test/plans/1.json",
         ]
+    );
+    assert_eq!(
+        *harness.artifacts.copies.borrow(),
+        vec![
+            "runs/krixis-loop-test/context/patch-1.patch runs/krixis-loop-test/patches/1.patch"
+                .to_owned()
+        ],
+        "Publishing should copy the patch in the store, never read it (issue #21)"
+    );
+    assert_eq!(
+        *harness.sandbox.diff_limits.borrow(),
+        vec![Some(MAX_PATCH_BYTES)],
+        "the loop should ask for the patch cap, never the agent default"
     );
     let plan = harness.artifacts.json("runs/krixis-loop-test/plans/1.json");
     assert_eq!(plan["attempt"], 1);
@@ -380,6 +393,59 @@ fn the_pull_request_review_gate_never_reads_a_cut_patch() {
         .expect("the failure should be stored");
     assert!(
         last.message.contains("never reviews a cut patch"),
+        "{last:?}"
+    );
+    let ranges = harness.artifacts.ranges.borrow();
+    assert!(
+        !ranges.is_empty()
+            && ranges
+                .iter()
+                .all(|range| range == "runs/krixis-loop-test/context/patch-1.patch 0 64"),
+        "the gate should read the limit of the patch at most, never the whole patch: {ranges:?}"
+    );
+}
+
+#[test]
+fn a_patch_above_the_limit_that_the_loop_asked_for_fails_and_is_never_stored() {
+    // Arrange: an agent that sends one byte more than the limit of the request.
+    let mut harness = Harness::new(ReplayClient::new(happy_replies()), confident_decider());
+    harness.settings.sandbox.diff_max_bytes = Some(1_024);
+    harness.sandbox.ignores_diff_limit.set(true);
+    harness.start(config());
+
+    // Act
+    harness.run_to_rest();
+
+    // Assert: the command fails on each retry, then the run escalates. No cut patch is stored.
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        snapshot.run.as_ref().map(krixis_core::run::Run::phase),
+        Some(Phase::Escalated(EscalationReason::CommandRetries))
+    );
+    assert!(
+        harness
+            .artifacts
+            .keys()
+            .iter()
+            .all(|key| !key.contains("/context/patch-") && !key.contains("/patches/")),
+        "no patch should be stored: {:?}",
+        harness.artifacts.keys()
+    );
+    assert!(
+        harness
+            .sandbox
+            .diff_limits
+            .borrow()
+            .iter()
+            .all(|limit| *limit == Some(1_024)),
+        "the loop should ask for the limit of the settings"
+    );
+    let last = snapshot
+        .context
+        .and_then(|context| context.last_error)
+        .expect("the failure should be stored");
+    assert!(
+        last.message.contains("1025 bytes") && last.message.contains("never cuts a patch"),
         "{last:?}"
     );
 }

@@ -130,6 +130,8 @@ pub(crate) struct TestArtifacts {
     pub(crate) writes: RefCell<Vec<String>>,
     /// Every ranged read, in order: `<key> <offset> <length>`.
     pub(crate) ranges: RefCell<Vec<String>>,
+    /// Every copy, in order: `<from> <to>`.
+    pub(crate) copies: RefCell<Vec<String>>,
 }
 
 impl TestArtifacts {
@@ -199,6 +201,20 @@ impl ArtifactStore for TestArtifacts {
             size: u64::try_from(size).expect("a short body"),
         }))
     }
+
+    /// A read of `from` and a write of `to`, as [`put`](Self::put) records it: R2 streams the
+    /// copy, a test needs no stream.
+    async fn copy(&self, from: &str, to: &str) -> Result<Option<Stored>, ArtifactError> {
+        self.copies.borrow_mut().push(format!("{from} {to}"));
+        if self.objects.borrow().contains_key(to) {
+            self.writes.borrow_mut().push(format!("existing {to}"));
+            return Ok(Some(Stored::Existing));
+        }
+        let Some(body) = self.objects.borrow().get(from).cloned() else {
+            return Ok(None);
+        };
+        self.put(to, body).await.map(Some)
+    }
 }
 
 /// A sandbox agent in memory. A command exits 0 unless its program is in `failing`; a job is
@@ -230,6 +246,10 @@ pub(crate) struct TestSandbox {
     pub(crate) seeded: RefCell<Vec<(String, Vec<u8>)>>,
     /// The boot id that the seed answers, when it is not [`TestSandbox::BOOT_ID`].
     pub(crate) seed_boot: RefCell<Option<String>>,
+    /// The `max_bytes` of every diff request, in order.
+    pub(crate) diff_limits: RefCell<Vec<Option<u64>>>,
+    /// Whether the agent ignores the limit of a diff request: it sends one byte more.
+    pub(crate) ignores_diff_limit: Cell<bool>,
 }
 
 impl TestSandbox {
@@ -412,8 +432,14 @@ impl Sandbox for TestSandbox {
         })
     }
 
-    async fn diff(&self, _request: &DiffRequest) -> Result<Vec<u8>, SandboxError> {
+    async fn diff(&self, request: &DiffRequest) -> Result<Vec<u8>, SandboxError> {
         self.calls.borrow_mut().push("diff".to_owned());
+        self.diff_limits.borrow_mut().push(request.max_bytes);
+        if self.ignores_diff_limit.get() {
+            let limit = request.max_bytes.expect("the loop should send a limit");
+            let size = usize::try_from(limit).expect("a small limit") + 1;
+            return Ok(vec![b'+'; size]);
+        }
         let patch: String = self
             .files
             .borrow()
@@ -423,9 +449,9 @@ impl Sandbox for TestSandbox {
         Ok(patch.into_bytes())
     }
 
-    async fn secret_scan(&self, patch: &[u8]) -> Result<SecretScanResponse, SandboxError> {
+    async fn secret_scan(&self, patch: Vec<u8>) -> Result<SecretScanResponse, SandboxError> {
         self.calls.borrow_mut().push("secret-scan".to_owned());
-        self.scanned.borrow_mut().push(patch.to_vec());
+        self.scanned.borrow_mut().push(patch);
         if self.scanner_down.get() {
             return Err(SandboxError::Agent {
                 code: ErrorCode::SecretScanFailed,

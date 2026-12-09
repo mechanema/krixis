@@ -93,6 +93,26 @@ pub const fn rubric_id(gate: Gate) -> &'static str {
     }
 }
 
+/// Every error of `rubric` as the rubric of `gate`, whatever the answers: the whole-rubric rules of
+/// section 7 of the specification, "Rubrics".
+///
+/// The build runs it on each rubric before it compiles it to JSON (`krixis-rubrics`), the loader of
+/// the compiled rubrics runs it again ([`compiled_rubric`](crate::compiled_rubric)), and each gate
+/// runs it on the rubric it gets: a rubric with an error never decides, its gate fails closed. An
+/// empty list means the rubric is valid.
+#[must_use]
+pub fn check_rubric(gate: Gate, rubric: &Rubric) -> Vec<GateError> {
+    let mut errors = Vec::new();
+    if rubric.gate != gate {
+        errors.push(GateError::WrongGate {
+            gate,
+            rubric: rubric.gate,
+        });
+    }
+    errors.extend(rubric_errors(gate, rubric));
+    errors
+}
+
 /// Every error that makes `gate` fail closed on `rubric` and `answers`.
 pub(crate) fn check(gate: Gate, rubric: &Rubric, answers: &ModelAnswers) -> Vec<GateError> {
     let mut errors = Vec::new();
@@ -123,6 +143,13 @@ pub(crate) fn check(gate: Gate, rubric: &Rubric, answers: &ModelAnswers) -> Vec<
             Some(_) => {}
         }
     }
+    errors.extend(rubric_errors(gate, rubric));
+    errors
+}
+
+/// The errors of the questions and the pass mark of `rubric`, for `gate`.
+fn rubric_errors(gate: Gate, rubric: &Rubric) -> Vec<GateError> {
+    let mut errors = Vec::new();
     for (index, question) in rubric.questions.iter().enumerate() {
         let mut earlier = rubric.questions.iter().take(index);
         if earlier.any(|other| other.id == question.id) {
@@ -131,6 +158,9 @@ pub(crate) fn check(gate: Gate, rubric: &Rubric, answers: &ModelAnswers) -> Vec<
         if question.id.as_str() == SCOPE_02 {
             errors.push(GateError::ScopeQuestion);
         }
+    }
+    if !rubric.questions.iter().any(|question| question.blocking) {
+        errors.push(GateError::NoBlockingQuestion);
     }
     for named in named(gate) {
         match rubric
