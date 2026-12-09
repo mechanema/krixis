@@ -4,13 +4,16 @@
 //! A whole run, from the intent to the stored patch.
 
 use krixis_agent::{ReplayClient, TurnState};
-use krixis_core::run::{Agent, EscalationReason, Limits, Phase};
-use krixis_core::units::Cost;
+use krixis_core::id::EventId;
+use krixis_core::run::{Agent, CloseReason, EscalationReason, Event, Limits, Phase};
+use krixis_core::units::{Cost, Timestamp};
 use similar_asserts::assert_eq;
 
 use super::harness::{
-    Harness, confident_decider, config, finish_coding, happy_replies, write_file,
+    Harness, T0, confident_decider, config, finish_coding, happy_replies, intent, run_id,
+    write_file,
 };
+use crate::{IndexRow, Intent};
 
 #[test]
 fn a_run_goes_from_the_intent_to_the_stored_patch() {
@@ -87,22 +90,132 @@ fn a_run_goes_from_the_intent_to_the_stored_patch() {
         1,
         "the secret scan should run once"
     );
-    let changes: Vec<&str> = reports
+    let rows: Vec<&IndexRow> = started
+        .index_rows
         .iter()
-        .flat_map(|report| report.phase_changes.iter().map(Phase::name))
+        .chain(reports.iter().flat_map(|report| report.index_rows.iter()))
+        .collect();
+    let changes: Vec<(&str, u64)> = rows
+        .iter()
+        .map(|row| (row.state.as_str(), row.revision))
         .collect();
     assert_eq!(
         changes,
         vec![
-            "Planning",
-            "PlanGate",
-            "Coding",
-            "HardGates",
-            "CriticReview",
-            "PrReviewGate",
-            "Publishing",
-            "Delivered"
+            ("Triage", 1),
+            ("Planning", 2),
+            ("PlanGate", 3),
+            ("Coding", 4),
+            ("HardGates", 5),
+            ("CriticReview", 6),
+            ("PrReviewGate", 7),
+            ("Publishing", 8),
+            ("Delivered", 9)
         ]
+    );
+    let phase_changes: Vec<Phase> = started
+        .phase_changes
+        .iter()
+        .chain(
+            reports
+                .iter()
+                .flat_map(|report| report.phase_changes.iter()),
+        )
+        .copied()
+        .collect();
+    assert_eq!(
+        phase_changes,
+        rows.iter().map(|row| row.phase).collect::<Vec<_>>(),
+        "each row of the run is a state change"
+    );
+    let delivered = rows.last().expect("the run should have rows");
+    assert_eq!(delivered.run_id, run_id());
+    assert_eq!(delivered.repository.as_deref(), Some("mechanema/krixis"));
+    assert_eq!(delivered.issue, Some(14));
+    assert_eq!(delivered.phase, Phase::Delivered);
+    assert_eq!(
+        delivered.cost,
+        run.spent(),
+        "the cost of the run when it ended"
+    );
+    assert_eq!(delivered.revision, run.revision());
+    assert_eq!(
+        rows[0].changed_at, T0,
+        "the time of the intent, from the loop"
+    );
+    assert!(
+        rows.windows(2)
+            .all(|pair| pair[0].changed_at <= pair[1].changed_at),
+        "each change is at or after the one before: {rows:?}"
+    );
+}
+
+#[test]
+fn a_row_of_the_run_index_names_no_repository_when_the_intent_names_none() {
+    // Arrange: a local run, whose intent names neither a repository nor an issue.
+    let harness = Harness::new(ReplayClient::new(happy_replies()), confident_decider());
+    let intent = Intent {
+        repository: None,
+        issue: None,
+        ..intent()
+    };
+
+    // Act
+    let started = harness.start_with(intent, config());
+
+    // Assert
+    let row = started
+        .index_rows
+        .last()
+        .expect("the start should write a row");
+    assert_eq!(row.repository, None);
+    assert_eq!(row.issue, None);
+    assert_eq!(row.state, "Triage");
+    assert_eq!(row.revision, 1);
+}
+
+#[test]
+fn a_stuck_report_gives_the_row_of_a_closed_run_again_so_a_lost_write_catches_up() {
+    // Arrange: a run closed at T0 + 1 second, whose row the host failed to write.
+    let harness = Harness::new(ReplayClient::new(happy_replies()), confident_decider());
+    harness.start(config());
+    harness.clock.set(Timestamp(T0.0 + 1_000));
+    let closed = pollster::block_on(
+        harness
+            .orchestrator()
+            .deliver(EventId::new("delivery-2"), Event::LabelRemoved),
+    )
+    .expect("the removal should apply");
+    let lost = closed
+        .index_rows
+        .last()
+        .cloned()
+        .expect("the close should give a row");
+    harness.clock.set(Timestamp(T0.0 + 3_600_000));
+
+    // Act: the detector reads the run as quiet an hour later, from its stale row.
+    let reported = pollster::block_on(
+        harness
+            .orchestrator()
+            .deliver(EventId::new("stuck-1"), Event::StuckReported),
+    )
+    .expect("the report should apply");
+
+    // Assert
+    assert_eq!(reported.index_rows, vec![lost.clone()]);
+    assert!(
+        reported.phase_changes.is_empty(),
+        "a row written again is no state change"
+    );
+    assert_eq!(
+        closed.phase_changes,
+        vec![Phase::Closed(CloseReason::LabelRemoved)]
+    );
+    assert_eq!(lost.phase, Phase::Closed(CloseReason::LabelRemoved));
+    assert_eq!(
+        lost.changed_at,
+        Timestamp(T0.0 + 1_000),
+        "when the run closed"
     );
 }
 

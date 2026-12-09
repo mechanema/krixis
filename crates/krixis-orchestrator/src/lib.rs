@@ -125,6 +125,7 @@ mod execute;
 pub mod final_diff;
 pub mod gateway;
 pub mod github;
+mod index;
 mod intent;
 pub mod layout;
 mod orchestrator;
@@ -138,6 +139,7 @@ mod tests;
 
 pub use context::{CommandError, Finding, RunContext, SandboxBaseline};
 pub use error::LoopError;
+pub use index::{IndexError, IndexRow, MemoryIndex, RunIndex};
 pub use intent::{Intent, IntentBase, IntentIssue, IntentOverride, IntentRepository};
 pub use orchestrator::{Orchestrator, Ports, Report};
 pub use policy::{Checked, RunPolicy};

@@ -199,6 +199,32 @@ Pass `--remote`: without it, Wrangler may write to the local simulation of the n
 command with `--local` writes the local one. To turn the switch on again, follow
 [Shut off the factory][how-to: shut off].
 
+### 9. Create the Run Index
+
+The run index is one D1 database, `krixis-run-index`, that only `krixis-worker` binds, as `RUN_INDEX` (issue [#74]).
+The run's Durable Object writes the row of each run to it on each state change, and the stuck-run detector reads it.
+Its table comes from the SQL migrations under `crates/krixis-worker/migrations`.
+
+From `crates/krixis-worker`, create the database once ([Wrangler: D1 commands]):
+
+```shell
+npx wrangler@4.170.0 d1 create krixis-run-index
+```
+
+Set the `database_id` that it prints on the `RUN_INDEX` binding of the `wrangler.jsonc` of `krixis-worker`, in your
+deployment. If an earlier deployment of `krixis-worker` already created a database of that name
+([Wrangler: automatic provisioning]), take its id from `npx wrangler@4.170.0 d1 list` instead.
+
+Then create its table:
+
+```shell
+npx wrangler@4.170.0 d1 migrations apply krixis-run-index --remote
+```
+
+Pass `--remote`: without it, Wrangler applies the migrations to the local simulation of the database. Wrangler records
+each migration that it applied, so the same command applies only the new ones ([D1: migrations]). Then deploy
+`krixis-worker`. For `wrangler dev`, the same command with `--local` creates the table of the local database.
+
 ## Verify It Works
 
 - In the **Recent Deliveries** of the webhook, the `ping` that GitHub sends when the webhook is created got `200`, with
@@ -211,6 +237,12 @@ command with `--local` writes the local one. To turn the switch on again, follow
   `"outcome": "delivered"`.
 - Apply the label as an account with the Read role only: the delivery gets `200`, with the body `denied`, and nothing
   is posted on the issue.
+- After a run starts, its row is in the run index, in the state that the last log line of the run names. Read it from
+  `crates/krixis-worker` with the command below.
+
+```shell
+npx wrangler@4.170.0 d1 execute krixis-run-index --remote --command "SELECT run_id, state, revision FROM run_index"
+```
 
 ## Troubleshooting
 
@@ -241,6 +273,15 @@ did not keep the deliveries that it dropped.
 **Solution**: The issue is too long for one queue message: the ingress sends 63,000 bytes at most. Shorten the issue,
 or move the detail to a linked document, then apply the label again.
 
+**Problem**: A log line of `krixis-worker` has `"krixis": "run_index"`, and its `error` names
+`no such table: run_index`.
+**Solution**: The migrations of the run index are not applied. Apply them (step 9). The run goes on: the next state
+change of each run writes its row again.
+
+**Problem**: Each tick of the stuck-run detector logs "the run index cannot be read".
+**Solution**: The `RUN_INDEX` binding of `krixis-worker` is missing, or names no database. Set its `database_id`
+(step 9), then deploy `krixis-worker`.
+
 **Problem**: Messages land in `krixis-intake-dlq`.
 **Solution**: Look for the log lines of `krixis-worker` with `"dead_letter": true`: the reason says what failed, such
 as a repository with no entry in `KRIXIS_INTAKE_SETTINGS`. Fix it, then redeliver the webhook delivery from GitHub
@@ -256,12 +297,15 @@ consumer keeps a message 4 days ([Dead letter queues]).
 - [Specification: `run_id`](../specification.md#run_id): how a trigger names its run.
 - [Set up the GitHub App and the fork][how-to: GitHub App].
 - [Shut off the factory][how-to: shut off]: turn the kill switch on, and back off.
+- [Specification: Run Index](../specification.md#run-index): the fields of the row, and how the Worker writes it.
 
 [#16]: https://github.com/mechanema/krixis/issues/16
 [#20]: https://github.com/mechanema/krixis/issues/20
+[#74]: https://github.com/mechanema/krixis/issues/74
 [how-to: GitHub App]: set-up-github-app-and-fork.md
 [how-to: shut off]: shut-off-the-factory.md
 [Configure Queues]: https://developers.cloudflare.com/queues/configuration/configure-queues/
+[D1: migrations]: https://developers.cloudflare.com/d1/reference/migrations/
 [Dead letter queues]: https://developers.cloudflare.com/queues/configuration/dead-letter-queues/
 [GitHub: collaborators]: https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user
 [GitHub: creating webhooks]: https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks
@@ -276,6 +320,7 @@ consumer keeps a message 4 days ([Dead letter queues]).
 [Workers Logs]: https://developers.cloudflare.com/workers/observability/logs/workers-logs/
 [Workers: Web Crypto]: https://developers.cloudflare.com/workers/runtime-apis/web-crypto/
 [Wrangler: automatic provisioning]: https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning
+[Wrangler: D1 commands]: https://developers.cloudflare.com/d1/wrangler-commands/
 [Wrangler: KV commands]: https://developers.cloudflare.com/kv/reference/kv-commands/
 [Wrangler: queues]: https://developers.cloudflare.com/workers/wrangler/commands/queues/
 [Wrangler: secret put]: https://developers.cloudflare.com/workers/wrangler/commands/workers/#secret-put

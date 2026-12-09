@@ -268,6 +268,12 @@ pub struct Run {
     pub(crate) abandoned: Option<Abandoned>,
     pub(crate) timers: Timers,
     pub(crate) last_command: u64,
+    /// The number of state changes so far. A stored run from before the field reads as 0.
+    #[serde(default)]
+    pub(crate) revision: u64,
+    /// When the run entered its state. A stored run from before the field reads as 0.
+    #[serde(default)]
+    pub(crate) changed_at: Timestamp,
 }
 
 impl Run {
@@ -306,6 +312,8 @@ impl Run {
             abandoned: None,
             timers: Timers::default(),
             last_command: 0,
+            revision: 0,
+            changed_at: Timestamp(0),
         }
     }
 
@@ -385,6 +393,20 @@ impl Run {
     #[must_use]
     pub const fn spent(&self) -> Cost {
         self.spent
+    }
+
+    /// The revision of the state: the number of state changes so far, 1 once the run enters
+    /// `Triage`. Each [`Command::UpdateRunIndex`](super::Command::UpdateRunIndex) carries it, so
+    /// that the run index keeps the row of the latest change when two writes land out of order.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// When the run entered its state: the time of the event of its last state change.
+    #[must_use]
+    pub const fn changed_at(&self) -> Timestamp {
+        self.changed_at
     }
 
     /// The time spent in active states so far, up to the last time the run left an active state.

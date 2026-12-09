@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The cron jobs of Krixis (issue #16), in this Worker: it already holds the key of the factory's
-//! GitHub App, the `RUN` and `WRITE_CAP` bindings, and will hold the D1 run index. The ingress
-//! never holds the factory's key (ADR-0003).
+//! The cron jobs of Krixis (issue #16), in this Worker: it holds the key of the factory's GitHub
+//! App, the `RUN` and `WRITE_CAP` bindings, and the D1 run index, `RUN_INDEX`. The ingress never
+//! holds the factory's key (ADR-0003).
 //!
 //! | Cron                 | Job                                                                |
 //! | -------------------- | ------------------------------------------------------------------ |
@@ -18,21 +18,23 @@
 //!
 //! A run is stuck when it is not terminal and its earliest timer is overdue by more than
 //! [`Run::STUCK_AFTER`]. The run's Durable Object decides, from its own state: the detector only
-//! reports. Each 15 minutes it reads, from the run index, the runs that are not terminal and whose
-//! state has not changed for [`Run::STUCK_AFTER`], and posts `StuckReported` to each. The report
-//! also re-arms the alarm of the object, which heals a run whose alarm was lost. An escalated run
-//! logs the alert [`STUCK_ALERT`] (see `run.rs`).
+//! reports. Each 15 minutes it reads, from the D1 run index ([`D1Index`], issue #74), the runs
+//! that are not terminal and whose state has not changed for [`Run::STUCK_AFTER`], and posts
+//! `StuckReported` to each. The report also re-arms the alarm of the object, which heals a run
+//! whose alarm was lost. An escalated run logs the alert [`STUCK_ALERT`] (see `run.rs`).
 //!
-//! The D1 run index does not exist yet: `UpdateRunIndex` only logs. Until it does, the index of
-//! this Worker is [`NoRunIndex`], and the job logs one line that says so at each tick.
+//! The index is a derived view: a run whose row was never written, because every write of its
+//! row failed, is not read. A tick whose index cannot be read logs one error line, and reports no
+//! run.
 
 use krixis_core::id::RunId;
-use krixis_core::run::{Phase, Run};
+use krixis_core::run::Run;
 use krixis_core::units::Timestamp;
+use krixis_orchestrator::{IndexError, RunIndex};
 use serde_json::json;
-use thiserror::Error;
 use worker::{Env, console_error, console_log};
 
+use crate::index::D1Index;
 use crate::intake::{DurableRuns, RunDelivery};
 
 /// The cron of the stuck-run detector: every 15 minutes. A run whose alarm was lost is poked
@@ -47,7 +49,8 @@ pub const STUCK_ALERT: &str = "krixis.run.stuck";
 pub async fn run(cron: &str, now: Timestamp, env: &Env) {
     match cron {
         STUCK_RUNS_CRON => {
-            let sweep = sweep_stuck(&NoRunIndex, &DurableRuns::from_env(env), now).await;
+            let sweep =
+                sweep_stuck(&D1Index::from_env(env), &DurableRuns::from_env(env), now).await;
             log_sweep(&sweep);
         }
         AUDIT_CRON => crate::audit::run(now, env).await,
@@ -60,63 +63,6 @@ pub async fn run(cron: &str, now: Timestamp, env: &Env) {
             })
         ),
     }
-}
-
-/// One row of the run index: the run, its state, and when it entered it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexRow {
-    /// The run.
-    pub run_id: RunId,
-    /// Its state.
-    pub phase: Phase,
-    /// When it entered that state.
-    pub changed_at: Timestamp,
-}
-
-/// The run index that the detector reads: the D1 run index, once it exists.
-#[expect(
-    async_fn_in_trait,
-    reason = "no Send bound on purpose: the futures of a D1 binding are not Send"
-)]
-pub trait RunIndex {
-    /// The runs that are not terminal and whose state changed at or before `before`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`IndexError`] when the index cannot be read.
-    async fn quiet_since(&self, before: Timestamp) -> Result<Vec<RunId>, IndexError>;
-}
-
-/// A run index that cannot be read.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum IndexError {
-    /// The D1 run index is not built yet.
-    #[error("the D1 run index does not exist yet: the stuck-run detector reads no run")]
-    Missing,
-    /// The query failed.
-    #[error("the run index cannot be read: {0}")]
-    Failed(String),
-}
-
-/// The run index of the Worker until the D1 run index exists.
-pub struct NoRunIndex;
-
-impl RunIndex for NoRunIndex {
-    async fn quiet_since(&self, _before: Timestamp) -> Result<Vec<RunId>, IndexError> {
-        Err(IndexError::Missing)
-    }
-}
-
-/// The runs of `rows` that the detector pokes at `now`: not terminal, and in the same state for
-/// [`Run::STUCK_AFTER`] or more. The D1 index runs the same filter as a query.
-#[must_use]
-pub fn quiet_runs(rows: &[IndexRow], now: Timestamp) -> Vec<RunId> {
-    rows.iter()
-        .filter(|row| {
-            !row.phase.is_terminal() && now.saturating_since(row.changed_at) >= Run::STUCK_AFTER
-        })
-        .map(|row| row.run_id.clone())
-        .collect()
 }
 
 /// What one tick of the detector did.
@@ -133,7 +79,8 @@ pub enum Sweep {
     },
 }
 
-/// Posts `StuckReported` to each quiet run of `index` at `now`.
+/// Posts `StuckReported` to each quiet run of `index` at `now`: each run that is not terminal and
+/// whose state changed [`Run::STUCK_AFTER`] or more before `now`.
 pub async fn sweep_stuck<I: RunIndex, D: RunDelivery>(
     index: &I,
     runs: &D,
@@ -172,9 +119,14 @@ pub fn stuck_delivery(run_id: &RunId, now: Timestamp) -> Vec<u8> {
 /// Logs one JSON line for a tick of the detector.
 fn log_sweep(sweep: &Sweep) {
     match sweep {
-        Sweep::NoIndex(error) => console_log!(
+        Sweep::NoIndex(error) => console_error!(
             "{}",
-            json!({"krixis": "cron", "job": "stuck_runs", "message": error.to_string()})
+            json!({
+                "krixis": "cron",
+                "job": "stuck_runs",
+                "message": "the run index cannot be read: no run is reported",
+                "error": error.to_string(),
+            })
         ),
         Sweep::Done { reported, failed } => {
             let line = json!({
@@ -201,13 +153,11 @@ mod tests {
 
     use krixis_core::id::{EventId, RunId};
     use krixis_core::run::{ActivePhase, CloseReason, Event, Phase};
-    use krixis_core::units::Timestamp;
+    use krixis_core::units::{Cost, Timestamp};
+    use krixis_orchestrator::{IndexError, IndexRow, MemoryIndex, RunIndex};
     use similar_asserts::assert_eq;
 
-    use super::{
-        AUDIT_CRON, IndexError, IndexRow, NoRunIndex, RunIndex, STUCK_RUNS_CRON, Sweep, quiet_runs,
-        stuck_delivery, sweep_stuck,
-    };
+    use super::{AUDIT_CRON, STUCK_RUNS_CRON, Sweep, stuck_delivery, sweep_stuck};
     use crate::intake::RunDelivery;
     use crate::run::Delivery;
 
@@ -218,21 +168,35 @@ mod tests {
         RunId::new(format!("krixis-{name}")).expect("a valid run id")
     }
 
-    fn row(name: &str, phase: Phase, minutes_ago: u64) -> IndexRow {
-        IndexRow {
-            run_id: run_id(name),
-            phase,
-            changed_at: Timestamp(NOW.0 - minutes_ago * MINUTE),
+    /// An index whose runs entered `phase` `minutes_ago` minutes before [`NOW`].
+    fn index(rows: &[(&str, Phase, u64)]) -> MemoryIndex {
+        let index = MemoryIndex::new();
+        for (name, phase, minutes_ago) in rows {
+            let row = IndexRow {
+                run_id: run_id(name),
+                repository: None,
+                issue: None,
+                state: phase.name().to_owned(),
+                phase: *phase,
+                changed_at: Timestamp(NOW.0 - minutes_ago * MINUTE),
+                cost: Cost::ZERO,
+                revision: 1,
+            };
+            pollster::block_on(index.record(&row)).expect("the memory index should not fail");
         }
+        index
     }
 
-    /// The index of the tests: [`quiet_runs`] over its rows.
-    struct MemoryIndex(Vec<IndexRow>);
+    /// An index that cannot be read, as a missing D1 binding.
+    struct DownIndex;
 
-    impl RunIndex for MemoryIndex {
-        async fn quiet_since(&self, before: Timestamp) -> Result<Vec<RunId>, IndexError> {
-            let now = Timestamp(before.0 + krixis_core::run::Run::STUCK_AFTER.0);
-            Ok(quiet_runs(&self.0, now))
+    impl RunIndex for DownIndex {
+        async fn record(&self, _row: &IndexRow) -> Result<(), IndexError> {
+            Err(IndexError("the D1 binding RUN_INDEX is missing".to_owned()))
+        }
+
+        async fn quiet_since(&self, _before: Timestamp) -> Result<Vec<RunId>, IndexError> {
+            Err(IndexError("the D1 binding RUN_INDEX is missing".to_owned()))
         }
     }
 
@@ -254,23 +218,36 @@ mod tests {
     }
 
     #[test]
-    fn a_run_is_quiet_once_its_state_is_30_minutes_old_and_not_terminal() {
-        let rows = [
-            row("fresh", Phase::Active(ActivePhase::Coding), 29),
-            row("quiet", Phase::Active(ActivePhase::Coding), 30),
-            row("old", Phase::Delivered, 600),
-            row("closed", Phase::Closed(CloseReason::LabelRemoved), 600),
-        ];
+    fn a_run_is_reported_once_its_state_is_30_minutes_old_and_not_terminal() {
+        let index = index(&[
+            ("fresh", Phase::Active(ActivePhase::Coding), 29),
+            ("quiet", Phase::Active(ActivePhase::Coding), 30),
+            ("old", Phase::Delivered, 600),
+            ("closed", Phase::Closed(CloseReason::LabelRemoved), 600),
+        ]);
+        let runs = FakeRuns {
+            status: 200,
+            down: None,
+            posted: RefCell::new(Vec::new()),
+        };
 
-        assert_eq!(quiet_runs(&rows, NOW), Vec::from([run_id("quiet")]));
+        let sweep = pollster::block_on(sweep_stuck(&index, &runs, NOW));
+
+        assert_eq!(
+            sweep,
+            Sweep::Done {
+                reported: Vec::from([run_id("quiet")]),
+                failed: Vec::new(),
+            }
+        );
     }
 
     #[test]
     fn each_quiet_run_gets_a_report_that_its_object_reads_as_an_event() {
-        let index = MemoryIndex(Vec::from([
-            row("a", Phase::Active(ActivePhase::Planning), 45),
-            row("b", Phase::Delivered, 45),
-        ]));
+        let index = index(&[
+            ("a", Phase::Active(ActivePhase::Planning), 45),
+            ("b", Phase::Delivered, 45),
+        ]);
         let runs = FakeRuns {
             status: 200,
             down: None,
@@ -298,10 +275,10 @@ mod tests {
 
     #[test]
     fn a_run_that_does_not_take_the_report_is_listed_and_the_others_go_on() {
-        let index = MemoryIndex(Vec::from([
-            row("a", Phase::Active(ActivePhase::Planning), 45),
-            row("b", Phase::Active(ActivePhase::Coding), 45),
-        ]));
+        let index = index(&[
+            ("a", Phase::Active(ActivePhase::Planning), 46),
+            ("b", Phase::Active(ActivePhase::Coding), 45),
+        ]);
         let runs = FakeRuns {
             status: 500,
             down: Some(run_id("a")),
@@ -323,16 +300,19 @@ mod tests {
     }
 
     #[test]
-    fn without_the_run_index_no_run_is_poked() {
+    fn an_index_that_cannot_be_read_reports_no_run() {
         let runs = FakeRuns {
             status: 200,
             down: None,
             posted: RefCell::new(Vec::new()),
         };
 
-        let sweep = pollster::block_on(sweep_stuck(&NoRunIndex, &runs, NOW));
+        let sweep = pollster::block_on(sweep_stuck(&DownIndex, &runs, NOW));
 
-        assert_eq!(sweep, Sweep::NoIndex(IndexError::Missing));
+        assert_eq!(
+            sweep,
+            Sweep::NoIndex(IndexError("the D1 binding RUN_INDEX is missing".to_owned()))
+        );
         assert!(runs.posted.borrow().is_empty());
     }
 

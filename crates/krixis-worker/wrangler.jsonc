@@ -86,6 +86,21 @@
       }
     ]
   },
+  // The run index (issue #74): one row per run, which the run's Durable Object writes on each state change and the
+  // stuck-run detector reads (src/index.rs). Only this Worker binds it. Its schema is the SQL migrations of
+  // `migrations_dir`; `binding`, `database_name` and `migrations_dir` must equal RUN_INDEX_BINDING, DATABASE_NAME and
+  // MIGRATIONS_DIR of src/index.rs: a test checks them. The keys were checked against the configuration schema of
+  // wrangler 4.170.0. No `database_id` here: `wrangler dev` simulates the database, empty, so create its table once
+  // with `npx wrangler@4.170.0 d1 migrations apply krixis-run-index --local`. A deployment creates the database with
+  // `npx wrangler@4.170.0 d1 create krixis-run-index`, sets its `database_id` here, and applies the migrations with
+  // `--remote` before it deploys: see docs/how-to/set-up-the-ingress-and-the-intake-queue.md.
+  "d1_databases": [
+    {
+      "binding": "RUN_INDEX",
+      "database_name": "krixis-run-index",
+      "migrations_dir": "migrations"
+    }
+  ],
   // The run artifacts, under runs/<run_id>/. `wrangler dev` simulates the bucket locally.
   "r2_buckets": [
     {

@@ -3,6 +3,7 @@
 
 //! The loop: load, drop an event already applied, apply, store, run, feed back.
 
+use alloc::borrow::ToOwned;
 use alloc::vec::Vec;
 
 use krixis_agent::messages::Usage;
@@ -11,8 +12,8 @@ use krixis_agent::tool::Tool;
 use krixis_agent::{Conversation, ModelClient};
 use krixis_core::id::{EventId, RunId};
 use krixis_core::run::{
-    Agent, Command, Estimates, Event, Input, KillSwitch, PendingStatus, Phase, Start, Transition,
-    transition,
+    Agent, Command, Estimates, Event, Input, KillSwitch, PendingStatus, Phase, Run, Start,
+    Transition, transition,
 };
 use krixis_core::units::{DurationMs, Timestamp};
 use krixis_decider::Decider;
@@ -20,6 +21,7 @@ use krixis_decider::Decider;
 use crate::context::{CommandError, RunContext};
 use crate::error::LoopError;
 use crate::github::GitHubWriter;
+use crate::index::IndexRow;
 use crate::intent::Intent;
 use crate::layout;
 use crate::ports::{ArtifactStore, Clock, KillSwitchSource, Sandbox};
@@ -62,9 +64,13 @@ pub struct Report {
     pub phase: Option<Phase>,
     /// When the alarm is due: the earliest row of the schedule table.
     pub next_alarm: Option<Timestamp>,
-    /// The state changes, in order: the rows of the D1 run index (`UpdateRunIndex`), which the
-    /// host writes once the index exists.
+    /// The state changes, in order.
     pub phase_changes: Vec<Phase>,
+    /// The rows of the run index that the state machine asked for, in order (`UpdateRunIndex`):
+    /// one per state change, and the row of the current state again on a report of the
+    /// stuck-run detector, which is no change. The host writes the last one: it holds the latest
+    /// state, and replaces the others (see [`RunIndex`](crate::RunIndex)).
+    pub index_rows: Vec<IndexRow>,
     /// The events dropped: applied before, or rejected by the state machine.
     pub dropped: Vec<String>,
     /// The attempts of commands that failed, and why.
@@ -268,7 +274,7 @@ where
     fn finish(&self, mut report: Report) -> Result<Report, LoopError> {
         let snapshot = self.ports.store.load()?;
         report.run_id = snapshot.run.as_ref().map(|run| run.run_id().clone());
-        report.phase = snapshot.run.as_ref().map(krixis_core::run::Run::phase);
+        report.phase = snapshot.run.as_ref().map(Run::phase);
         report.next_alarm = snapshot.next_alarm();
         Ok(report)
     }
@@ -292,6 +298,7 @@ where
             return Ok(());
         }
         let snapshot = store.load()?;
+        let prior = snapshot.run.as_ref().map(Run::revision);
         let now = self.ports.clock.now();
         let input = Input {
             id: applying.id.clone(),
@@ -323,9 +330,31 @@ where
                                 .schedule
                                 .push(ScheduleChange::Clear(Slot::Timer(timer)));
                         }
-                        Command::UpdateRunIndex { phase } => {
-                            tracing::info!(run = %state.run_id(), phase = phase.name(), "the run changed state");
-                            report.phase_changes.push(phase);
+                        Command::UpdateRunIndex {
+                            phase,
+                            revision,
+                            changed_at,
+                        } => {
+                            // A row at the revision of the stored state is the row of a report of
+                            // the detector, written again: no change.
+                            if prior.is_none_or(|prior| revision > prior) {
+                                tracing::info!(run = %state.run_id(), phase = phase.name(), revision, "the run changed state");
+                                report.phase_changes.push(phase);
+                            }
+                            let context = applying
+                                .staged
+                                .context
+                                .as_ref()
+                                .or(snapshot.context.as_ref());
+                            report.index_rows.push(index_row(
+                                &state,
+                                context,
+                                Change {
+                                    phase,
+                                    revision,
+                                    changed_at,
+                                },
+                            ));
                         }
                         other => {
                             if let Some(id) = other.id() {
@@ -619,6 +648,31 @@ where
             fired: None,
         };
         self.apply(report, applying, kill_switch)
+    }
+}
+
+/// A state change, as `UpdateRunIndex` gives it.
+struct Change {
+    phase: Phase,
+    revision: u64,
+    changed_at: Timestamp,
+}
+
+/// The row of the run index of `change` of `run`. The repository and the issue come from the
+/// intent of the run, in `context`, and the cost is what the run has spent so far.
+fn index_row(run: &Run, context: Option<&RunContext>, change: Change) -> IndexRow {
+    let intent = context.map(|context| &context.intent);
+    IndexRow {
+        run_id: run.run_id().clone(),
+        repository: intent
+            .and_then(|intent| intent.managed_repository().ok())
+            .map(|repository| repository.normalized()),
+        issue: intent.and_then(|intent| intent.issue.map(|issue| issue.number)),
+        state: change.phase.name().to_owned(),
+        phase: change.phase,
+        changed_at: change.changed_at,
+        cost: run.spent(),
+        revision: change.revision,
     }
 }
 

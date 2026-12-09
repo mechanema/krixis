@@ -28,12 +28,17 @@
 //! (`switch.rs`, issue #16). The `scheduled` handler runs the cron jobs of issue #16: the stuck-run
 //! detector (`cron.rs`) and the write audit job (`audit.rs`).
 //!
+//! The run index is a D1 database that only this Worker binds, `RUN_INDEX` (`index.rs`, issue
+//! #74): the run's Durable Object writes the row of each run on each state change, and the
+//! stuck-run detector reads it. Its schema is the SQL migrations of `migrations/`.
+//!
 //! Target: Wasm (`wasm32-unknown-unknown`).
 
 pub mod audit;
 mod cap;
 pub mod cron;
 pub mod github;
+pub mod index;
 pub mod intake;
 mod ports;
 mod run;

@@ -30,6 +30,7 @@
 //! | `KILL_SWITCH`           | KV       | The global kill switch, key `state`: only `off` lets runs     |
 //! |                         |          | call. The namespace that `krixis-ingress` binds too.          |
 //! | `ARTIFACTS`             | R2       | The run artifacts, under `runs/<run_id>/`.                    |
+//! | `RUN_INDEX`             | D1       | The run index: one row per run (see [`crate::index`]).        |
 //!
 //! The GitHub App has its own bindings, read by [`crate::github`]: `GITHUB_APP_PRIVATE_KEY`
 //! (secret), `GITHUB_APP_CLIENT_ID` and `KRIXIS_FORK_OWNER` (variables), and `WRITE_CAP`, the
@@ -44,6 +45,15 @@
 //! of each wake, and again just before each model, Decision Model and GitHub call. It fails
 //! closed: a switch that cannot be read counts as on.
 //!
+//! # The run index
+//!
+//! After each event and each wake, the object writes the row of its latest state change to the
+//! D1 run index ([`D1Index`], issue #74), after it sets the alarm. The write is an upsert keyed by
+//! `run_id`, which keeps the row of the highest revision: a write of the alarm and a write of an
+//! event can land in either order. A write that fails logs one JSON error line and does not fail
+//! the event or the wake: the index is a derived view, and the storage of the object wins
+//! (ADR-0001). The next state change writes the whole row again.
+//!
 //! [ADR-0001]: https://github.com/mechanema/krixis/blob/main/docs/adr/0001-orchestrator-durable-object.md
 
 use core::cell::Cell;
@@ -52,7 +62,9 @@ use core::time::Duration;
 use krixis_core::id::{EventId, RunId};
 use krixis_core::run::{EscalationReason, Event, Phase, Start};
 use krixis_core::units::Timestamp;
-use krixis_orchestrator::{Intent, LoopError, Orchestrator, Ports, Report, Settings};
+use krixis_orchestrator::{
+    IndexError, IndexRow, Intent, LoopError, Orchestrator, Ports, Report, RunIndex as _, Settings,
+};
 use krixis_sandbox_client::container::{self, AGENT_BINARY, ContainerTransport};
 use krixis_sandbox_client::protocol::{
     Content, DiffRequest, ExecRequest, JobEnd, JobId, JobState, JobStatus, ReadRequest,
@@ -67,6 +79,7 @@ use worker::{
 
 use crate::cron::STUCK_ALERT;
 use crate::github::GitHubPort;
+use crate::index::D1Index;
 use crate::ports::{
     ARTIFACTS_BINDING, ContainerSandbox, ModelPort, NoDecider, R2Artifacts, WorkerClock,
 };
@@ -171,9 +184,9 @@ impl DurableObject for RunObject {
         }
         let woken = self.wake().await;
         self.waking.set(false);
-        let next = match woken {
+        let next = match &woken {
             Ok(report) => {
-                log(&report);
+                log(report);
                 report.next_alarm
             }
             Err(error) => {
@@ -187,6 +200,9 @@ impl DurableObject for RunObject {
         // The handler catches its own errors: a failing alarm handler is retried 6 times only.
         if let Err(error) = self.set_alarm(next).await {
             console_error!("cannot set the next alarm: {error}");
+        }
+        if let Ok(report) = &woken {
+            self.write_index(report).await;
         }
         Response::ok("")
     }
@@ -222,10 +238,23 @@ impl RunObject {
         }
         .map_err(|error: LoopError| error.to_string())?;
         log(&report);
-        self.set_alarm(report.next_alarm)
-            .await
-            .map_err(|error| error.to_string())?;
+        let alarm = self.set_alarm(report.next_alarm).await;
+        // Written even when the alarm cannot be set: the event is stored either way.
+        self.write_index(&report).await;
+        alarm.map_err(|error| error.to_string())?;
         Ok(report)
+    }
+
+    /// Writes the row of the latest state change of `report` to the run index, if the call
+    /// changed the state. A failed write logs one JSON error line, and nothing else: the next
+    /// state change writes the whole row again.
+    async fn write_index(&self, report: &Report) {
+        let Some(row) = report.index_rows.last() else {
+            return;
+        };
+        if let Err(error) = D1Index::from_env(&self.env).record(row).await {
+            console_error!("{}", index_failure(row, &error));
+        }
     }
 
     /// One wake of the loop: the due timers, the attempts that started, the commands that wait.
@@ -285,6 +314,19 @@ impl RunObject {
     }
 }
 
+/// The log line of a row that the run index did not take: one JSON line at error level.
+fn index_failure(row: &IndexRow, error: &IndexError) -> serde_json::Value {
+    serde_json::json!({
+        "krixis": "run_index",
+        "message": "the row of the run was not written to the run index: the next state change \
+                    writes it again",
+        "run": row.run_id.as_str(),
+        "state": row.state,
+        "revision": row.revision,
+        "error": error.to_string(),
+    })
+}
+
 /// The alert of a call of the loop that escalated the run as stuck (issue #16), if it did: one JSON
 /// line, as the alert of the daily write cap.
 fn stuck_alert(report: &Report) -> Option<serde_json::Value> {
@@ -317,8 +359,9 @@ fn summary(report: &Report) -> Summary {
     }
 }
 
-/// Logs what a call of the loop did. The D1 run index (`UpdateRunIndex`) is not built yet: the
-/// state changes go to the logs. A run escalated as stuck logs the alert [`STUCK_ALERT`].
+/// Logs what a call of the loop did: each state change, and the alert [`STUCK_ALERT`] of a run
+/// escalated as stuck. A row of the run index that a report asks for again is no change, and
+/// logs nothing. The row is written apart, by the object.
 fn log(report: &Report) {
     for phase in &report.phase_changes {
         console_log!("the run is now {}", phase.name());
@@ -474,4 +517,85 @@ fn egress_blocked(probe: &JobStatus) -> bool {
             ..
         } if *code != 0
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use krixis_core::id::RunId;
+    use krixis_core::run::{ActivePhase, EscalationReason, Phase};
+    use krixis_core::units::{Cost, Timestamp};
+    use krixis_orchestrator::{IndexError, IndexRow, Report};
+    use similar_asserts::assert_eq;
+
+    use super::{index_failure, stuck_alert};
+
+    fn row(phase: Phase, revision: u64) -> IndexRow {
+        IndexRow {
+            run_id: RunId::new("krixis-a").expect("should be a valid run id"),
+            repository: Some("mechanema/krixis".to_owned()),
+            issue: Some(74),
+            state: phase.name().to_owned(),
+            phase,
+            changed_at: Timestamp(1_000),
+            cost: Cost(10),
+            revision,
+        }
+    }
+
+    #[test]
+    fn a_row_that_the_index_refuses_logs_one_json_line_with_the_run_and_the_revision() {
+        let row = row(Phase::Active(ActivePhase::Coding), 4);
+
+        let line = index_failure(&row, &IndexError("D1_ERROR: no such table".to_owned()));
+
+        assert_eq!(line["krixis"], "run_index");
+        assert_eq!(line["run"], "krixis-a");
+        assert_eq!(line["state"], "Coding");
+        assert_eq!(line["revision"], 4);
+        assert_eq!(
+            line["error"],
+            "the run index failed: D1_ERROR: no such table"
+        );
+        assert!(
+            line.get("alert").is_none(),
+            "a derived view raises no alert"
+        );
+        assert!(!line.to_string().contains('\n'), "one line");
+    }
+
+    #[test]
+    fn a_call_that_escalates_the_run_as_stuck_logs_the_alert() {
+        let stuck = Phase::Escalated(EscalationReason::Stuck);
+        let report = Report {
+            run_id: RunId::new("krixis-a").ok(),
+            phase_changes: Vec::from([stuck]),
+            index_rows: Vec::from([row(stuck, 7)]),
+            ..Report::default()
+        };
+        let budget = Phase::Escalated(EscalationReason::Budget);
+        let other = Report {
+            phase_changes: Vec::from([budget]),
+            index_rows: Vec::from([row(budget, 7)]),
+            ..Report::default()
+        };
+
+        let alert = stuck_alert(&report).expect("should alert for a run escalated as stuck");
+
+        assert_eq!(alert["alert"], "krixis.run.stuck");
+        assert_eq!(alert["run"], "krixis-a");
+        assert_eq!(stuck_alert(&other), None);
+    }
+
+    #[test]
+    fn a_row_written_again_for_a_run_already_stuck_raises_no_second_alert() {
+        // A report of the detector on a run escalated as stuck, whose row the index lost: the row
+        // is written again, and the state does not change.
+        let report = Report {
+            run_id: RunId::new("krixis-a").ok(),
+            index_rows: Vec::from([row(Phase::Escalated(EscalationReason::Stuck), 7)]),
+            ..Report::default()
+        };
+
+        assert_eq!(stuck_alert(&report), None);
+    }
 }

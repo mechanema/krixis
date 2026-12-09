@@ -75,6 +75,11 @@ pub enum Command {
     UpdateRunIndex {
         /// The new state of the run.
         phase: Phase,
+        /// The revision of the state: the number of state changes so far. The index never replaces
+        /// a row with one of a lower or equal revision.
+        revision: u64,
+        /// When the run entered the state.
+        changed_at: Timestamp,
     },
 }
 

@@ -576,6 +576,37 @@ fn check(
         }
     }
 
+    // A state change raises the revision by one, and asks for one row of the run index, with that
+    // revision and the time of the event. Any other transition keeps the revision and the time, and
+    // asks for no row, except a report of the detector, which asks for the row of the state again.
+    // One revision always has one row: the index cannot hold two rows of one revision.
+    let rows: Vec<(Phase, u64, Timestamp)> = next
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::UpdateRunIndex {
+                phase,
+                revision,
+                changed_at,
+            } => Some((*phase, *revision, *changed_at)),
+            _ => None,
+        })
+        .collect();
+    let row = (phase, run.revision(), run.changed_at());
+    if phase == before.phase() {
+        prop_assert_eq!(run.revision(), before.revision());
+        prop_assert_eq!(run.changed_at(), before.changed_at());
+        if input.event == Event::StuckReported {
+            prop_assert_eq!(rows, vec![row]);
+        } else {
+            prop_assert!(rows.is_empty(), "no state change, no row: {rows:?}");
+        }
+    } else {
+        prop_assert_eq!(run.revision(), before.revision() + 1);
+        prop_assert_eq!(run.changed_at(), input.now);
+        prop_assert_eq!(rows, vec![row]);
+    }
+
     // The Durable Object stores the state with the pending commands, and the event it applied: each
     // serializes, and reads back the same.
     prop_assert_eq!(&round_trip(run)?, run);

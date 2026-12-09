@@ -847,6 +847,7 @@ dependencies = [
  "krixis-orchestrator",
  "krixis-sandbox-agent",
  "krixis-sandbox-client",
+ "pollster",
  "serde",
  "serde_json",
  "similar-asserts",

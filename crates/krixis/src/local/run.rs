@@ -17,14 +17,14 @@ use krixis_orchestrator::github::NoGitHub;
 use krixis_orchestrator::layout;
 use krixis_orchestrator::{
     ArtifactStore as _, Clock as _, CommandError, FixedSwitch, Orchestrator, Ports, Report,
-    RunStore as _, Sandbox,
+    RunIndex as _, RunStore as _, Sandbox,
 };
 
 use crate::local::artifacts::DirArtifacts;
 use crate::local::clock::SystemClock;
 use crate::local::config::Inputs;
 use crate::local::error::LocalError;
-use crate::local::index::RunIndex;
+use crate::local::index::FileIndex;
 use crate::local::store::FileStore;
 
 /// The confidence of every answer of the mock decider: each answer meets its question.
@@ -43,7 +43,7 @@ const MAX_WAKES: u32 = 10_000;
 /// <root>/
 ///   runs/<run_id>/...       the artifacts, in the R2 layout of section 8
 ///   state/<run_id>.json     the run storage: the rows of the run's Durable Object
-///   index/<run_id>.json     the run index: the row of D1
+///   index/<run_id>.json     the run index: the row of D1, the same fields
 /// ```
 #[derive(Debug, Clone)]
 pub struct OutputDir {
@@ -88,8 +88,8 @@ impl OutputDir {
 
     /// The run index.
     #[must_use]
-    pub fn index(&self) -> RunIndex {
-        RunIndex::new(self.root.join("index"))
+    pub fn index(&self) -> FileIndex {
+        FileIndex::new(self.root.join("index"))
     }
 }
 
@@ -140,7 +140,7 @@ impl Outcome {
 /// and the run index under `out`.
 ///
 /// The loop is the one of the run's Durable Object, with its ports replaced: [`FileStore`],
-/// [`DirArtifacts`], [`RunIndex`], [`ReplayClient`] over `inputs.responses`, [`MockDecider`] at
+/// [`DirArtifacts`], [`FileIndex`], [`ReplayClient`] over `inputs.responses`, [`MockDecider`] at
 /// [`MOCK_CONFIDENCE`], [`SystemClock`], and the kill switch off. The runner wakes the run at
 /// each alarm, one command per wake, and stops as soon as the run enters `HardGates`, before any
 /// hard gate runs ([`Stop::Patch`]), or ends ([`Stop::Ended`]).
@@ -199,7 +199,7 @@ struct Local<'a, X> {
     sandbox: &'a X,
     decider: &'a MockDecider,
     artifacts: &'a DirArtifacts,
-    index: &'a RunIndex,
+    index: &'a FileIndex,
 }
 
 impl<X: Sandbox> Local<'_, X> {
@@ -235,7 +235,7 @@ impl<X: Sandbox> Local<'_, X> {
         let mut failures = Vec::new();
         let mut wakes: u32 = 0;
         loop {
-            self.record(&run_id, &report, &mut failures)?;
+            self.record(&report, &mut failures).await;
             let Some(phase) = report.phase else {
                 return Err(LocalError::NotStarted {
                     dropped: report.dropped,
@@ -272,19 +272,17 @@ impl<X: Sandbox> Local<'_, X> {
         }
     }
 
-    /// Writes the state changes of `report` to the run index, and keeps its failures. The loop
-    /// logs each failure when it happens.
-    fn record(
-        &self,
-        run_id: &RunId,
-        report: &Report,
-        failures: &mut Vec<CommandError>,
-    ) -> Result<(), LocalError> {
-        for phase in &report.phase_changes {
-            self.index.record(run_id, *phase, SystemClock.now())?;
+    /// Writes the row of the latest state change of `report` to the run index, as the run's
+    /// Durable Object does, and keeps the failures of `report`. The loop logs each failure of a
+    /// command when it happens. A row that cannot be written is logged and does not stop the run:
+    /// the index is a derived view, and the next state change writes the whole row again.
+    async fn record(&self, report: &Report, failures: &mut Vec<CommandError>) {
+        if let Some(row) = report.index_rows.last()
+            && let Err(error) = self.index.record(row).await
+        {
+            tracing::warn!(run = %row.run_id, revision = row.revision, %error, "the row of the run index was not written");
         }
         failures.extend(report.failures.iter().cloned());
-        Ok(())
     }
 
     /// The patch of the last iteration, and the final diff gate on it.

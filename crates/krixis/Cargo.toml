@@ -65,5 +65,8 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
+# Runs the futures of the run index port in tests, without an async runtime: the file index answers at once. The
+# version that krixis-orchestrator pins.
+pollster = "1.0.3"
 # Assertions that print a readable diff.
 similar-asserts = "2.0.0"
