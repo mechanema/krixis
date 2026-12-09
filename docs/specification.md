@@ -221,8 +221,9 @@ Proposed in [#6] and built in [#49]. Credentials decided by [ADR-0002].
   directory, timeout, output limits), read, write and diff ([#6]).
 - `krixis-sandbox-client` reaches the agent through `get_tcp_port`, from the run's Durable Object.
 - The agent resolves real paths, symlinks included, before any read or write. It refuses paths outside the workspace.
-- Containers start with `enable_internet(false)`. How a build fetches its dependencies is open ([#51], [ADR-0002]).
-  Under `wrangler dev`, a request from the container to the internet gets no answer ([Containers](#containers), [#52]).
+- Containers start with `enable_internet(false)`. How a build fetches its dependencies is open ([#51], [ADR-0002]):
+  [Sandbox Egress](#sandbox-egress) compares the options. Under `wrangler dev`, a request from the container to the
+  internet gets no answer ([Containers](#containers), [#52]).
 - A long command cannot be one blocking call, because each step must fit in one alarm. The agent runs each command as a
   job: the Durable Object starts it, then polls its status. Each status carries the agent's boot id, so a restarted
   container shows ([#49]).
@@ -2114,6 +2115,7 @@ Decided by [ADR-0002]. Proposed in [#6].
 - The `workers-rs` `Container` has no `exec`. `krixis-sandbox-agent` provides it over HTTP.
 - A container started with `enable_internet(false)` can only send the HTTP and HTTPS requests that an outbound
   intercept handles. `workers-rs` has no intercept API, and the Rust path to one is not confirmed ([ADR-0002]).
+  [Sandbox Egress](#sandbox-egress) lists what it would need.
 - The image has no `ENTRYPOINT`: its `CMD` is the entrypoint of the start options. Under `wrangler dev`, the runtime
   gives that entrypoint to Docker as the command of the container, after the `ENTRYPOINT` of the image, so an image
   with one ran it twice, and the agent exited ([#52]). How a deployed container reads the entrypoint was not checked:
@@ -2140,6 +2142,159 @@ The steps are in [how-to: sandbox container].
   and an outbound intercept was not checked.
 - The container runs as the user `sandbox`, with the capability `SYS_ADMIN` and the device `/dev/fuse`: `wrangler dev`
   adds both for FUSE, and warns about them ([Containers local development]).
+
+### Sandbox Egress
+
+Proposed in [#51]. This section compares four options. The maintainer chooses one.
+
+The sandbox starts with `enable_internet(false)` ([ADR-0002]). A build or a test of a Rust repository needs the crates
+that its `Cargo.lock` lists. [#51] asks for a path that meets four criteria:
+
+1. A build in the sandbox gets the crates it needs.
+2. Nothing else leaves the container.
+3. Every request that leaves the container is logged with its `run_id`.
+4. The sandbox holds no credential ([ADR-0002], [#7]).
+
+**What was checked.** On 2026-12-09, from local copies only, with no call to GitHub or Cloudflare:
+
+- `workers-rs` v0.9.0, from the crates in the local Cargo registry. `worker-sys` binds six members of the container:
+  `running`, `start`, `monitor`, `destroy`, `signal` and `getTcpPort` ([workers-rs `container.rs`]). `Container`
+  implements `AsRef<JsValue>`, and `State::as_raw` returns the JavaScript state of the Durable Object
+  ([workers-rs `durable.rs`]). So a crate can bind other methods with `wasm-bindgen`, with no `unsafe`. `Context::props`
+  reads the props of a call.
+- `worker-build` 0.9.0 writes a JavaScript shim whose default export extends `WorkerEntrypoint`. It also exports each
+  `wasm-bindgen` class, and links only Durable Object classes to their JavaScript base class. Rust code alone exports
+  no named `WorkerEntrypoint`.
+- workerd 1.20261129.1, the runtime of wrangler 4.170.0, read from the type information of its package. Its container
+  has `interceptOutboundHttp(addr, binding)`, `interceptOutboundHttps(addr, binding)`,
+  `interceptAllOutboundHttp(binding)` and `interceptOutboundTcp(addr, binding)`. The flag `enable_ctx_exports`, behind
+  `ctx.exports`, is on from the compatibility date 2025-11-17, before the 2026-11-29 of `krixis-worker`. The binary
+  holds the path `cloudflare/certs/cloudflare-containers-ca.crt` and the sidecar option `--tls-intercept`. miniflare
+  5.20261129.0-beta pins the sidecar `cloudflare/proxy-everything:3cb1195`, which "intercepts outbound traffic from
+  containers and routes it through workerd".
+- Cargo 1.100.1 and its book:
+  - The `checksum` of a crates.io package in `Cargo.lock` is the SHA-256 of its `.crate` file. The `.crate` of `itoa`
+    1.0.19 hashed to the checksum in the `Cargo.lock` of Krixis.
+  - The index of crates.io sets `dl` to `https://static.crates.io/crates`, with no marker, so Cargo downloads
+    `https://static.crates.io/crates/<name>/<version>/download` ([Cargo: registry index]). That URL answered `200`, with
+    a `Content-Length` and no redirect, and its body hashed to the same checksum.
+  - A directory source written by hand built offline with `--locked`: each crate unpacked in its own directory, next to
+    a `.cargo-checksum.json` of `{"files":{},"package":"<checksum>"}`. With another `package` value, Cargo refused:
+    "checksum for `itoa v1.0.19` changed between lock files".
+  - Cargo needs every package of `Cargo.lock` in the directory source, those of other targets too. A dependency under
+    `cfg(target_os = "none")` that was missing failed the build: "no matching package named `ryu` found".
+  - The book says that `.cargo-checksum.json` "is not a security mechanism" ([Cargo: source replacement]). The check
+    that counts is the one against `Cargo.lock`.
+  - Cargo accepts a registry at a `sparse+http://` URL: it tried to connect.
+
+**What every option shares.**
+
+- `**/Cargo.lock` is a forbidden path ([Forbidden Paths](#forbidden-paths)), so no patch changes it. The `Cargo.lock` of
+  the base commit, the lockfile below, holds every crate that a run may build with.
+- A repository with no lockfile gets one from its first build. The patch follows `.gitignore` ([#6]): a lockfile that is
+  not ignored enters the patch, and the final diff gate denies it.
+- The image has no Rust toolchain yet ([Command Allowlist](#command-allowlist)). No option builds in the sandbox before
+  the image holds `cargo`. A toolchain makes the image larger, and its build under emulation longer
+  ([how-to: sandbox container]).
+- A `.cargo/config.toml` of the repository wins over the one of `$CARGO_HOME` ([Cargo configuration]). It can break a
+  build. Under options 2 and 4, it opens no egress.
+- A path dependency inside the repository comes with the tarball. One outside it fails the build.
+- Local mode runs commands on the host, with its network ([Local Mode](#local-mode)).
+
+**Option 1: outbound intercept.** The run's Durable Object registers an intercept on its container, for
+`index.crates.io` and `static.crates.io`, or for all HTTP. Cargo in the sandbox fetches as it does on a laptop, and the
+Worker answers each request.
+
+- Rust needs a `wasm-bindgen` binding of `interceptOutboundHttps` or `interceptAllOutboundHttp`, and a `binding` that
+  reaches Rust code with the `run_id`. A candidate, not checked: `ctx.exports.default`, read through `State::as_raw` and
+  called with `{ props: { run_id } }`. Each request would then reach the `fetch` handler of the Worker, which reads the
+  `run_id` with `Context::props`. A named `WorkerEntrypoint` would need a JavaScript module around the shim.
+- HTTPS needs the container to trust the Containers CA at `/etc/cloudflare/certs/cloudflare-containers-ca.crt`
+  ([ADR-0002]). Cargo reads it from `http.cainfo` ([Cargo configuration]). Plain HTTP avoids the CA: a `sparse+http://`
+  registry on a made-up host, whose index points `dl` at the same host. The name must then resolve in the container,
+  and a DNS lookup failed there under `wrangler dev` ([#52]).
+- Criteria. (1) Yes. (2) Only if the Worker refuses every path that is not a crate of the lockfile. Cargo runs in the
+  commands of the Coder and in the hard gates, next to code of the change: build scripts, procedural macros and tests.
+  That code can put data in the path of a request to an allowed host. With that allowlist, the Worker parses the
+  lockfile, as option 2 does. (3) Yes, in the handler. (4) Yes: crates.io needs no credential.
+- Memory: each response streams through the Worker. Bundle: the binding and the handler, a few KiB. Code: the binding,
+  the handler and its allowlist, the CA or the plain HTTP registry in the image, and an intercept registered again at
+  each start of the container.
+- Under `wrangler dev`: the runtime of wrangler 4.170.0 has the methods and the sidecar. Not checked: whether it accepts
+  the binding above, whether HTTPS passes with `--tls-intercept`, whether a host name resolves, and whether an
+  intercept outlives an eviction of the Durable Object.
+- No lockfile: Cargo resolves against the live index and fetches the newest versions, if the allowlist lets it. Git
+  dependencies: Cargo fetches them from their host, often github.com. An intercept for that host lets code of the
+  change reach any repository there, unless the allowlist checks the URL and the commit of the lockfile.
+
+**Option 2: crate prefetch.** After the seed, before the baseline, the control plane reads the lockfile and fetches each
+crate from `static.crates.io`, with the `fetch` of the runtime. It hashes each crate while it streams it to the sandbox
+agent, and fails the crate when its SHA-256 differs from the lockfile. The agent checks the checksum again, unpacks the
+crate outside the workspace with the checks of the seed ([Git Flow](#git-flow)), and writes its `.cargo-checksum.json`.
+It writes the source replacement and `net.offline` in `$CARGO_HOME/config.toml`. The container stays offline.
+
+- The lockfile is read through the sandbox agent, from the workspace it just seeded, before any command runs. The reply
+  of the agent is untrusted ([#9]): a forged list can only fetch public crates, under the caps. A parser written for the
+  lockfile reads `name`, `version`, `source` and `checksum` from each `[[package]]` of versions 3 and 4. It refuses any
+  other version, and any line it does not recognize. No TOML crate enters a Wasm crate.
+- Criteria. (1) Yes: every package from crates.io, those of other targets too. Cargo checks each one against the
+  lockfile again. (2) Yes: the container sends nothing out, and its egress stays as [#52] found it. (3) The container
+  sends no request to log. The Worker logs each of its own requests: the `run_id`, the host, the crate, the version,
+  the outcome and the size, never a body ([Observability](#observability)). (4) Yes.
+- Memory: one chunk of one crate in flight, and the state of SHA-256: `sha2` is already a dependency of
+  `krixis-orchestrator`. New caps on the bytes of a crate, the bytes of all crates and the number of crates fail the
+  command on overflow, as [#21] rules ([Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)). One fetch and one
+  request to the container per crate, under the 10,000 subrequests of a call ([ADR-0002]). The step must fit in the 15
+  minutes of an alarm, and a retry skips the crates that the agent already holds.
+- Bundle: the parser and the step, a few KiB. Code: the parser, a port that fetches a crate, an endpoint of the agent
+  that reuses the extraction of the seed, and a native test that builds offline against what the agent wrote.
+- Under `wrangler dev`: the whole path, from the fetch to the crate directory in the container, then the HTTP probe,
+  which must still get no answer. A build needs the toolchain above.
+- No lockfile: nothing to fetch, and the step does nothing. A build that needs a crate fails offline, with the error of
+  Cargo in its log. Git sources, other registries and any other source: the step fails the command, with the source
+  in the reason. Git dependencies are a follow-up: the Worker could fetch the tarball of the locked commit, but the
+  lockfile holds no checksum for them.
+
+**Option 3: registry mirror.** A copy of crates.io, in R2 or in a registry service of its own. It is a source, not a
+path: a container with no internet reaches it through an intercept, which is option 1, or the Worker reads it for the
+container, which is option 2. Under option 2, an R2 cache of crates keyed by checksum would cut the requests to
+crates.io and outlive an outage of it. It adds a store, its retention and its caps. A registry service adds a server to
+run, and maybe a credential, which only the Worker would hold.
+
+**Option 4: vendored dependencies.** The repository commits the output of `cargo vendor`, and the `.cargo/config.toml`
+that points to it. The tarball carries the crates ([Git Flow](#git-flow)). It is the workaround of the [roadmap] today.
+
+- Criteria. (1) Yes, with no fetch. (2) Yes. (3) Nothing leaves to log. (4) Yes.
+- Memory, bundle and code: none in Krixis.
+- Costs: the work moves to each managed repository, where each dependency update is a large commit. `cargo vendor`
+  takes the crates of every target. The caps of the seed apply: 256 MiB of tarball, 2 GiB unpacked and 200,000
+  entries. A patch can change a vendored crate: `vendor/` is not a forbidden path.
+- Under `wrangler dev`: the path of the seed, and a toolchain for the build.
+- No lockfile: `cargo vendor` writes one, and the repository commits it. Git dependencies: `cargo vendor` vendors them.
+- A snapshot of a container with a filled Cargo home ([Container snapshots]) is no shortcut: `workers-rs` v0.9.0 binds
+  no snapshot method, and the sandbox keeps the default scheduling policy, which takes no snapshot
+  ([Audit Trail and Retention](#audit-trail-and-retention)).
+
+| Point                        | 1. Outbound intercept                  | 2. Crate prefetch                                  | 3. Registry mirror                     | 4. Vendored dependencies      |
+| ---------------------------- | -------------------------------------- | -------------------------------------------------- | -------------------------------------- | ----------------------------- |
+| Crates fetched               | By Cargo, through the Worker           | By the Worker, before any command                  | From the mirror, through option 1 or 2 | None: they are in the tarball |
+| Nothing else leaves          | Only with a lockfile allowlist         | Yes: the container stays offline                   | As option 1 or 2                       | Yes                           |
+| Logged with its `run_id`     | Each request, in the handler           | Each fetch of the Worker. The container sends none | As option 1 or 2                       | Nothing leaves                |
+| No credential in the sandbox | Yes                                    | Yes                                                | Yes, if the Worker holds the mirror's  | Yes                           |
+| Memory                       | Streamed                               | One chunk in flight, under new caps                | As option 1 or 2                       | None                          |
+| Bundle                       | A few KiB                              | A few KiB, no TOML crate                           | As option 1 or 2                       | None                          |
+| Not checked yet              | The binding, HTTPS or DNS, an eviction | Nothing beyond the toolchain                       | A store or a server to run             | Nothing                       |
+| No lockfile                  | The live index, the newest versions    | Nothing fetched                                    | As option 1 or 2                       | The repository commits one    |
+| Git dependencies             | An intercept for their host            | Refused, a follow-up                               | As option 1 or 2                       | Vendored                      |
+
+**Proposal: option 2, the crate prefetch.**
+
+- The container stays offline, so criterion 2 holds by construction, not by an allowlist that runs next to code of the
+  change.
+- The forbidden lockfile already fixes the set of crates of a run, and the prefetch fetches exactly that set.
+- Every step uses an API that `workers-rs` v0.9.0 has, and `wrangler dev` can check the whole path.
+- A repository that vendors its crates still builds: its own `.cargo/config.toml` wins over the crate directory.
+- Option 1 stays open for a later harness ([ADR-0002]), once its binding and its HTTPS are checked.
 
 ### Agent Context
 
@@ -2349,7 +2504,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 | [#23] | Settled: `krixis-decider` builds natively as it is, and `krixis-sandbox-client` too, with its `container` module and the `worker` crate behind a default feature that the local runner turns off. Open: a Docker container of the sandbox image, whose agent the runner reaches while the container has no network; the hard gates in a local run, which need the toolchain of the repository and gitleaks owned by root; scripted answers of the mock decider; the `limits` of `intent.json`, which the intent of the loop does not hold, so a local run reads them from its configuration.                                                                                                                                                                                                                                                                                                                                                                                        | [Local Mode](#local-mode)                                         |
 | [#24] | The phases and the MVP, written in parallel in `docs/roadmap.md`. Where a managed repository declares its hard gate commands. Where the evaluation harness reads which pull requests a human merged: the run index does not hold it ([Run Index](#run-index)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | [Roadmap and Evaluation](#12-roadmap-and-evaluation)              |
 | [#50] | Which provider comes first, after reading its contract. The fallback model. The labelled set used for calibration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | [Decision Providers](#decision-providers)                         |
-| [#51] | How the sandbox fetches dependencies with `enable_internet(false)`, with no outbound intercept in `workers-rs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | [Sandbox](#sandbox)                                               |
+| [#51] | How the sandbox fetches dependencies with `enable_internet(false)`. [Sandbox Egress](#sandbox-egress) compares an outbound intercept, a crate prefetch by the Worker, a registry mirror and dependencies vendored by the repository, and proposes the crate prefetch, for the maintainer to choose. Every option needs a Rust toolchain in the image before a build runs in the sandbox.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | [Sandbox Egress](#sandbox-egress)                                 |
 
 ## References
 
@@ -2378,7 +2533,8 @@ Every issue below is open. Its proposal is described in the sections above, and 
   - [GitHub: code owners], [GitHub: required reviews]
   - [GitHub: list installations], [GitHub: issue comments], [GitHub: events]
 - Git, Cargo and rustup: [gitattributes], [gitmodules], [gitrepository-layout], [Git 2.2.1 release notes],
-  [Cargo configuration], [Cargo build scripts], [Cargo manifest: build], [Cargo: Cargo.lock], [rustup overrides]
+  [Cargo configuration], [Cargo build scripts], [Cargo manifest: build], [Cargo: Cargo.lock], [Cargo: registry index],
+  [Cargo: source replacement], [rustup overrides]
 - GNU make 4.4.1, pre-commit v4.7.0 and prek v0.6.0: [GNU make: makefile names], [GNU make `read.c`],
   [pre-commit `constants.py`], [prek: configuration], [prek: workspace]
 - Rust standard library, at commit `701bd4f`: [Rust std `time/mod.rs`], [Rust std `time/unsupported.rs`]
@@ -2499,6 +2655,8 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [gitrepository-layout]: https://git-scm.com/docs/gitrepository-layout
 [Git 2.2.1 release notes]: https://github.com/git/git/blob/v2.56.1/Documentation/RelNotes/2.2.1.adoc
 [Cargo: Cargo.lock]: https://doc.rust-lang.org/cargo/guide/cargo-toml-vs-cargo-lock.html
+[Cargo: registry index]: https://doc.rust-lang.org/cargo/reference/registry-index.html
+[Cargo: source replacement]: https://doc.rust-lang.org/cargo/reference/source-replacement.html
 [GNU make: makefile names]: https://www.gnu.org/software/make/manual/html_node/Makefile-Names.html
 [GNU make `read.c`]: https://cgit.git.savannah.gnu.org/cgit/make.git/tree/src/read.c?h=4.4.1#n240
 [pre-commit `constants.py`]: https://github.com/pre-commit/pre-commit/blob/v4.7.0/pre_commit/constants.py
