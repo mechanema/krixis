@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.4.0](https://github.com/mechanema/krixis/compare/krixis-v0.3.0...krixis-v0.4.0) (2026-12-08)
+
+
+### 🚀 Features
+
+* add a runtime kill switch, a stuck-run detector and an audit job ([#73](https://github.com/mechanema/krixis/issues/73)) ([9274929](https://github.com/mechanema/krixis/commit/927492904ba7310c0192dcf6e14d5c5e8c394085))
+* **agent:** add the model side of the agent loop ([#59](https://github.com/mechanema/krixis/issues/59)) ([f871326](https://github.com/mechanema/krixis/commit/f87132699223d8b14cdbe900a0891c919f055a26)), closes [#33](https://github.com/mechanema/krixis/issues/33)
+* **github:** check managed repositories and cap daily writes ([#70](https://github.com/mechanema/krixis/issues/70)) ([5316985](https://github.com/mechanema/krixis/commit/5316985ffeefdf4d4b336d26e575c3948f6110c2))
+* **github:** mint per-write App tokens and route writes through a fork ([#67](https://github.com/mechanema/krixis/issues/67)) ([5a58421](https://github.com/mechanema/krixis/commit/5a58421e62a53412f401136fa4aa207261a1357a))
+* **github:** seed the workspace and commit the patch through the API ([#72](https://github.com/mechanema/krixis/issues/72)) ([521c495](https://github.com/mechanema/krixis/commit/521c495d0f610d85a1b8462a2a9ffd63b06d7685))
+* **ingress:** authorize triggers and start runs through a queue ([#71](https://github.com/mechanema/krixis/issues/71)) ([e6cd909](https://github.com/mechanema/krixis/commit/e6cd909b023132bb74d486bf8495beeefa358ea2)), closes [#20](https://github.com/mechanema/krixis/issues/20)
+* **local:** run an intent locally from triage to the patch ([#69](https://github.com/mechanema/krixis/issues/69)) ([03c514b](https://github.com/mechanema/krixis/commit/03c514b9760102dd80f76bac7f9b0deb145f7ded)), closes [#23](https://github.com/mechanema/krixis/issues/23)
+* **orchestrator:** drive the run state machine from the Durable Object ([#65](https://github.com/mechanema/krixis/issues/65)) ([fab58d9](https://github.com/mechanema/krixis/commit/fab58d9894b17459ffd6a546bc659a7b6ed12783))
+* **policy:** add the argv command allowlist ([#63](https://github.com/mechanema/krixis/issues/63)) ([893a8e4](https://github.com/mechanema/krixis/commit/893a8e44726a8481a8034f7c4ebf3f29a1345f75)), closes [#12](https://github.com/mechanema/krixis/issues/12)
+* **policy:** add the built-in forbidden paths and the glob matcher ([#62](https://github.com/mechanema/krixis/issues/62)) ([4fb1377](https://github.com/mechanema/krixis/commit/4fb137707f5590503e6b4ebefbed0ddb7fa5375d)), closes [#11](https://github.com/mechanema/krixis/issues/11)
+* **policy:** add the final diff gate and its patch parser ([#64](https://github.com/mechanema/krixis/issues/64)) ([2a34cde](https://github.com/mechanema/krixis/commit/2a34cde3fe77c4cc23ae23292ee08d38669bffaf)), closes [#10](https://github.com/mechanema/krixis/issues/10)
+* **policy:** implement the gate decision rules ([#61](https://github.com/mechanema/krixis/issues/61)) ([5fba3a2](https://github.com/mechanema/krixis/commit/5fba3a2c429d9d720b8abb7f17e6d777d9705718)), closes [#41](https://github.com/mechanema/krixis/issues/41)
+* **sandbox:** run gitleaks as the secret scan hard gate ([#68](https://github.com/mechanema/krixis/issues/68)) ([8f389e0](https://github.com/mechanema/krixis/commit/8f389e0be2702937c891f9e7c667e502c281e3a4)), closes [#9](https://github.com/mechanema/krixis/issues/9)
+
+
+### 🚨 Maintenance
+
+* project name in settings ([354a6b4](https://github.com/mechanema/krixis/commit/354a6b43b291e04d2e80de3df155e0301534ba37))
+
+
+### 📚 Documentation
+
+* add architecture, deployment and run diagrams ([#66](https://github.com/mechanema/krixis/issues/66)) ([e4d7c56](https://github.com/mechanema/krixis/commit/e4d7c564eb7b30aae1ee0c36cccbb2fab81e7b6f))
+
 ## [0.3.0](https://github.com/mechanema/autourgos/compare/krixis-v0.2.0...krixis-v0.3.0) (2026-12-02)
 
 
