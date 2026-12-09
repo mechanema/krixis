@@ -20,8 +20,10 @@
 //! - [`PolicyCheck`]: where the policy verdict of each tool call comes from. `krixis-agent` writes no
 //!   policy rule.
 //! - [`PriceTable`]: turns the `usage` of a reply into a [`Cost`].
-//! - [`OutputLimit`]: cuts tool outputs above a size limit, with a visible marker, until the context
-//!   strategy of issue #22 replaces it.
+//! - [`OutputLimit`]: the size threshold of a tool output, and the preview of a longer one, cut
+//!   around a visible marker (issue #22).
+//! - [`ContextRef`]: the id of an output that the run stored outside the conversation, which
+//!   `retrieve_context` reads back by byte range (issue #22).
 //! - [`ModelClient`]: the transport of a request, with [`ReplayClient`], which replays recorded
 //!   responses for the tests and the local runner.
 //! - [`gateway`]: the Cloudflare AI Gateway request, as data. The Worker sends it.
@@ -36,7 +38,8 @@
 //!    `ModelReplied` when the reply gives a step, in `CommandFailed` when it is an error.
 //! 3. On `CallSandbox { request: SandboxRequest::Tool { call } }`, read the input of the call with
 //!    [`Conversation::tool_input`], run it, and record its output with
-//!    [`Conversation::record_output`]. When the tool watchdog denies a call, record the denial with
+//!    [`Conversation::record_output`]: the output itself up to the size threshold, its preview
+//!    once the whole output is stored. When the tool watchdog denies a call, record the denial with
 //!    [`Conversation::record_denial`]. Calls that the policy checks deny need nothing: the
 //!    conversation answered them when it read the reply.
 //!
@@ -59,6 +62,7 @@
 extern crate alloc;
 
 pub mod client;
+pub mod context;
 pub mod conversation;
 pub mod cost;
 pub mod error;
@@ -70,6 +74,7 @@ pub mod prompt;
 pub mod tool;
 
 pub use client::{ModelClient, ReplayClient, ReplayError};
+pub use context::{ContextRef, ContextRefError};
 pub use conversation::{Conversation, ModelSettings, TurnState};
 pub use cost::PriceTable;
 pub use error::{ConversationError, ReplyError};

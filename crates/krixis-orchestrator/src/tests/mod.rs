@@ -5,6 +5,7 @@
 //! sandbox whose patches are written as `git diff` writes them, so that the final diff gate of
 //! `krixis-policy` reads them.
 
+mod context;
 mod crash;
 mod events;
 mod gateway;

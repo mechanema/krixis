@@ -55,8 +55,12 @@
 //! | -------------------------------------------------------- | ------------------------------------------------------- |
 //! | `CallSandbox`, a command (tool or gate)                  | The job is looked up by its job id, `cmd-<command id>`. |
 //! | `CallSandbox`, a file read or write, diff, secret scan   | Run again: idempotent, and the workspace is unchanged.  |
+//! | `CallSandbox`, `retrieve_context`                        | Run again: a read of R2.                                |
 //! | `WriteArtifact`                                          | Run again: R2 keys are written once, same content.      |
 //! | `CallModel`, `CallDecider`, `WriteGitHub`                | Fed back as `CommandFailed`, with no cost.              |
+//!
+//! A tool call that is run again finds the key of its stored output written: the key comes from
+//! the command id, which a retry keeps, and the output of a job, a read or a diff is the same.
 //!
 //! `CommandFailed` lets the retry rule of the state machine decide: a new attempt after a delay, or
 //! `Escalated` when the retries run out. The state machine charges the estimate of a call that
@@ -98,6 +102,18 @@
 //! The repository, the issue and the base of the run come from its intent, which the queue
 //! consumer fills (issue #20): a run without them fails its writes with a clear error.
 //!
+//! # The context of the agents
+//!
+//! Issue #22, section 11 of the specification, "Agent Context". A tool output above
+//! [`Settings::output_limit`] is stored under `runs/<run_id>/context/output-<command>.txt`, and the
+//! conversation holds its preview, cut at [`Settings::preview_limit`] around a marker that names
+//! its id. The whole log of a hard gate that fails is stored under
+//! `runs/<run_id>/logs/<command>-<gate>.log`, and the Coder gets its first [`FIRST_ERRORS`]
+//! errors. `retrieve_context` reads either one back by byte range, through
+//! [`ArtifactStore::get_range`], from the context of its own run only. A store that fails leaves
+//! the preview, with a marker that says that the rest is not stored, and the [`Report`] names it
+//! in [`Report::unstored`]: the host logs [`CONTEXT_ALERT`] for each.
+//!
 //! # The workspace
 //!
 //! A sandbox whose workspace starts empty ([`WorkspaceOrigin::Empty`], the Container of the run)
@@ -110,7 +126,8 @@
 //!
 //! # What is not built yet
 //!
-//! - The context strategy of issue #22: tool outputs are cut at [`Settings::output_limit`].
+//! - A summary of the old turns of a conversation (issue #22): the conversation keeps every turn,
+//!   with each tool output whole or as its preview.
 //!
 //! Target: Wasm (`wasm32-unknown-unknown`) and native.
 //!
@@ -118,6 +135,7 @@
 
 extern crate alloc;
 
+mod agent_context;
 mod comments;
 mod context;
 mod error;
@@ -139,6 +157,7 @@ pub mod trail;
 #[cfg(test)]
 mod tests;
 
+pub use agent_context::{CONTEXT_ALERT, ERROR_LINES, FIRST_ERRORS, Unstored};
 pub use context::{CommandError, Finding, RunContext, SandboxBaseline};
 pub use error::LoopError;
 pub use index::{IndexError, IndexRow, MemoryIndex, RunIndex};
@@ -147,11 +166,11 @@ pub use orchestrator::{Orchestrator, Ports, Report, TRAIL_ALERT, TRAIL_RETRY};
 pub use policy::{Checked, RunPolicy};
 pub use ports::{
     ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, FixedSwitch,
-    KillSwitchSource, Sandbox, SandboxError, Stored, SwitchError, WorkspaceOrigin,
+    KillSwitchSource, Sandbox, SandboxError, Stored, StoredRange, SwitchError, WorkspaceOrigin,
 };
 pub use settings::{
-    DEFAULT_DAILY_WRITE_CAP, GitHubWriteSettings, HardGateCommands, Rubrics, SandboxSettings,
-    Settings,
+    DEFAULT_DAILY_WRITE_CAP, DEFAULT_OUTPUT_LIMIT, DEFAULT_PREVIEW_LIMIT, GitHubWriteSettings,
+    HardGateCommands, Rubrics, SandboxSettings, Settings,
 };
 pub use store::{
     Attempt, Commit, Dispatch, MemoryStore, Row, RunStore, ScheduleChange, Slot, Snapshot, Started,

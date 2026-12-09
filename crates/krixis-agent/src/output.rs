@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tool outputs, and the size limit of the `tool_result` blocks made from them.
+//! Tool outputs, and the size limits of the `tool_result` blocks made from them.
 //!
-//! The limit is a stopgap: issue #22 replaces it with a context strategy that stores large outputs
-//! in R2 and keeps a preview in the conversation.
+//! The context strategy of issue #22: the run's Durable Object keeps a tool output above the size
+//! threshold in R2, and the conversation holds a preview of it, cut by [`OutputLimit::cut_with`]
+//! around a marker that names where the whole output is (section 11 of the specification, "Agent
+//! Context").
 
 use alloc::borrow::Cow;
 use core::fmt;
@@ -54,6 +56,13 @@ impl ToolOutput {
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The text of the output, without a copy: the loop moves a large output into the body of its
+    /// R2 write, so that it never holds two copies of it.
+    #[must_use]
+    pub fn into_text(self) -> String {
+        self.text
     }
 
     /// Whether the model reads the output as an error.
@@ -115,11 +124,24 @@ impl OutputLimit {
         self.0
     }
 
+    /// Whether `text` is longer than the limit.
+    #[must_use]
+    pub const fn exceeds(self, text: &str) -> bool {
+        text.len() > self.0
+    }
+
     /// `text`, cut to the limit around a marker when it is longer. The cut never splits a
     /// character.
     #[must_use]
     pub fn cut(self, text: &str) -> Cow<'_, str> {
-        if text.len() <= self.0 {
+        self.cut_with(text, "")
+    }
+
+    /// `text`, cut to the limit around a marker that ends with `note` when it is longer, such as
+    /// where the whole output is stored. The cut never splits a character.
+    #[must_use]
+    pub fn cut_with<'text>(self, text: &'text str, note: &str) -> Cow<'text, str> {
+        if !self.exceeds(text) {
             return Cow::Borrowed(text);
         }
         let head_end = floor_char_boundary(text, self.0 / 2);
@@ -127,7 +149,7 @@ impl OutputLimit {
         let (head, rest) = text.split_at(head_end);
         let (cut, tail) = rest.split_at(tail_start.saturating_sub(head_end));
         Cow::Owned(format!(
-            "{head}\n[krixis: {} of {} bytes cut from this output]\n{tail}",
+            "{head}\n[krixis: {} of {} bytes cut from this output{note}]\n{tail}",
             cut.len(),
             text.len()
         ))
@@ -184,6 +206,20 @@ mod tests {
         let cut = limit.cut(text);
 
         assert_eq!(cut, "é\n[krixis: 6 of 10 bytes cut from this output]\né");
+    }
+
+    #[test]
+    fn a_note_ends_the_marker_of_a_cut_output() {
+        let limit = OutputLimit::new(4);
+
+        let cut = limit.cut_with("abcdefghij", ". Read the rest elsewhere.");
+        let kept = limit.cut_with("abcd", ". Never shown.");
+
+        assert_eq!(
+            cut,
+            "ab\n[krixis: 6 of 10 bytes cut from this output. Read the rest elsewhere.]\nij"
+        );
+        assert_eq!(kept, Cow::Borrowed("abcd"));
     }
 
     #[test]

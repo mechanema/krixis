@@ -10,7 +10,9 @@
 //!   plans/<attempt>.json
 //!   questions/<seq>.json          the question of a `clarify` outcome, <seq> of its decision
 //!   patches/<iteration>.patch
-//!   context/<id>                  working data: the patch of each iteration (#22 adds tool outputs)
+//!   context/patch-<iteration>.patch   the patch of each `Coding` iteration
+//!   context/output-<command>.txt      a tool output above the size threshold (#22)
+//!   logs/<command>-<gate>.log         the whole log of a hard gate that failed (#22)
 //! audit/<run_id>/
 //!   decisions/<seq>-<gate>.json   the decision records
 //!   transitions/<revision>.json   the transition records
@@ -19,7 +21,13 @@
 //! Each key is written once and never overwritten. A run id holds only `[a-z0-9-]`, so every key
 //! is safe in R2. The audit trail has its own prefix: a bucket lock holds `audit/` and not
 //! `runs/` (issue #17).
+//!
+//! `<command>` is the id of the command that ran the tool call or the gate, unique in its run and
+//! kept by a retry: a crash replay writes the same key, and never the key of another call. The id
+//! that the model sees, and that `retrieve_context` reads, is the key relative to `runs/<run_id>/`:
+//! a [`ContextRef`].
 
+use krixis_agent::ContextRef;
 use krixis_core::gate::Gate;
 use krixis_core::id::RunId;
 
@@ -79,6 +87,14 @@ pub fn working_patch(run: &RunId, iteration: u32) -> String {
     format!("runs/{run}/context/patch-{iteration}.patch")
 }
 
+/// `runs/<run_id>/<id>`: a tool output or a hard gate log that the run stored outside the
+/// conversation (issue #22). The key is built from the parsed parts of `reference` and from the run,
+/// never from the text that the model sent.
+#[must_use]
+pub fn context(run: &RunId, reference: &ContextRef) -> String {
+    format!("runs/{run}/{reference}")
+}
+
 /// The name of `gate` in a key, as it serializes.
 const fn gate_name(gate: Gate) -> &'static str {
     match gate {
@@ -91,11 +107,12 @@ const fn gate_name(gate: Gate) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use krixis_core::gate::Gate;
-    use krixis_core::id::RunId;
+    use krixis_agent::ContextRef;
+    use krixis_core::gate::{Gate, HardGate};
+    use krixis_core::id::{CommandId, RunId};
     use similar_asserts::assert_eq;
 
-    use super::{audit, decision, gate_name, intent, patch, transition, working_patch};
+    use super::{audit, context, decision, gate_name, intent, patch, transition, working_patch};
 
     #[test]
     fn keys_follow_the_layout_of_section_8() {
@@ -112,6 +129,20 @@ mod tests {
         assert_eq!(
             working_patch(&run, 2),
             "runs/krixis-abc/context/patch-2.patch"
+        );
+        assert_eq!(
+            context(&run, &ContextRef::Output(CommandId(12))),
+            "runs/krixis-abc/context/output-12.txt"
+        );
+        assert_eq!(
+            context(
+                &run,
+                &ContextRef::GateLog {
+                    command: CommandId(30),
+                    gate: HardGate::Tests
+                }
+            ),
+            "runs/krixis-abc/logs/30-tests.log"
         );
     }
 

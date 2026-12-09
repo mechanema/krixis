@@ -63,8 +63,8 @@ use krixis_core::id::{EventId, RunId};
 use krixis_core::run::{EscalationReason, Event, Phase, Start};
 use krixis_core::units::Timestamp;
 use krixis_orchestrator::{
-    IndexError, IndexRow, Intent, LoopError, Orchestrator, Ports, Report, RunIndex as _, Settings,
-    TRAIL_ALERT,
+    CONTEXT_ALERT, IndexError, IndexRow, Intent, LoopError, Orchestrator, Ports, Report,
+    RunIndex as _, Settings, TRAIL_ALERT,
 };
 use krixis_sandbox_client::container::{self, AGENT_BINARY, ContainerTransport};
 use krixis_sandbox_client::protocol::{
@@ -364,6 +364,27 @@ fn trail_alerts(report: &Report) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// One JSON line per tool output or hard gate log that R2 did not take (issue #22): the alert
+/// [`CONTEXT_ALERT`]. It names the key and the size, never a byte of the content. The model read
+/// the preview, and the run went on.
+fn context_alerts(report: &Report) -> Vec<serde_json::Value> {
+    report
+        .unstored
+        .iter()
+        .map(|unstored| {
+            serde_json::json!({
+                "alert": CONTEXT_ALERT,
+                "message": "a tool output or a hard gate log is not in R2: the model read its \
+                            preview only",
+                "run": report.run_id.as_ref().map(RunId::as_str),
+                "key": unstored.key,
+                "bytes": unstored.bytes,
+                "error": unstored.error,
+            })
+        })
+        .collect()
+}
+
 /// What the answer to a delivery says.
 #[derive(Debug, Serialize)]
 struct Summary {
@@ -381,8 +402,9 @@ fn summary(report: &Report) -> Summary {
 }
 
 /// Logs what a call of the loop did: each state change, the alert [`STUCK_ALERT`] of a run
-/// escalated as stuck, and the alert [`TRAIL_ALERT`] of a record of the audit trail not appended. A row of the run index that a report asks for again is no change, and
-/// logs nothing. The row is written apart, by the object.
+/// escalated as stuck, the alert [`TRAIL_ALERT`] of a record of the audit trail not appended, and
+/// the alert [`CONTEXT_ALERT`] of a tool output not stored. A row of the run index that a report
+/// asks for again is no change, and logs nothing. The row is written apart, by the object.
 fn log(report: &Report) {
     for phase in &report.phase_changes {
         console_log!("the run is now {}", phase.name());
@@ -391,6 +413,9 @@ fn log(report: &Report) {
         console_error!("{alert}");
     }
     for alert in trail_alerts(report) {
+        console_error!("{alert}");
+    }
+    for alert in context_alerts(report) {
         console_error!("{alert}");
     }
     for dropped in &report.dropped {
@@ -548,10 +573,10 @@ mod tests {
     use krixis_core::id::RunId;
     use krixis_core::run::{ActivePhase, EscalationReason, Phase};
     use krixis_core::units::{Cost, Timestamp};
-    use krixis_orchestrator::{IndexError, IndexRow, Report};
+    use krixis_orchestrator::{IndexError, IndexRow, Report, Unstored};
     use similar_asserts::assert_eq;
 
-    use super::{index_failure, stuck_alert, trail_alerts};
+    use super::{context_alerts, index_failure, stuck_alert, trail_alerts};
 
     fn row(phase: Phase, revision: u64) -> IndexRow {
         IndexRow {
@@ -638,5 +663,28 @@ mod tests {
         assert_eq!(alerts[0]["run"], "krixis-a");
         assert!(!alerts[0].to_string().contains('\n'), "one line");
         assert!(trail_alerts(&Report::default()).is_empty());
+    }
+
+    #[test]
+    fn a_tool_output_not_stored_logs_one_alert_line_with_its_key_and_size() {
+        let report = Report {
+            run_id: RunId::new("krixis-a").ok(),
+            unstored: Vec::from([Unstored {
+                key: "runs/krixis-a/context/output-12.txt".to_owned(),
+                bytes: 20_000,
+                error: "cannot write runs/krixis-a/context/output-12.txt: R2 is down".to_owned(),
+            }]),
+            ..Report::default()
+        };
+
+        let alerts = context_alerts(&report);
+
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0]["alert"], "krixis.context.unstored");
+        assert_eq!(alerts[0]["run"], "krixis-a");
+        assert_eq!(alerts[0]["key"], "runs/krixis-a/context/output-12.txt");
+        assert_eq!(alerts[0]["bytes"], 20_000);
+        assert!(!alerts[0].to_string().contains('\n'), "one line");
+        assert!(context_alerts(&Report::default()).is_empty());
     }
 }

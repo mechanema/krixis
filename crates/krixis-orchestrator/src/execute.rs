@@ -10,7 +10,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use krixis_agent::tool::{Outcome as TurnOutcome, Plan, RunCommand};
-use krixis_agent::{CommandStatus, Conversation, ModelClient, ToolInput, ToolOutput, TurnState};
+use krixis_agent::{
+    CommandStatus, Conversation, ModelClient, OutputLimit, ToolInput, ToolOutput, TurnState,
+};
 use krixis_core::decision::{DecisionRecord, Verdict};
 use krixis_core::gate::{
     CriticOutcome, HardGate, HardGateOutcome, PlanOutcome, PolicyVerdict, PrReviewOutcome, Track,
@@ -31,6 +33,7 @@ use krixis_sandbox_agent::protocol::{
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
+use crate::agent_context::range_limit;
 use crate::comments;
 use crate::context::{CommandError, Finding, RunContext, SandboxBaseline};
 use crate::error::LoopError;
@@ -160,7 +163,9 @@ where
         dispatch: &Dispatch,
         snapshot: &Snapshot,
     ) -> Result<Option<Outcome>, LoopError> {
+        // A `retrieve_context` call reads R2, not the sandbox: it never seeds the workspace.
         let needs = matches!(dispatch.command, Command::CallSandbox { .. })
+            && !reads_context(dispatch, snapshot)
             && snapshot
                 .context
                 .as_ref()
@@ -325,6 +330,7 @@ where
                 context,
             },
             error: Some(error),
+            unstored: None,
         }
     }
 
@@ -395,6 +401,7 @@ where
                 context: Some(context),
             },
             error: None,
+            unstored: None,
         }
     }
 
@@ -509,6 +516,7 @@ where
                 context: Some(context),
             },
             error: None,
+            unstored: None,
         }
     }
 
@@ -613,9 +621,22 @@ where
                     return self.failed(dispatch, snapshot, None, message);
                 };
                 match sandbox.exec(&self.exec_request(job, argv, cwd)).await {
-                    Ok(status) => return self.finish_job(dispatch, status, snapshot),
+                    Ok(status) => return self.finish_job(dispatch, status, snapshot).await,
                     Err(error) => Err(error),
                 }
+            }
+            // A read of the context of this run, in R2: its result is never stored again.
+            ToolInput::RetrieveContext(read) => {
+                return match self.retrieve(run.run_id(), &read).await {
+                    Ok(output) => {
+                        let limit = range_limit(self.settings.output_limit);
+                        self.record(dispatch, call, &output, limit, snapshot)
+                    }
+                    Err(error) => {
+                        let message = format!("cannot read the stored context: {error}");
+                        self.failed(dispatch, snapshot, None, message)
+                    }
+                };
             }
             ToolInput::ReadFile(read) => sandbox
                 .read(&ReadRequest {
@@ -623,7 +644,7 @@ where
                     max_bytes: limits.read_max_bytes,
                 })
                 .await
-                .map(|response| read_text(&response)),
+                .map(read_text),
             ToolInput::WriteFile(write) => sandbox
                 .write(&WriteRequest {
                     path: write.path,
@@ -641,7 +662,7 @@ where
                     max_bytes: limits.diff_max_bytes,
                 })
                 .await
-                .map(|patch| String::from_utf8_lossy(&patch).into_owned()),
+                .map(bytes_text),
         };
         let output = match result {
             Ok(text) => ToolOutput::success(text),
@@ -651,15 +672,53 @@ where
                 return self.failed(dispatch, snapshot, None, message);
             }
         };
+        let (output, unstored) = self
+            .keep_or_store(run.run_id(), dispatch.attempt.command, output)
+            .await;
         self.tool_result(dispatch, call, &output, Some(Cost::ZERO), snapshot)
+            .with_unstored(unstored)
     }
 
     /// Records the output of a tool call in its conversation, and feeds `SandboxReplied` back.
+    /// `output` is what the conversation holds: the output itself within the size threshold, or
+    /// its preview once [`Self::keep_or_store`] stored it.
     fn tool_result(
         &self,
         dispatch: &Dispatch,
         call: &ToolCallId,
         output: &ToolOutput,
+        cost: Option<Cost>,
+        snapshot: &Snapshot,
+    ) -> Outcome {
+        self.record_with_cost(
+            dispatch,
+            call,
+            output,
+            self.settings.output_limit,
+            cost,
+            snapshot,
+        )
+    }
+
+    /// Records the result of `retrieve_context`, which costs nothing and is cut at `limit`.
+    fn record(
+        &self,
+        dispatch: &Dispatch,
+        call: &ToolCallId,
+        output: &ToolOutput,
+        limit: OutputLimit,
+        snapshot: &Snapshot,
+    ) -> Outcome {
+        self.record_with_cost(dispatch, call, output, limit, Some(Cost::ZERO), snapshot)
+    }
+
+    /// Records `output`, cut at `limit`, in the conversation that waits for `call`.
+    fn record_with_cost(
+        &self,
+        dispatch: &Dispatch,
+        call: &ToolCallId,
+        output: &ToolOutput,
+        limit: OutputLimit,
         cost: Option<Cost>,
         snapshot: &Snapshot,
     ) -> Outcome {
@@ -673,7 +732,7 @@ where
             let message = format!("no conversation waits for tool call {call}");
             return self.failed(dispatch, snapshot, None, message);
         };
-        if let Err(error) = conversation.record_output(call, output, self.settings.output_limit) {
+        if let Err(error) = conversation.record_output(call, output, limit) {
             return self.failed(dispatch, snapshot, None, error.to_string());
         }
         Outcome::Done {
@@ -687,6 +746,7 @@ where
                 context: None,
             },
             error: None,
+            unstored: None,
         }
     }
 
@@ -712,7 +772,7 @@ where
             .exec(&self.exec_request(job, argv.to_vec(), None))
             .await
         {
-            Ok(status) => self.finish_job(dispatch, status, snapshot),
+            Ok(status) => self.finish_job(dispatch, status, snapshot).await,
             Err(error) => {
                 let message = format!("the {gate:?} hard gate did not start: {error}");
                 self.failed(dispatch, snapshot, None, message)
@@ -770,6 +830,7 @@ where
                 context,
             },
             error: None,
+            unstored: None,
         }
     }
 
@@ -781,7 +842,7 @@ where
             .job(job, self.settings.sandbox.wait_ms)
             .await
         {
-            Ok(status) => self.finish_job(dispatch, status, snapshot),
+            Ok(status) => self.finish_job(dispatch, status, snapshot).await,
             Err(error) if error.is_job_not_found() => {
                 let message = format!(
                     "the sandbox agent does not know job {job}: the container restarted, and the \
@@ -798,7 +859,15 @@ where
 
     /// The outcome of a job: the tool result of a `run_command`, or the outcome of a hard gate.
     /// Every end of a job is a result, never a failed command: a retry would find the same job.
-    fn finish_job(&self, dispatch: &Dispatch, status: JobStatus, snapshot: &Snapshot) -> Outcome {
+    ///
+    /// A long tool output is stored, and the conversation holds its preview. The whole log of a
+    /// gate that fails is stored, and the Coder gets its first errors (issue #22).
+    async fn finish_job(
+        &self,
+        dispatch: &Dispatch,
+        status: JobStatus,
+        snapshot: &Snapshot,
+    ) -> Outcome {
         let JobState::Finished {
             end,
             stdout,
@@ -819,17 +888,26 @@ where
             );
             return self.failed(dispatch, snapshot, None, message);
         }
+        let Some(run_id) = snapshot.run.as_ref().map(krixis_core::run::Run::run_id) else {
+            return self.failed(dispatch, snapshot, None, "the run has no state".to_owned());
+        };
         let cost = Some(self.settings.sandbox.cost(status.elapsed_ms));
+        // The streams move into the text, so that one copy of a long output is held at a time.
         let output = ToolOutput::command(
             &command_status(&end),
-            &output_text(&stdout),
-            &output_text(&stderr),
+            &output_text(stdout),
+            &output_text(stderr),
         );
+        let command = dispatch.attempt.command;
         match &dispatch.command {
             Command::CallSandbox {
                 request: SandboxRequest::Tool { call },
                 ..
-            } => self.tool_result(dispatch, call, &output, cost, snapshot),
+            } => {
+                let (output, unstored) = self.keep_or_store(run_id, command, output).await;
+                self.tool_result(dispatch, call, &output, cost, snapshot)
+                    .with_unstored(unstored)
+            }
             Command::CallSandbox {
                 request: SandboxRequest::HardGate(gate),
                 ..
@@ -840,9 +918,11 @@ where
                     HardGateOutcome::Fail
                 };
                 let mut context = snapshot.context.clone();
+                let mut unstored = None;
                 if let (HardGateOutcome::Fail, Some(context)) = (outcome, &mut context) {
-                    let text = format!("The {gate:?} hard gate failed.\n{}", output.text());
+                    let (text, failed) = self.gate_finding(run_id, command, *gate, output).await;
                     self.add_finding(context, Agent::Coder, &text);
+                    unstored = failed;
                 }
                 Outcome::Done {
                     event: Event::SandboxReplied {
@@ -855,6 +935,7 @@ where
                         context,
                     },
                     error: None,
+                    unstored,
                 }
             }
             _ => self.failed(
@@ -913,6 +994,7 @@ where
                 context: Some(context),
             },
             error: None,
+            unstored: None,
         }
     }
 
@@ -1039,6 +1121,7 @@ where
                     },
                     staged: Staged::default(),
                     error: None,
+                    unstored: None,
                 }
             }
             // The push may have stored the date of its commit: the failure keeps it.
@@ -1165,6 +1248,7 @@ where
                 },
                 staged: Staged::default(),
                 error: None,
+                unstored: None,
             },
             Err(error) => {
                 let message = format!("cannot store {key}: {error}");
@@ -1314,9 +1398,27 @@ fn answers_text(record: &DecisionRecord) -> String {
     serde_json::to_string_pretty(&record.answers).unwrap_or_else(|error| error.to_string())
 }
 
+/// Whether the attempt is a `retrieve_context` call, which reads R2 and not the sandbox.
+fn reads_context(dispatch: &Dispatch, snapshot: &Snapshot) -> bool {
+    let Command::CallSandbox {
+        request: SandboxRequest::Tool { call },
+        ..
+    } = &dispatch.command
+    else {
+        return false;
+    };
+    snapshot
+        .run
+        .as_ref()
+        .and_then(|run| agent_of(run.phase()))
+        .and_then(|agent| snapshot.conversation(agent))
+        .and_then(|conversation| conversation.tool_input(call))
+        .is_some_and(|input| matches!(input, ToolInput::RetrieveContext(_)))
+}
+
 /// What `read_file` returns: the content, and a note when the file is longer.
-fn read_text(response: &ReadResponse) -> String {
-    let text = content_text(&response.content);
+fn read_text(response: ReadResponse) -> String {
+    let text = content_text(response.content);
     if response.truncated {
         format!(
             "{text}\n[krixis: the file has {} bytes, and only the first are shown]",
@@ -1328,8 +1430,8 @@ fn read_text(response: &ReadResponse) -> String {
 }
 
 /// The text of one stream of a job, with a note when the agent cut it.
-fn output_text(output: &Output) -> String {
-    let text = content_text(&output.content);
+fn output_text(output: Output) -> String {
+    let text = content_text(output.content);
     if output.truncated {
         format!(
             "{text}\n[krixis: the stream has {} bytes, and only the first are kept]",
@@ -1340,12 +1442,21 @@ fn output_text(output: &Output) -> String {
     }
 }
 
-/// Bytes of the sandbox as text: invalid UTF-8 is replaced.
-fn content_text(content: &Content) -> String {
-    match content.to_bytes() {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(error) => format!("[krixis: the output does not decode: {error}]"),
+/// Bytes of the sandbox as text: invalid UTF-8 is replaced. Text moves out with no copy.
+fn content_text(content: Content) -> String {
+    match content {
+        Content::Utf8(text) => text,
+        Content::Base64(_) => match content.to_bytes() {
+            Ok(bytes) => bytes_text(bytes),
+            Err(error) => format!("[krixis: the output does not decode: {error}]"),
+        },
     }
+}
+
+/// Bytes as text, with no copy when they are valid UTF-8: invalid UTF-8 is replaced.
+fn bytes_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 /// How a job ended, as `krixis-agent` reads it.

@@ -126,6 +126,8 @@ The output directory holds:
     plans/<attempt>.json
     questions/<seq>.json         only when triage returns clarify
     context/patch-<iteration>.patch
+    context/output-<command>.txt a tool output above output_limit: the conversation holds its preview
+    logs/<command>-<gate>.log    the whole log of a hard gate that fails
   audit/<run_id>/                the audit trail, in the R2 layout of the specification: one hash chain
     decisions/<seq>-<gate>.json  the decision records
     transitions/<revision>.json  one transition record per state change

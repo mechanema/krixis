@@ -32,7 +32,7 @@ use crate::intent::{Intent, IntentIssue, IntentRepository};
 use crate::orchestrator::{Orchestrator, Ports, Report};
 use crate::ports::{
     ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, KillSwitchSource, Sandbox,
-    SandboxError, Stored, SwitchError, WorkspaceOrigin,
+    SandboxError, Stored, StoredRange, SwitchError, WorkspaceOrigin,
 };
 use crate::settings::{GitHubWriteSettings, HardGateCommands, Rubrics, SandboxSettings, Settings};
 use crate::store::{Commit, MemoryStore, RunStore, Snapshot, StoreError};
@@ -124,6 +124,12 @@ impl RunStore for FlakyStore {
 #[derive(Debug, Default)]
 pub(crate) struct TestArtifacts {
     pub(crate) objects: RefCell<BTreeMap<String, Vec<u8>>>,
+    /// Every write fails for a key that starts with one of these, the way R2 can be down.
+    pub(crate) refused: RefCell<Vec<String>>,
+    /// Every write, in order, with what it found: `created <key>` or `existing <key>`.
+    pub(crate) writes: RefCell<Vec<String>>,
+    /// Every ranged read, in order: `<key> <offset> <length>`.
+    pub(crate) ranges: RefCell<Vec<String>>,
 }
 
 impl TestArtifacts {
@@ -147,16 +153,51 @@ impl TestArtifacts {
 
 impl ArtifactStore for TestArtifacts {
     async fn put(&self, key: &str, body: Vec<u8>) -> Result<Stored, ArtifactError> {
+        if self
+            .refused
+            .borrow()
+            .iter()
+            .any(|prefix| key.starts_with(prefix.as_str()))
+        {
+            return Err(ArtifactError(format!("cannot write {key}: R2 is down")));
+        }
         let mut objects = self.objects.borrow_mut();
         if objects.contains_key(key) {
+            self.writes.borrow_mut().push(format!("existing {key}"));
             return Ok(Stored::Existing);
         }
         objects.insert(key.to_owned(), body);
+        self.writes.borrow_mut().push(format!("created {key}"));
         Ok(Stored::Created)
     }
 
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ArtifactError> {
         Ok(self.objects.borrow().get(key).cloned())
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<StoredRange>, ArtifactError> {
+        self.ranges
+            .borrow_mut()
+            .push(format!("{key} {offset} {length}"));
+        let objects = self.objects.borrow();
+        let Some(body) = objects.get(key) else {
+            return Ok(None);
+        };
+        let size = body.len();
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(size);
+        let end = start
+            .saturating_add(usize::try_from(length).unwrap_or(usize::MAX))
+            .min(size);
+        Ok(Some(StoredRange {
+            offset: u64::try_from(start).expect("a short body"),
+            bytes: body[start..end].to_vec(),
+            size: u64::try_from(size).expect("a short body"),
+        }))
     }
 }
 
@@ -172,6 +213,8 @@ pub(crate) struct TestSandbox {
     jobs: RefCell<BTreeMap<JobId, JobStatus>>,
     /// The programs whose commands exit 1.
     pub(crate) failing: RefCell<Vec<String>>,
+    /// The standard output of the commands of a program, instead of `ran <argv>`.
+    pub(crate) stdout: RefCell<BTreeMap<String, String>>,
     /// Whether a new job still runs when `exec` returns: the next poll finds it finished.
     pub(crate) long_jobs: Cell<bool>,
     /// The patches that the secret scan read, in order.
@@ -207,11 +250,16 @@ impl TestSandbox {
             .argv
             .first()
             .is_some_and(|program| self.failing.borrow().contains(program));
+        let stdout = request
+            .argv
+            .first()
+            .and_then(|program| self.stdout.borrow().get(program).cloned())
+            .unwrap_or_else(|| format!("ran {}", request.argv.join(" ")));
         JobState::Finished {
             end: JobEnd::Exited {
                 code: i32::from(failing),
             },
-            stdout: output(&format!("ran {}", request.argv.join(" "))),
+            stdout: output(&stdout),
             stderr: output(""),
         }
     }
@@ -809,6 +857,7 @@ pub(crate) fn settings() -> Settings {
         decider_estimate: Cost(10),
         prompt_margin_bytes: 10_000,
         output_limit: OutputLimit::new(4_096),
+        preview_limit: OutputLimit::new(1_024),
         context_limit: OutputLimit::new(4_096),
         sandbox: SandboxSettings {
             timeout_ms: 60_000,
