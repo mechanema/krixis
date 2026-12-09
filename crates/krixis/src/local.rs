@@ -11,7 +11,7 @@
 //! | --------------- | -------------------------- | ------------------------------------------------------ |
 //! | Run storage     | SQLite of the object       | [`FileStore`]: `<out>/state/<run_id>.json`             |
 //! | Artifacts       | R2                         | [`DirArtifacts`]: `<out>/runs/<run_id>/...`            |
-//! | Run index       | D1 (not built yet)         | [`RunIndex`]: `<out>/index/<run_id>.json`              |
+//! | Run index       | D1                         | [`FileIndex`]: `<out>/index/<run_id>.json`             |
 //! | Model           | AI Gateway                 | [`ReplayClient`]: recorded Anthropic Messages replies  |
 //! | Decider         | A Decision Model provider  | [`MockDecider`]                                        |
 //! | Sandbox         | The Container of the run   | [`HostSandbox`]: the agent in process, no isolation    |
@@ -62,7 +62,7 @@ pub use artifacts::DirArtifacts;
 pub use clock::SystemClock;
 pub use config::{Inputs, LocalConfig};
 pub use error::LocalError;
-pub use index::{IndexRow, RunIndex};
+pub use index::FileIndex;
 pub use run::{MOCK_CONFIDENCE, Outcome, OutputDir, Stop, run_local};
 pub use sandbox::{HostSandbox, agent_config};
 pub use seed::{SeedError, copy_repository};

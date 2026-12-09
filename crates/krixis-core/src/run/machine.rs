@@ -92,9 +92,19 @@ struct Step<'input> {
 
 impl Step<'_> {
     fn finish(mut self, previous: Option<Phase>) -> Transition {
-        if previous != Some(self.run.phase) {
+        let changed = previous != Some(self.run.phase);
+        if changed {
+            self.run.revision = self.run.revision.saturating_add(1);
+            self.run.changed_at = self.input.now;
+        }
+        // The detector reads a run as quiet from its row of the run index. A row that a failed
+        // write left behind is written again, at the same revision: the index takes it only if
+        // its stored row is older (issue #74).
+        if changed || matches!(self.input.event, Event::StuckReported) {
             self.commands.push(Command::UpdateRunIndex {
                 phase: self.run.phase,
+                revision: self.run.revision,
+                changed_at: self.run.changed_at,
             });
         }
         Transition {

@@ -57,6 +57,8 @@ fn intent_received_creates_the_run_in_triage() {
             },
             Command::UpdateRunIndex {
                 phase: Phase::Active(ActivePhase::Triage),
+                revision: 1,
+                changed_at: harness.now,
             },
         ]
     );
@@ -1545,6 +1547,16 @@ fn a_terminal_run_holds_its_sent_notice_and_stays_terminal() {
 
 // Active, AwaitingHuman, Suspended --> Escalated: stuck (issue #16)
 
+/// The row of the run index of the current state of `harness`, which a report writes again.
+fn same_row(harness: &Harness) -> Vec<Command> {
+    let run = harness.run();
+    vec![Command::UpdateRunIndex {
+        phase: run.phase(),
+        revision: run.revision(),
+        changed_at: run.changed_at(),
+    }]
+}
+
 #[test]
 fn a_report_escalates_a_run_only_once_its_earliest_timer_is_overdue_by_30_minutes() {
     let mut harness = Harness::at(ActivePhase::Coding);
@@ -1553,11 +1565,11 @@ fn a_report_escalates_a_run_only_once_its_earliest_timer_is_overdue_by_30_minute
         .earliest_timer()
         .expect("an active run counts its time");
 
-    assert_eq!(harness.send(Event::StuckReported), Ok(vec![]));
+    assert_eq!(harness.send(Event::StuckReported), Ok(same_row(&harness)));
     harness.now = due.saturating_add(Run::STUCK_AFTER);
     assert_eq!(
         harness.send(Event::StuckReported),
-        Ok(vec![]),
+        Ok(same_row(&harness)),
         "30 minutes late is not stuck yet"
     );
     assert_eq!(harness.phase(), Phase::Active(ActivePhase::Coding));
@@ -1623,7 +1635,7 @@ fn a_long_wait_past_the_duration_limit_is_not_stuck() {
     }
     assert_eq!(harness.run().timer(Timer::Duration), None);
 
-    assert_eq!(harness.send(Event::StuckReported), Ok(vec![]));
+    assert_eq!(harness.send(Event::StuckReported), Ok(same_row(&harness)));
     assert!(
         matches!(harness.phase(), Phase::Suspended(_)),
         "{:?}",
@@ -1639,19 +1651,28 @@ fn a_long_wait_past_the_duration_limit_is_not_stuck() {
             .saturating_add(DurationMs(1)),
     );
 
-    assert_eq!(harness.send(Event::StuckReported), Ok(vec![]));
+    assert_eq!(harness.send(Event::StuckReported), Ok(same_row(&harness)));
     assert_eq!(harness.phase(), Phase::AwaitingHuman);
 }
 
 #[test]
-fn a_terminal_run_ignores_a_report() {
+fn a_terminal_run_ignores_a_report_but_writes_its_row_again() {
     let mut harness = Harness::at(ActivePhase::Triage);
     harness.decide(triage(TriageOutcome::Escalate));
+    let escalated_at = harness.now;
+    let run = harness.run().clone();
     harness.advance(DurationMs::from_days(30));
 
-    assert_eq!(harness.send(Event::StuckReported), Ok(vec![]));
+    let commands = harness.send(Event::StuckReported);
+
     assert_eq!(
-        harness.phase(),
-        escalated(EscalationReason::Gate(Gate::Triage))
+        commands,
+        Ok(vec![Command::UpdateRunIndex {
+            phase: escalated(EscalationReason::Gate(Gate::Triage)),
+            revision: run.revision(),
+            changed_at: escalated_at,
+        }]),
+        "a row that a failed write left behind catches up, with the time the run entered its state"
     );
+    assert_eq!(harness.run(), &run, "a terminal state is final");
 }

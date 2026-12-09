@@ -63,7 +63,7 @@ specification describes it.
 | ----------- | ---------------------------------- | ------------------------------------------------------------------- |
 | Run storage | SQLite storage of the run's object | One JSON file, `<out>/state/<run_id>.json`, replaced on each commit |
 | Artifacts   | R2                                 | Files under `<out>/`, in the R2 layout, each written once           |
-| Run index   | D1                                 | One JSON file per run, `<out>/index/<run_id>.json`                  |
+| Run index   | D1                                 | One JSON file per run, `<out>/index/<run_id>.json`: the row of D1   |
 | Model       | AI Gateway, Anthropic Messages API | The recorded responses of `--responses`, in order                   |
 | Decider     | A Decision Model provider          | The mock decider: every answer meets its question, at 0.95          |
 | Sandbox     | The Container of the run           | `krixis-sandbox-agent` in the `krixis` process: no isolation        |
@@ -128,7 +128,7 @@ The output directory holds:
     questions/<seq>.json         only when triage returns clarify
     context/patch-<iteration>.patch
   state/<run_id>.json            the run storage: state, context, conversations, outbox, schedule, applied events
-  index/<run_id>.json            the run index: the state of the run, and when it entered it
+  index/<run_id>.json            the run index: the row of D1, the state of the run and when it entered it
 ```
 
 - **Standard output**: what the run did, as below. A run that ends before a patch prints `run <run_id> ended in <state>

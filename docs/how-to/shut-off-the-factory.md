@@ -138,8 +138,8 @@ counts as on, so nothing runs. Fix the binding, then redeliver the deliveries yo
 
 **Problem**: A run stays `Suspended` after the switch is off.
 **Solution**: Wait for its next check, `kill_switch_interval` after it was suspended. If its alarm was lost, post any
-event to the run: each event sets the alarm again. The stuck-run detector will do it on its own once the D1 run index
-exists (issue [#16]).
+event to the run: each event sets the alarm again. The stuck-run detector also does it on its own: it reports each run
+whose state has not changed for 30 minutes, every 15 minutes, and the report sets the alarm again (issue [#16]).
 
 ## Related
 
