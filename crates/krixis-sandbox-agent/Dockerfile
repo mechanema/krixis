@@ -5,14 +5,17 @@
 # secret scan, and tini as process 1, so that SIGTERM reaches the agent and orphaned processes are
 # reaped.
 #
-# The build context is the root of the repository, as crates/krixis-worker/wrangler.jsonc sets it.
-# Cloudflare Containers run linux/amd64 images:
+# The build context is the root of the repository, as crates/krixis-worker/wrangler.jsonc sets it,
+# and its ignore file is the .dockerignore at the root. Cloudflare Containers run linux/amd64
+# images:
 #
 #   docker build --platform linux/amd64 -f crates/krixis-sandbox-agent/Dockerfile .
 #
-# The image holds no credential. The ENTRYPOINT must match AGENT_ENTRYPOINT in
-# crates/krixis-sandbox-client/src/container.rs: a test checks it. COPY --chown and --chmod need
-# BuildKit, the default builder of Docker since version 23.
+# The image holds no credential. The CMD must match AGENT_ENTRYPOINT in
+# crates/krixis-sandbox-client/src/container.rs: a test checks it. The image has no ENTRYPOINT:
+# under wrangler dev, the runtime gives the entrypoint of the start options to Docker as the
+# command of the container, after the ENTRYPOINT of the image, which then ran twice (issue #52).
+# COPY --chown and --chmod need BuildKit, the default builder of Docker since version 23.
 
 FROM docker.io/library/rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS build
 
@@ -58,4 +61,4 @@ ENV HOME=/home/sandbox
 # wrangler dev reaches only the ports that the image exposes.
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/krixis-sandbox-agent", "--listen", "0.0.0.0:8080", "--workspace", "/workspace", "--state-dir", "/var/lib/krixis-sandbox"]
+CMD ["/usr/bin/tini", "--", "/usr/local/bin/krixis-sandbox-agent", "--listen", "0.0.0.0:8080", "--workspace", "/workspace", "--state-dir", "/var/lib/krixis-sandbox"]

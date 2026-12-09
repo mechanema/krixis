@@ -14,6 +14,8 @@
 //! - [`diff`] computes the binary-safe patch of the workspace from a baseline.
 //! - [`seed`] extracts the tarball of the target commit, which the control plane streams, into the
 //!   empty workspace.
+//! - [`probe`] holds the network probes of the binary, which check that the container has no
+//!   direct egress.
 //! - [`scan`] runs the secret scanner of the `SecretScan` hard gate on the lines that a patch adds,
 //!   which [`added`] reads. Its argv and its configuration are fixed in the agent and the image.
 //!
@@ -35,6 +37,8 @@ pub mod cli;
 pub mod diff;
 #[cfg(feature = "server")]
 pub mod jobs;
+#[cfg(feature = "server")]
+pub mod probe;
 #[cfg(feature = "server")]
 pub mod scan;
 #[cfg(feature = "server")]

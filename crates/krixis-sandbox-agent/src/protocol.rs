@@ -70,6 +70,14 @@ pub const JSON_CONTENT_TYPE: &str = "application/json";
 /// The query parameter of [`job_path`] that sets how long the request waits for the job to end.
 pub const WAIT_MS: &str = "wait_ms";
 
+/// The exit code of a network probe of the agent binary, `probe-tcp` or `probe-http`, when its
+/// address answered. The run's Durable Object runs the probes as jobs, through [`EXEC`].
+pub const PROBE_REACHED: u8 = 0;
+/// The exit code of a network probe when its address did not answer: no connection, or, for
+/// `probe-http`, no byte back. Any other exit code is not a probe result, such as `2` for a
+/// command line that does not parse.
+pub const PROBE_UNREACHED: u8 = 1;
+
 /// The path of one job: `GET` returns its status, `DELETE` kills it and forgets it.
 pub fn job_path(job_id: &JobId) -> String {
     format!("{JOBS}/{job_id}")

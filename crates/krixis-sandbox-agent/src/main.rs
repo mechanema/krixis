@@ -4,7 +4,6 @@
 //! The `krixis-sandbox-agent` binary: the HTTP server of the sandbox Container.
 
 use std::io::{self, Write as _};
-use std::net::TcpStream;
 use std::process::ExitCode;
 
 use krixis_sandbox_agent::cli::{self, Invocation};
@@ -35,17 +34,14 @@ fn main() -> ExitCode {
             ));
             ExitCode::SUCCESS
         }
-        Invocation::ProbeTcp { address, timeout } => {
-            match TcpStream::connect_timeout(&address, timeout) {
-                Ok(_stream) => {
-                    print(&format!("connected to {address}\n"));
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    print(&format!("cannot connect to {address}: {err}\n"));
-                    ExitCode::FAILURE
-                }
-            }
+        Invocation::Probe {
+            probe,
+            address,
+            timeout,
+        } => {
+            let report = probe.run(address, timeout);
+            print(&format!("{report}\n"));
+            ExitCode::from(report.exit_code())
         }
         Invocation::Serve(config) => {
             let runtime = match tokio::runtime::Builder::new_multi_thread()

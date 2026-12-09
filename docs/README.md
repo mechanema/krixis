@@ -39,6 +39,8 @@ Task-oriented guides for specific goals.
   checklist of the `krixis-ingress` Worker, its role lookup App, its webhook and the queue that starts each run
 - [Shut off the factory](how-to/shut-off-the-factory.md): turn the global kill switch on, wait until every run is
   suspended, cut the credentials of the factory, and turn it back on
+- [Check the sandbox Container under wrangler dev](how-to/check-the-sandbox-container.md): start the sandbox in a
+  local Docker engine, run the smoke probes through the agent, and see that a request to the internet gets no answer
 
 ## Reference
 

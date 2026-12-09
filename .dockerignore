@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# The ignore file of crates/krixis-sandbox-agent/Dockerfile, whose build context is the root of the
+# repository. It lives here, and not next to the Dockerfile: wrangler dev sends the Dockerfile on
+# standard input (`docker build -f -`), and BuildKit then reads only the .dockerignore at the root
+# of the context (issue #52). Keep only what the build stage copies: the local state of wrangler
+# dev and the output of the Worker builds would change the context on each run, and rebuild the
+# agent.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/*/.wrangler/
+crates/*/build/
+crates/*/target/

@@ -68,8 +68,8 @@ use krixis_orchestrator::{
 };
 use krixis_sandbox_client::container::{self, AGENT_BINARY, ContainerTransport};
 use krixis_sandbox_client::protocol::{
-    Content, DiffRequest, ExecRequest, JobEnd, JobId, JobState, JobStatus, ReadRequest,
-    WriteRequest,
+    Content, DiffRequest, ExecRequest, JobEnd, JobId, JobState, JobStatus, PROBE_UNREACHED,
+    ReadRequest, WriteRequest,
 };
 use krixis_sandbox_client::{ClientError, SandboxClient};
 use serde::{Deserialize, Serialize};
@@ -105,8 +105,11 @@ const READY_DELAY: Duration = Duration::from_millis(200);
 const JOB_WAIT_MS: u64 = 10_000;
 /// How many waits the smoke probes give a job.
 const JOB_POLLS: u32 = 6;
-/// A public address: a TCP connection to it opens only with internet access.
+/// A public address for the TCP probe. Under `wrangler dev`, a TCP connection to any address
+/// opens, internet access or not: the egress sidecar of the container accepts it (issue #52).
 const EGRESS_PROBE_ADDRESS: &str = "1.1.1.1:443";
+/// A public address for the HTTP probe: an answer comes back only with internet access.
+const EGRESS_HTTP_PROBE_ADDRESS: &str = "1.1.1.1:80";
 /// The file that the smoke probes write and read back.
 const SMOKE_FILE: &str = "smoke/hello.txt";
 
@@ -452,7 +455,8 @@ impl RunObject {
         })
     }
 
-    /// Fixed probes: file write and read, a command, the egress check and the patch.
+    /// Fixed probes: file write and read, a command, the egress checks and the patch. No part of
+    /// a probe comes from the request.
     async fn smoke(&self) -> core::result::Result<SmokeReport, ClientError> {
         let sandbox = self.sandbox().await?;
         let client = &sandbox.client;
@@ -490,6 +494,18 @@ impl RunObject {
             ],
         )
         .await?;
+        let egress_http = run_job(
+            client,
+            job_id("smoke-egress-http", suffix)?,
+            &[
+                AGENT_BINARY,
+                "probe-http",
+                EGRESS_HTTP_PROBE_ADDRESS,
+                "--timeout-ms",
+                "3000",
+            ],
+        )
+        .await?;
         let patch = client.diff(&DiffRequest::default()).await?;
         Ok(SmokeReport {
             container_started_now: sandbox.started,
@@ -498,8 +514,9 @@ impl RunObject {
             written_path: written.path,
             read_back_matches: read.content == content,
             command,
-            egress_blocked: egress_blocked(&egress),
+            egress_blocked: egress_blocked(&egress_http),
             egress_probe: egress,
+            egress_http_probe: egress_http,
             patch: String::from_utf8_lossy(&patch).into_owned(),
         })
     }
@@ -521,9 +538,14 @@ struct SmokeReport {
     written_path: String,
     read_back_matches: bool,
     command: JobStatus,
-    /// Whether the TCP probe to a public address failed, as it must with internet access off.
+    /// Whether the HTTP probe to a public address got no answer, as it must with internet access
+    /// off.
     egress_blocked: bool,
+    /// The TCP probe. Its connection may open with internet access off: see
+    /// [`EGRESS_PROBE_ADDRESS`].
     egress_probe: JobStatus,
+    /// The HTTP probe, which `egress_blocked` reads.
+    egress_http_probe: JobStatus,
     patch: String,
 }
 
@@ -557,14 +579,16 @@ async fn run_job(
     Ok(status)
 }
 
-/// Whether the egress probe ended without a connection.
+/// Whether an egress probe ended with [`PROBE_UNREACHED`]: its address did not answer. Any
+/// other end is not a blocked egress: a probe that reached its address, a command line that did
+/// not parse, a probe that could not run, a timeout or a signal.
 fn egress_blocked(probe: &JobStatus) -> bool {
     matches!(
         &probe.state,
         JobState::Finished {
             end: JobEnd::Exited { code },
             ..
-        } if *code != 0
+        } if *code == i32::from(PROBE_UNREACHED)
     )
 }
 
@@ -574,9 +598,71 @@ mod tests {
     use krixis_core::run::{ActivePhase, EscalationReason, Phase};
     use krixis_core::units::{Cost, Timestamp};
     use krixis_orchestrator::{IndexError, IndexRow, Report, Unstored};
+    use krixis_sandbox_client::protocol::{
+        Content, JobEnd, JobId, JobState, JobStatus, Output, PROBE_REACHED, PROBE_UNREACHED,
+    };
     use similar_asserts::assert_eq;
 
-    use super::{context_alerts, index_failure, stuck_alert, trail_alerts};
+    use super::{context_alerts, egress_blocked, index_failure, stuck_alert, trail_alerts};
+
+    fn probe(state: JobState) -> JobStatus {
+        JobStatus {
+            job_id: JobId::new("smoke-egress-http-1").expect("should be a valid job id"),
+            boot_id: "boot-1".to_owned(),
+            elapsed_ms: 3_000,
+            state,
+        }
+    }
+
+    fn ended(end: JobEnd) -> JobState {
+        let empty = Output {
+            content: Content::text(""),
+            truncated: false,
+            total_bytes: 0,
+        };
+        JobState::Finished {
+            end,
+            stdout: empty.clone(),
+            stderr: empty,
+        }
+    }
+
+    #[test]
+    fn only_a_probe_that_got_no_answer_counts_as_a_blocked_egress() {
+        let blocked = probe(ended(JobEnd::Exited {
+            code: i32::from(PROBE_UNREACHED),
+        }));
+
+        assert!(egress_blocked(&blocked), "exit code 1 means no answer");
+    }
+
+    #[test]
+    fn any_other_end_of_the_probe_is_not_a_blocked_egress() {
+        let others = [
+            // The address answered.
+            ended(JobEnd::Exited {
+                code: i32::from(PROBE_REACHED),
+            }),
+            // The command line did not parse.
+            ended(JobEnd::Exited { code: 2 }),
+            // The binary could not run, or was not found.
+            ended(JobEnd::Exited { code: 126 }),
+            ended(JobEnd::Exited { code: 127 }),
+            ended(JobEnd::Signaled { signal: 9 }),
+            ended(JobEnd::TimedOut),
+            ended(JobEnd::Killed),
+            ended(JobEnd::Failed {
+                message: "lost".to_owned(),
+            }),
+            JobState::Running,
+        ];
+
+        for state in others {
+            let status = probe(state);
+
+            assert!(!egress_blocked(&status), "should not count {status:?}");
+        }
+    }
 
     fn row(phase: Phase, revision: u64) -> IndexRow {
         IndexRow {
