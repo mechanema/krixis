@@ -7,12 +7,14 @@
 //! krixis-sandbox-agent [--listen ADDR] [--workspace DIR] [--state-dir DIR]
 //!                      [--gitleaks PATH] [--gitleaks-config PATH]
 //! krixis-sandbox-agent probe-tcp ADDR [--timeout-ms N]
+//! krixis-sandbox-agent probe-http ADDR [--timeout-ms N]
 //! krixis-sandbox-agent --help | --version
 //! ```
 //!
-//! `probe-tcp` exits with 0 when a TCP connection to `ADDR` opens, and with 1 otherwise. A run's
-//! Durable Object uses it to check that a container started with `enable_internet(false)` has no
-//! direct egress.
+//! `probe-tcp` exits with 0 when a TCP connection to `ADDR` opens, and with 1 otherwise.
+//! `probe-http` sends a fixed HTTP request to `ADDR`, and exits with 0 when a byte comes back, and
+//! with 1 otherwise. A run's Durable Object uses them to check that a container started with
+//! `enable_internet(false)` has no direct egress ([`crate::probe`]).
 //!
 //! `--gitleaks` and `--gitleaks-config` name the secret scanner and its configuration. The image
 //! of the sandbox sets them, through the defaults: each must belong to root, with its directory,
@@ -22,6 +24,7 @@ use core::time::Duration;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use crate::probe::Probe;
 use crate::server::AgentConfig;
 
 /// The usage text of `--help`.
@@ -30,6 +33,7 @@ Usage:
   krixis-sandbox-agent [--listen ADDR] [--workspace DIR] [--state-dir DIR]
                        [--gitleaks PATH] [--gitleaks-config PATH]
   krixis-sandbox-agent probe-tcp ADDR [--timeout-ms N]
+  krixis-sandbox-agent probe-http ADDR [--timeout-ms N]
   krixis-sandbox-agent --help | --version
 
 Options:
@@ -39,7 +43,7 @@ Options:
   --gitleaks PATH    Secret scanner, owned by root [default: /usr/local/bin/gitleaks]
   --gitleaks-config PATH
                      Its configuration, owned by root [default: /etc/krixis/gitleaks.toml]
-  --timeout-ms N     Timeout of probe-tcp, in milliseconds [default: 3000]
+  --timeout-ms N     Timeout of a probe, in milliseconds [default: 3000]
 ";
 
 /// What the binary was asked to do.
@@ -47,11 +51,13 @@ Options:
 pub enum Invocation {
     /// Serve the agent. Boxed: the settings are much larger than the other variants.
     Serve(Box<AgentConfig>),
-    /// Try to open a TCP connection.
-    ProbeTcp {
+    /// Run a network probe.
+    Probe {
+        /// The probe: `probe-tcp` or `probe-http`.
+        probe: Probe,
         /// The address to connect to.
         address: SocketAddr,
-        /// How long to try.
+        /// How long to wait for the connection, then for each write and read.
         timeout: Duration,
     },
     /// Print the usage.
@@ -87,9 +93,14 @@ pub enum CliError {
 /// parse.
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, CliError> {
     let mut args = args.into_iter().peekable();
-    if args.peek().map(String::as_str) == Some("probe-tcp") {
+    let probe = match args.peek().map(String::as_str) {
+        Some(PROBE_TCP) => Some(Probe::Tcp),
+        Some(PROBE_HTTP) => Some(Probe::Http),
+        _ => None,
+    };
+    if let Some(probe) = probe {
         args.next();
-        return parse_probe(args);
+        return parse_probe(probe, args);
     }
     let mut config = Box::<AgentConfig>::default();
     while let Some(arg) = args.next() {
@@ -111,7 +122,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, CliEr
     Ok(Invocation::Serve(config))
 }
 
-fn parse_probe(args: impl Iterator<Item = String>) -> Result<Invocation, CliError> {
+/// The subcommand of [`Probe::Tcp`].
+const PROBE_TCP: &str = "probe-tcp";
+/// The subcommand of [`Probe::Http`].
+const PROBE_HTTP: &str = "probe-http";
+
+fn parse_probe(probe: Probe, args: impl Iterator<Item = String>) -> Result<Invocation, CliError> {
     let mut address = None;
     let mut timeout = Duration::from_secs(3);
     let mut args = args.into_iter();
@@ -124,8 +140,16 @@ fn parse_probe(args: impl Iterator<Item = String>) -> Result<Invocation, CliErro
             _ => return Err(CliError::Unexpected(arg)),
         }
     }
-    let address = address.ok_or_else(|| CliError::MissingValue("probe-tcp".to_owned()))?;
-    Ok(Invocation::ProbeTcp { address, timeout })
+    let name = match probe {
+        Probe::Tcp => PROBE_TCP,
+        Probe::Http => PROBE_HTTP,
+    };
+    let address = address.ok_or_else(|| CliError::MissingValue(name.to_owned()))?;
+    Ok(Invocation::Probe {
+        probe,
+        address,
+        timeout,
+    })
 }
 
 fn value(option: &str, value: Option<String>) -> Result<String, CliError> {
@@ -149,6 +173,7 @@ mod tests {
     use similar_asserts::assert_eq;
 
     use super::{CliError, Invocation, parse};
+    use crate::probe::Probe;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
@@ -201,9 +226,24 @@ mod tests {
 
         assert_eq!(
             invocation,
-            Invocation::ProbeTcp {
+            Invocation::Probe {
+                probe: Probe::Tcp,
                 address: SocketAddr::from(([1, 1, 1, 1], 443)),
                 timeout: Duration::from_millis(500),
+            }
+        );
+    }
+
+    #[test]
+    fn probe_http_takes_an_address_and_a_default_timeout() {
+        let invocation = parse(args(&["probe-http", "1.1.1.1:80"])).expect("should parse");
+
+        assert_eq!(
+            invocation,
+            Invocation::Probe {
+                probe: Probe::Http,
+                address: SocketAddr::from(([1, 1, 1, 1], 80)),
+                timeout: Duration::from_secs(3),
             }
         );
     }
@@ -228,6 +268,17 @@ mod tests {
         assert_eq!(
             parse(args(&["probe-tcp"])),
             Err(CliError::MissingValue("probe-tcp".to_owned()))
+        );
+        assert_eq!(
+            parse(args(&["probe-http"])),
+            Err(CliError::MissingValue("probe-http".to_owned()))
+        );
+        assert!(
+            matches!(
+                parse(args(&["probe-http", "example.com:80"])),
+                Err(CliError::InvalidValue { .. })
+            ),
+            "a probe should take an IP address, never a host name to resolve"
         );
     }
 }

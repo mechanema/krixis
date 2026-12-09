@@ -222,6 +222,7 @@ Proposed in [#6] and built in [#49]. Credentials decided by [ADR-0002].
 - `krixis-sandbox-client` reaches the agent through `get_tcp_port`, from the run's Durable Object.
 - The agent resolves real paths, symlinks included, before any read or write. It refuses paths outside the workspace.
 - Containers start with `enable_internet(false)`. How a build fetches its dependencies is open ([#51], [ADR-0002]).
+  Under `wrangler dev`, a request from the container to the internet gets no answer ([Containers](#containers), [#52]).
 - A long command cannot be one blocking call, because each step must fit in one alarm. The agent runs each command as a
   job: the Durable Object starts it, then polls its status. Each status carries the agent's boot id, so a restarted
   container shows ([#49]).
@@ -2100,6 +2101,11 @@ Decided by [ADR-0001] and [ADR-0002].
   waiting on I/O does not count as CPU time.
 - In-memory state is lost on eviction, on a crash and on a code update.
 - So each agent step fits in one alarm, and long sandbox commands run outside the handler.
+- Under `wrangler dev`, the container of an object was removed about 10 seconds after the last response of the object,
+  with no alarm set. A request within these 10 seconds reused it, with the same boot id. The next request after them
+  started a new container, with a new boot id and an empty workspace ([#52]). A local run whose alarms are further
+  apart may lose its workspace between them, and the boot id would show it: this was not checked with an alarm set.
+  How long a deployed container outlives its last request was not checked either.
 
 ### Containers
 
@@ -2108,6 +2114,32 @@ Decided by [ADR-0002]. Proposed in [#6].
 - The `workers-rs` `Container` has no `exec`. `krixis-sandbox-agent` provides it over HTTP.
 - A container started with `enable_internet(false)` can only send the HTTP and HTTPS requests that an outbound
   intercept handles. `workers-rs` has no intercept API, and the Rust path to one is not confirmed ([ADR-0002]).
+- The image has no `ENTRYPOINT`: its `CMD` is the entrypoint of the start options. Under `wrangler dev`, the runtime
+  gives that entrypoint to Docker as the command of the container, after the `ENTRYPOINT` of the image, so an image
+  with one ran it twice, and the agent exited ([#52]). How a deployed container reads the entrypoint was not checked:
+  Cloudflare documents it only as the "command and arguments to run in the container" ([Containers: start options]).
+
+**Under `wrangler dev`.** Checked in [#52], on 2026-12-09, with wrangler 4.170.0 and Docker 29.5.2 on an arm64 host.
+The steps are in [how-to: sandbox container].
+
+- `wrangler dev` builds the image with `docker build --platform linux/amd64`, and sends the Dockerfile on standard
+  input. BuildKit then reads only the `.dockerignore` at the root of the build context. On an arm64 host, the image
+  builds and runs under emulation.
+- The sandbox container has no network namespace of its own. It shares the one of an egress sidecar,
+  `cloudflare/proxy-everything`, which `wrangler dev` starts with it ([Containers: outbound traffic]).
+- In that namespace, a TCP connection to any address opens: the sidecar accepts it. The smoke probe connected to
+  `1.1.1.1:443`, so a TCP connection proves nothing about egress there.
+- An HTTP request to `1.1.1.1:80` over such a connection got no answer: the connection closed without a byte back. A
+  DNS lookup of `example.com` failed in the same namespace, from a separate container joined to it. An HTTP request to
+  the same address, from the same image on the default bridge network of Docker, got an answer: the engine reaches the
+  internet, and the request stops in the setup of the sandbox.
+- For [#51]: under `wrangler dev`, a command in the sandbox already gets no answer from the internet, as Cloudflare
+  documents for `enable_internet(false)` ([Containers: outbound traffic]). A build that fetches its dependencies needs
+  the egress of [#51] locally too. A container started with internet access was not compared: the sandbox never starts
+  one, and the build of `krixis-sandbox-client` fails if it would. How the sidecar handles HTTPS (`--tls-intercept`)
+  and an outbound intercept was not checked.
+- The container runs as the user `sandbox`, with the capability `SYS_ADMIN` and the device `/dev/fuse`: `wrangler dev`
+  adds both for FUSE, and warns about them ([Containers local development]).
 
 ### Agent Context
 
@@ -2329,6 +2361,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
   - [D1: migrations], [D1: type conversion]
   - [Workers KV: how KV works], [Workers KV: read], [Wrangler: KV commands], [Wrangler: automatic provisioning]
   - [R2 bucket locks], [R2: Workers API], [Container snapshots]
+  - [Containers local development], [Containers: start options], [Containers: outbound traffic]
   - [Workers: Worker size], [Workers: size changelog]
   - [Workers OpenTelemetry export], [Workers traces], [Observability datasets], [AI Gateway logging]
 - `workers-rs` v0.9.0: [release](https://github.com/cloudflare/workers-rs/releases/tag/v0.9.0),
@@ -2384,6 +2417,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [#49]: https://github.com/mechanema/krixis/pull/49
 [#50]: https://github.com/mechanema/krixis/issues/50
 [#51]: https://github.com/mechanema/krixis/issues/51
+[#52]: https://github.com/mechanema/krixis/issues/52
 [#60]: https://github.com/mechanema/krixis/issues/60
 [#74]: https://github.com/mechanema/krixis/issues/74
 [Durable Objects: alarms]: https://developers.cloudflare.com/durable-objects/api/alarms/
@@ -2403,6 +2437,10 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [GitHub: events]: https://docs.github.com/en/rest/activity/events
 [how-to: audit trail]: how-to/lock-the-audit-trail.md
 [how-to: shut off the factory]: how-to/shut-off-the-factory.md
+[how-to: sandbox container]: how-to/check-the-sandbox-container.md
+[Containers local development]: https://developers.cloudflare.com/containers/guides/local-dev/
+[Containers: start options]: https://developers.cloudflare.com/durable-objects/api/container/
+[Containers: outbound traffic]: https://developers.cloudflare.com/containers/configuration/outbound-traffic/
 [R2 bucket locks]: https://developers.cloudflare.com/r2/buckets/bucket-locks/
 [Workers OpenTelemetry export]: https://developers.cloudflare.com/observability/export/opentelemetry/
 [Workers traces]: https://developers.cloudflare.com/workers/observability/traces/

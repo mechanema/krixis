@@ -40,8 +40,13 @@ pub const AGENT_HOST: &str = "sandbox";
 pub const AGENT_BINARY: &str = "/usr/local/bin/krixis-sandbox-agent";
 
 /// The entrypoint of the container: `tini` as process 1, so that signals reach the agent and
-/// orphaned processes are reaped. It must match the `ENTRYPOINT` of the container image,
+/// orphaned processes are reaped. It must match the `CMD` of the container image,
 /// `crates/krixis-sandbox-agent/Dockerfile`.
+///
+/// The image has no `ENTRYPOINT`. Under `wrangler dev`, the runtime gives this entrypoint to
+/// Docker as the command of the container (`Cmd`), and Docker runs it after the `ENTRYPOINT` of
+/// the image: with one, the agent got the whole entrypoint again as arguments, refused them and
+/// exited (issue #52).
 pub const AGENT_ENTRYPOINT: [&str; 9] = [
     "/usr/bin/tini",
     "--",
@@ -289,17 +294,32 @@ mod tests {
         );
     }
 
+    const DOCKERFILE: &str = include_str!("../../krixis-sandbox-agent/Dockerfile");
+
     #[test]
-    fn the_entrypoint_matches_the_container_image() {
-        let dockerfile = include_str!("../../krixis-sandbox-agent/Dockerfile");
-        let entrypoint = dockerfile
+    fn the_entrypoint_matches_the_command_of_the_container_image() {
+        let command = DOCKERFILE
             .lines()
-            .find_map(|line| line.strip_prefix("ENTRYPOINT "))
-            .expect("the Dockerfile should have an ENTRYPOINT");
+            .find_map(|line| line.strip_prefix("CMD "))
+            .expect("the Dockerfile should have a CMD");
 
         let image: Vec<String> =
-            serde_json::from_str(entrypoint).expect("the ENTRYPOINT should be a JSON array");
+            serde_json::from_str(command).expect("the CMD should be a JSON array");
 
         assert_eq!(image, AGENT_ENTRYPOINT.map(str::to_owned).to_vec());
+    }
+
+    #[test]
+    fn the_container_image_has_no_entrypoint() {
+        let entrypoint = DOCKERFILE.lines().find(|line| {
+            line.trim_start()
+                .to_ascii_uppercase()
+                .starts_with("ENTRYPOINT")
+        });
+
+        assert_eq!(
+            entrypoint, None,
+            "the runtime would run the entrypoint of the start options after it (#52)"
+        );
     }
 }

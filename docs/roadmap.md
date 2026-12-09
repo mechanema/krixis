@@ -94,7 +94,11 @@ the state machine pure so that the local runner can reuse it.
   ([#12]).
 - Under `wrangler dev`, a run's Durable Object reaches the sandbox agent in a Container through `get_tcp_port`, with
   internet access off ([#6], [#52]). `wrangler dev` runs the containers in a local Docker-compatible engine
-  ([Containers local development]), so nothing is deployed.
+  ([Containers local development]), so nothing is deployed. Checked on 2026-12-09 with wrangler 4.170.0
+  ([how-to: sandbox container]): the smoke route started the Container, then wrote and read a file, ran a command and
+  took the patch through the agent. An HTTP request from the container to the internet got no answer. A TCP
+  connection to any address opens under `wrangler dev`, because an egress sidecar accepts it, so the check reads the
+  HTTP answer.
 - CI checks the `wasm32-unknown-unknown` target for the Worker crates and the native target for the sandbox agent
   ([#6]).
 
@@ -297,6 +301,7 @@ Checked on 2026-12-02:
 [ADR-0002]: adr/0002-agent-loop-in-control-plane.md
 [ADR-0003]: adr/0003-authorize-triggers-at-ingress.md
 [Containers local development]: https://developers.cloudflare.com/containers/guides/local-dev/
+[how-to: sandbox container]: how-to/check-the-sandbox-container.md
 [Workers local development]: https://developers.cloudflare.com/workers/local-development/
 [Workers pricing]: https://developers.cloudflare.com/workers/platform/pricing/#containers
 [Dead Letter Queues]: https://developers.cloudflare.com/queues/configuration/dead-letter-queues/
