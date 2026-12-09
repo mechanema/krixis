@@ -41,9 +41,8 @@ use super::settings::GitHubSettings;
 use super::token::{InstallationToken, Permissions, TokenRequest, token_from_reply};
 use super::{API_URL, API_VERSION, GitHubError, MEDIA_TYPE, USER_AGENT};
 use crate::gateway::HttpReply;
+use crate::redact::JsonError;
 
-/// How many bytes of an error reply an error keeps.
-const PREVIEW_LIMIT: usize = 512;
 /// The comments of one page of the lookup of a marker: the most that GitHub returns.
 const COMMENTS_PER_PAGE: usize = 100;
 /// The pages of comments that the lookup of a marker reads, at most: 1,000 comments. A longer
@@ -276,7 +275,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
             let (found, count) = scan_comments(&reply.body, marker, self.settings.app_client_id())
                 .map_err(|error| GitHubError::Decode {
                     what,
-                    detail: error.to_string(),
+                    detail: JsonError::of(&error).to_string(),
                 })?;
             if let Some(id) = found {
                 tracing::info!(
@@ -406,7 +405,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         let installation: Installation =
             serde_json::from_slice(&reply.body).map_err(|error| GitHubError::Decode {
                 what,
-                detail: error.to_string(),
+                detail: JsonError::of(&error).to_string(),
             })?;
         if installation.suspended_at.is_some() {
             return Err(GitHubError::Suspended {
@@ -465,7 +464,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         let reply = expect_status(reply, 200, what)?;
         let ids = approval_rulesets(&reply.body).map_err(|error| GitHubError::Decode {
             what,
-            detail: error.to_string(),
+            detail: JsonError::of(&error).to_string(),
         })?;
         if ids.is_empty() {
             return Err(GitHubError::NoApprovalRule {
@@ -482,7 +481,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
             let reply = expect_status(reply, 200, what)?;
             let blocks = cannot_bypass(&reply.body).map_err(|error| GitHubError::Decode {
                 what,
-                detail: error.to_string(),
+                detail: JsonError::of(&error).to_string(),
             })?;
             if blocks {
                 return Ok(());
@@ -585,15 +584,10 @@ pub(super) fn expect_status(
     if reply.status == status {
         return Ok(reply);
     }
-    Err(status_error(reply.status, &reply.body, what))
+    Err(status_error(reply.status, what))
 }
 
-/// The error of a reply with an unexpected `status`, which keeps the first bytes of its `body`.
-pub(super) fn status_error(status: u16, body: &[u8], what: &'static str) -> GitHubError {
-    let end = body.len().min(PREVIEW_LIMIT);
-    GitHubError::Status {
-        what,
-        status,
-        preview: String::from_utf8_lossy(&body[..end]).into_owned(),
-    }
+/// The error of a reply with an unexpected `status`. It keeps no byte of the body.
+pub(super) fn status_error(status: u16, what: &'static str) -> GitHubError {
+    GitHubError::Status { what, status }
 }

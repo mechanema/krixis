@@ -67,7 +67,7 @@ struct QuestionArtifact<'a> {
     question: String,
 }
 
-impl<S, M, X, D, A, C, G, K> Orchestrator<'_, S, M, X, D, A, C, G, K>
+impl<S, M, X, D, A, C, G, K, T> Orchestrator<'_, S, M, X, D, A, C, G, K, T>
 where
     S: RunStore,
     M: ModelClient,
@@ -450,15 +450,8 @@ where
                     .into_record(run_id, seq, cache_key, provider, now)
             }
         };
-        let body = match serde_json::to_vec(&record) {
-            Ok(body) => body,
-            Err(error) => return self.failed(dispatch, snapshot, None, error.to_string()),
-        };
-        let key = layout::decision(run.run_id(), seq, gate);
-        if let Err(error) = self.ports.artifacts.put(&key, body).await {
-            let message = format!("cannot store the decision record {key}: {error}");
-            return self.failed(dispatch, snapshot, None, message);
-        }
+        // The record is stored by the commit that applies the event, in the audit trail of the run
+        // (issue #17): an attempt that a crash cuts leaves no record, and its `seq` stays a gap.
         let mut context = context.clone();
         let mut conversation = None;
         match (&record.verdict, request) {

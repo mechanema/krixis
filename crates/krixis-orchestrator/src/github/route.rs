@@ -35,6 +35,7 @@ use super::repository::{Repository, RepositoryError};
 use super::settings::GitHubSettings;
 use super::token::Permissions;
 use crate::gateway::HttpReply;
+use crate::redact::JsonError;
 
 /// A write that the client cannot route.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -351,8 +352,8 @@ pub enum ForkError {
 ///
 /// Returns a [`ForkError`] when the repository is not the fork of `managed`.
 pub fn check_fork(reply: &[u8], fork: &Repository, managed: &Repository) -> Result<(), ForkError> {
-    let reply: RepositoryReply =
-        serde_json::from_slice(reply).map_err(|error| ForkError::Decode(error.to_string()))?;
+    let reply: RepositoryReply = serde_json::from_slice(reply)
+        .map_err(|error| ForkError::Decode(JsonError::of(&error).to_string()))?;
     if !fork.is_named(&reply.full_name) {
         return Err(ForkError::Other {
             fork: fork.clone(),

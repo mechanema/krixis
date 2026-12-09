@@ -12,6 +12,8 @@ already know the basics from the [tutorial](../tutorials/getting-started.md).
   App, its private key, its forks and the rulesets that require a human approval
 - [Set up the ingress and the intake queue](set-up-the-ingress-and-the-intake-queue.md): the deployment checklist of
   the `krixis-ingress` Worker, its role lookup App, its webhook and the queue that starts each run
+- [Lock the audit trail](lock-the-audit-trail.md): the bucket lock and the lifecycle rules of the R2 bucket, one
+  retention per data kind, and what keeps logs and traces short
 - [Shut off the factory](shut-off-the-factory.md): turn the global kill switch on, wait until every run is suspended,
   cut the credentials of the factory, and turn it back on
 

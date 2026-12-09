@@ -4,10 +4,14 @@
 //! Canonical JSON, after the JSON Canonicalization Scheme of [RFC 8785].
 //!
 //! The canonical form has no whitespace, sorts the properties of every object by the UTF-16 code
-//! units of their names, and escapes strings as RFC 8785, section 3.2.2.2, says. Numbers are
-//! limited to integers that an I-JSON receiver reads exactly, from -(2^53)+1 to (2^53)-1
-//! ([RFC 7493], section 2.2): such an integer serializes as its decimal digits, which is what
-//! RFC 8785 asks for, with no float formatting to get wrong. Any other number is an error.
+//! units of their names, and escapes strings as RFC 8785, section 3.2.2.2, says.
+//!
+//! Numbers follow RFC 8785, section 3.2.2.3: the shortest decimal form that reads back as the same
+//! IEEE 754 double, written as ECMAScript's `Number.prototype.toString` writes it. An integer, as
+//! JSON holds it, must be one that an I-JSON receiver reads exactly, from -(2^53)+1 to (2^53)-1
+//! ([RFC 7493], section 2.2); any other integer is an error. A float is any finite double: the
+//! decision gates record scores and confidences as floats, and the audit trail hashes their
+//! records (issue #17). JSON has no NaN and no infinity, so `serde_json` never holds one.
 //!
 //! The order of `serde_json`'s map is not used: it sorts by UTF-8 bytes, or keeps the insertion
 //! order when the `preserve_order` feature is on, and both differ from RFC 8785.
@@ -15,6 +19,8 @@
 //! [RFC 8785]: https://www.rfc-editor.org/rfc/rfc8785
 //! [RFC 7493]: https://www.rfc-editor.org/rfc/rfc7493
 
+use alloc::borrow::ToOwned as _;
+use alloc::format;
 use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 
@@ -31,15 +37,18 @@ pub enum CanonicalJsonError {
     /// The value does not serialize to JSON, for example a map whose keys are not strings.
     #[error("the value does not serialize to JSON")]
     Serialize(#[from] serde_json::Error),
-    /// A number that is not an integer from -(2^53)+1 to (2^53)-1.
-    #[error("number {0} is not an integer from -(2^53)+1 to (2^53)-1")]
+    /// An integer outside -(2^53)+1 to (2^53)-1, or a float that is not finite.
+    #[error("number {0} has no canonical form: an integer beyond 2^53, or not finite")]
     UnsupportedNumber(String),
 }
 
-/// Returns the canonical JSON of `value`.
-pub(crate) fn to_canonical_json<T: Serialize + ?Sized>(
-    value: &T,
-) -> Result<String, CanonicalJsonError> {
+/// Returns the canonical JSON of `value`, after RFC 8785.
+///
+/// # Errors
+///
+/// Returns a [`CanonicalJsonError`] when `value` does not serialize to JSON, or holds a number
+/// with no canonical form.
+pub fn to_canonical_json<T: Serialize + ?Sized>(value: &T) -> Result<String, CanonicalJsonError> {
     let value = serde_json::to_value(value)?;
     let mut canonical = String::new();
     write_value(&value, &mut canonical)?;
@@ -83,8 +92,15 @@ fn write_value(value: &Value, out: &mut String) -> Result<(), CanonicalJsonError
 }
 
 fn write_number(number: &Number, out: &mut String) -> Result<(), CanonicalJsonError> {
-    // A float holding a whole value, such as 3.0, is rejected too: `as_i64` and `as_u64` only
-    // accept integers.
+    if number.is_f64() {
+        return match number.as_f64().filter(|float| float.is_finite()) {
+            Some(float) => {
+                write_float(float, out);
+                Ok(())
+            }
+            None => Err(CanonicalJsonError::UnsupportedNumber(number.to_string())),
+        };
+    }
     let exact = number
         .as_i64()
         .filter(|integer| integer.unsigned_abs() <= MAX_EXACT_INTEGER)
@@ -96,6 +112,127 @@ fn write_number(number: &Number, out: &mut String) -> Result<(), CanonicalJsonEr
         }
         None => Err(CanonicalJsonError::UnsupportedNumber(number.to_string())),
     }
+}
+
+/// Writes a finite double as ECMAScript's `Number::toString` does, with the "Note 2" rule that
+/// RFC 8785 asks for (ECMA-262, section 6.1.6.1.20, which RFC 8785 cites as section 7.1.12.1 of an
+/// older edition).
+///
+/// The value is `s` times 10 to the power `n - k`, where `s` is the shortest string of `k` digits
+/// that reads back as the same double, and `n - 1` the exponent of its scientific form. The rules
+/// of ECMAScript then place the decimal point.
+fn write_float(float: f64, out: &mut String) {
+    if float == 0.0 {
+        // Both zeros, as ECMAScript writes -0.
+        out.push('0');
+        return;
+    }
+    if float < 0.0 {
+        out.push('-');
+    }
+    let (digits, exponent) = shortest_digits(float.abs());
+    let length = i64::try_from(digits.len()).unwrap_or(i64::MAX);
+    let point = exponent.saturating_add(1);
+    if length <= point && point <= 21 {
+        out.push_str(&digits);
+        for _ in length..point {
+            out.push('0');
+        }
+    } else if 0 < point && point <= 21 {
+        let (whole, fraction) = digits.split_at(usize::try_from(point).unwrap_or(0));
+        out.push_str(whole);
+        out.push('.');
+        out.push_str(fraction);
+    } else if -6 < point && point <= 0 {
+        out.push_str("0.");
+        for _ in point..0 {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        let (first, rest) = digits.split_at(1);
+        out.push_str(first);
+        if !rest.is_empty() {
+            out.push('.');
+            out.push_str(rest);
+        }
+        out.push('e');
+        out.push(if exponent < 0 { '-' } else { '+' });
+        out.push_str(&exponent.unsigned_abs().to_string());
+    }
+}
+
+/// The digits of the shortest decimal form of a positive finite double, and the exponent of its
+/// first digit.
+///
+/// Rust's `{:e}` gives the shortest digits that read back as the same double, the closest to it.
+/// When two strings of that length are equally close, ECMAScript's "Note 2" takes the even one,
+/// and Rust the upper one: the exact expansion of the double tells a tie, and the even string
+/// replaces Rust's when it reads back as the same double too.
+fn shortest_digits(float: f64) -> (String, i64) {
+    let (digits, exponent) = scientific_digits(&format!("{float:e}"));
+    // 800 digits after the point hold the exact value of any double: the longest, 2^-1074, has
+    // 751 significant digits.
+    let (exact, exact_exponent) = scientific_digits(&format!("{float:.800e}"));
+    if exact_exponent != exponent || exact.len() <= digits.len() {
+        return (digits, exponent);
+    }
+    let (lower, rest) = exact.split_at(digits.len());
+    let mut rest = rest.chars();
+    let tie = rest.next() == Some('5') && rest.all(|digit| digit == '0');
+    if !tie {
+        return (digits, exponent);
+    }
+    let even = |candidate: &str| {
+        candidate
+            .bytes()
+            .last()
+            .is_some_and(|digit| (digit - b'0').is_multiple_of(2))
+    };
+    let reads_back = |candidate: &str| {
+        format!(
+            "{candidate}e{}",
+            exponent - i64::try_from(candidate.len()).unwrap_or(0) + 1
+        )
+        .parse::<f64>()
+        .is_ok_and(|parsed| parsed.to_bits() == float.to_bits())
+    };
+    let upper = increment(lower);
+    let chosen = if even(lower) && reads_back(lower) {
+        lower.to_owned()
+    } else if upper.len() == lower.len() && even(&upper) && reads_back(&upper) {
+        upper
+    } else {
+        digits
+    };
+    (chosen.trim_end_matches('0').to_owned(), exponent)
+}
+
+/// The decimal digits of a number in Rust's scientific form, such as `1.25e-7`, and its exponent.
+fn scientific_digits(scientific: &str) -> (String, i64) {
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = match digits.trim_end_matches('0') {
+        "" => String::from("0"),
+        trimmed => trimmed.to_owned(),
+    };
+    (digits, exponent.parse().unwrap_or(0))
+}
+
+/// `digits` plus one in its last place. A carry past the first digit makes it one digit longer.
+fn increment(digits: &str) -> String {
+    let mut bytes = digits.as_bytes().to_vec();
+    for byte in bytes.iter_mut().rev() {
+        if *byte == b'9' {
+            *byte = b'0';
+        } else {
+            *byte += 1;
+            return String::from_utf8(bytes).unwrap_or_default();
+        }
+    }
+    let mut longer = String::from("1");
+    longer.push_str(&String::from_utf8(bytes).unwrap_or_default());
+    longer
 }
 
 fn write_string(string: &str, out: &mut String) {
@@ -217,10 +354,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_floats_and_integers_beyond_2_to_the_53() {
+    fn rejects_integers_beyond_2_to_the_53() {
         for value in [
-            json!(0.5),
-            json!(3.0),
             json!(MAX_EXACT_INTEGER + 1),
             json!(-(1_i64 << 53)),
             json!(u64::MAX),
@@ -233,6 +368,79 @@ mod tests {
                 "{value} should be rejected"
             );
         }
+    }
+
+    // RFC 8785, appendix B: the number serialization samples, by their IEEE 754 bits. NaN and
+    // infinity have no JSON form: serde_json holds neither.
+    #[test]
+    fn serializes_floats_as_the_samples_of_rfc_8785() {
+        let samples: [(u64, &str); 24] = [
+            (0x0000_0000_0000_0000, "0"),
+            (0x8000_0000_0000_0000, "0"),
+            (0x0000_0000_0000_0001, "5e-324"),
+            (0x8000_0000_0000_0001, "-5e-324"),
+            (0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"),
+            (0xffef_ffff_ffff_ffff, "-1.7976931348623157e+308"),
+            (0x4340_0000_0000_0000, "9007199254740992"),
+            (0xc340_0000_0000_0000, "-9007199254740992"),
+            (0x4430_0000_0000_0000, "295147905179352830000"),
+            (0x44b5_2d02_c7e1_4af5, "9.999999999999997e+22"),
+            (0x44b5_2d02_c7e1_4af6, "1e+23"),
+            (0x44b5_2d02_c7e1_4af7, "1.0000000000000001e+23"),
+            (0x444b_1ae4_d6e2_ef4e, "999999999999999700000"),
+            (0x444b_1ae4_d6e2_ef4f, "999999999999999900000"),
+            (0x444b_1ae4_d6e2_ef50, "1e+21"),
+            (0x3eb0_c6f7_a0b5_ed8c, "9.999999999999997e-7"),
+            (0x3eb0_c6f7_a0b5_ed8d, "0.000001"),
+            (0x41b3_de43_5555_5553, "333333333.3333332"),
+            (0x41b3_de43_5555_5554, "333333333.33333325"),
+            (0x41b3_de43_5555_5555, "333333333.3333333"),
+            (0x41b3_de43_5555_5556, "333333333.3333334"),
+            (0x41b3_de43_5555_5557, "333333333.33333343"),
+            (0xbecb_f647_612f_3696, "-0.0000033333333333333333"),
+            (0x4314_3ff3_c1cb_0959, "1424953923781206.2"),
+        ];
+
+        for (bits, expected) in samples {
+            let float = f64::from_bits(bits);
+
+            assert_eq!(
+                canonical(&json!(float)),
+                expected,
+                "the double {bits:#018x}"
+            );
+        }
+    }
+
+    // RFC 8785, section 3.2.2: the numbers of the sample.
+    #[test]
+    fn serializes_the_numbers_of_the_rfc_8785_sample() {
+        // Read with the exact parser of Rust: serde_json's own reads 333333333.33333329 one unit
+        // in the last place off, without its `float_roundtrip` feature.
+        let value: Vec<f64> = [
+            "333333333.33333329",
+            "1E30",
+            "4.50",
+            "2e-3",
+            "0.000000000000000000000000001",
+        ]
+        .into_iter()
+        .map(|number| number.parse().expect("RFC 8785 sample should parse"))
+        .collect();
+        let value = json!(value);
+
+        assert_eq!(
+            canonical(&value),
+            "[333333333.3333333,1e+30,4.5,0.002,1e-27]"
+        );
+    }
+
+    #[test]
+    fn writes_a_whole_float_without_a_fraction() {
+        assert_eq!(
+            canonical(&json!([3.0, 0.5, -2.25, 1e-7])),
+            "[3,0.5,-2.25,1e-7]"
+        );
     }
 
     #[test]
@@ -282,6 +490,20 @@ mod tests {
             let parsed: Value = serde_json::from_str(&text).expect("canonical JSON should parse");
 
             assert_eq!(canonical(&parsed), text);
+        }
+
+        // The canonical text of a float reads back, with the exact parser of Rust, as the same
+        // double: no digit is lost. serde_json's own parser is not used here: without its
+        // `float_roundtrip` feature it may miss by one unit in the last place.
+        #[test]
+        fn writes_a_float_that_reads_back_as_the_same_double(
+            float in any::<f64>().prop_filter("JSON holds finite numbers only", |float| float.is_finite())
+        ) {
+            let text = canonical(&json!(float));
+
+            let parsed: f64 = text.parse().expect("canonical JSON of a float should parse");
+
+            assert_eq!(parsed.to_bits(), if float == 0.0 { 0 } else { float.to_bits() }, "{text}");
         }
 
         #[test]

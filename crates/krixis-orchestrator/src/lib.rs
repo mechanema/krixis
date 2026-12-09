@@ -131,8 +131,10 @@ pub mod layout;
 mod orchestrator;
 mod policy;
 mod ports;
+pub mod redact;
 mod settings;
 mod store;
+pub mod trail;
 
 #[cfg(test)]
 mod tests;
@@ -141,7 +143,7 @@ pub use context::{CommandError, Finding, RunContext, SandboxBaseline};
 pub use error::LoopError;
 pub use index::{IndexError, IndexRow, MemoryIndex, RunIndex};
 pub use intent::{Intent, IntentBase, IntentIssue, IntentOverride, IntentRepository};
-pub use orchestrator::{Orchestrator, Ports, Report};
+pub use orchestrator::{Orchestrator, Ports, Report, TRAIL_ALERT, TRAIL_RETRY};
 pub use policy::{Checked, RunPolicy};
 pub use ports::{
     ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, FixedSwitch,
@@ -154,4 +156,7 @@ pub use settings::{
 pub use store::{
     Attempt, Commit, Dispatch, MemoryStore, Row, RunStore, ScheduleChange, Slot, Snapshot, Started,
     StoreError, agent_name,
+};
+pub use trail::{
+    AuditTrail, ChainHead, MemoryTrail, StoredRecord, TrailEntry, TrailError, Verification, verify,
 };

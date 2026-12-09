@@ -8,6 +8,7 @@
 //! only when it cannot store what it did, or when its caller breaks a precondition.
 
 use krixis_core::id::RunId;
+use krixis_decider::CanonicalJsonError;
 
 use crate::ports::ArtifactError;
 use crate::store::StoreError;
@@ -36,4 +37,8 @@ pub enum LoopError {
     /// intent.
     #[error("a run starts with Orchestrator::start, which stores its intent")]
     StartWithoutIntent,
+    /// A record of the audit trail has no canonical JSON (issue #17). The event is not applied: a
+    /// state change is never stored without its record.
+    #[error("a record of the audit trail has no canonical JSON")]
+    Audit(#[source] CanonicalJsonError),
 }

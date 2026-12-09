@@ -92,12 +92,12 @@ fn a_command_marked_for_review_runs_only_on_the_watchdog_allow() {
     );
     assert!(
         harness
-            .artifacts
+            .trail
             .keys()
             .iter()
             .any(|key| key.ends_with("-tool_watchdog.json")),
-        "the watchdog decision should be stored: {:?}",
-        harness.artifacts.keys()
+        "the watchdog decision should be in the trail: {:?}",
+        harness.trail.keys()
     );
 }
 

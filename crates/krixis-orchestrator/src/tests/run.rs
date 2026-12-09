@@ -13,7 +13,7 @@ use super::harness::{
     Harness, T0, confident_decider, config, finish_coding, happy_replies, intent, run_id,
     write_file,
 };
-use crate::{IndexRow, Intent};
+use crate::{IndexRow, Intent, layout};
 
 #[test]
 fn a_run_goes_from_the_intent_to_the_stored_patch() {
@@ -53,9 +53,6 @@ fn a_run_goes_from_the_intent_to_the_stored_patch() {
         harness.artifacts.keys(),
         vec![
             "runs/krixis-loop-test/context/patch-1.patch",
-            "runs/krixis-loop-test/decisions/1-triage.json",
-            "runs/krixis-loop-test/decisions/2-plan.json",
-            "runs/krixis-loop-test/decisions/3-pr_review.json",
             "runs/krixis-loop-test/intent.json",
             "runs/krixis-loop-test/patches/1.patch",
             "runs/krixis-loop-test/plans/1.json",
@@ -64,9 +61,31 @@ fn a_run_goes_from_the_intent_to_the_stored_patch() {
     let plan = harness.artifacts.json("runs/krixis-loop-test/plans/1.json");
     assert_eq!(plan["attempt"], 1);
     assert_eq!(plan["files"][0], "src/lib.rs");
-    let triage = harness
-        .artifacts
-        .json("runs/krixis-loop-test/decisions/1-triage.json");
+    let mut trail: Vec<String> = (1..=run.revision())
+        .map(|revision| layout::transition(&run_id(), revision))
+        .collect();
+    trail.extend([
+        "audit/krixis-loop-test/decisions/1-triage.json".to_owned(),
+        "audit/krixis-loop-test/decisions/2-plan.json".to_owned(),
+        "audit/krixis-loop-test/decisions/3-pr_review.json".to_owned(),
+    ]);
+    trail.sort();
+    assert_eq!(harness.trail.keys(), trail);
+    let verification = harness.verify_trail();
+    assert_eq!(verification.findings, Vec::new());
+    assert_eq!(verification.gaps, Vec::<u64>::new());
+    assert_eq!(snapshot.chain.length, run.revision() + 3);
+    assert!(
+        snapshot.unflushed.is_empty(),
+        "every record should be appended"
+    );
+    let triage: serde_json::Value = serde_json::from_slice(
+        &harness
+            .trail
+            .body("audit/krixis-loop-test/decisions/1-triage.json")
+            .expect("the triage decision should be in the trail"),
+    )
+    .expect("a decision record should parse");
     assert_eq!(triage["seq"], 1);
     assert_eq!(triage["gate"], "triage");
     assert_eq!(triage["verdict"]["outcome"], "light");

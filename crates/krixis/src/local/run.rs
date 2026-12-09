@@ -16,8 +16,8 @@ use krixis_orchestrator::final_diff::{FinalDiff, final_diff};
 use krixis_orchestrator::github::NoGitHub;
 use krixis_orchestrator::layout;
 use krixis_orchestrator::{
-    ArtifactStore as _, Clock as _, CommandError, FixedSwitch, Orchestrator, Ports, Report,
-    RunIndex as _, RunStore as _, Sandbox,
+    ArtifactStore as _, AuditTrail as _, Clock as _, CommandError, FixedSwitch, Orchestrator,
+    Ports, Report, RunIndex as _, RunStore as _, Sandbox, Verification, verify,
 };
 
 use crate::local::artifacts::DirArtifacts;
@@ -42,6 +42,7 @@ const MAX_WAKES: u32 = 10_000;
 /// ```text
 /// <root>/
 ///   runs/<run_id>/...       the artifacts, in the R2 layout of section 8
+///   audit/<run_id>/...      the audit trail: the decision records and the transition records
 ///   state/<run_id>.json     the run storage: the rows of the run's Durable Object
 ///   index/<run_id>.json     the run index: the row of D1, the same fields
 /// ```
@@ -72,6 +73,12 @@ impl OutputDir {
     #[must_use]
     pub fn run_dir(&self, run: &RunId) -> PathBuf {
         self.root.join("runs").join(run.as_str())
+    }
+
+    /// The audit trail of `run`: `<root>/audit/<run_id>`.
+    #[must_use]
+    pub fn audit_dir(&self, run: &RunId) -> PathBuf {
+        self.root.join("audit").join(run.as_str())
     }
 
     /// The file of an artifact key, such as a key of [`layout`].
@@ -123,16 +130,21 @@ pub struct Outcome {
     pub stop: Stop,
     /// The attempts of commands that failed on the way, and why.
     pub failures: Vec<CommandError>,
+    /// What the verifier found in the audit trail of the run, against the head of the chain that
+    /// the run storage holds (issue #17).
+    pub trail: Verification,
 }
 
 impl Outcome {
-    /// Whether the run reached a patch that passes the final diff gate.
+    /// Whether the run reached a patch that passes the final diff gate, with an intact audit
+    /// trail.
     #[must_use]
     pub fn passed(&self) -> bool {
-        matches!(
-            &self.stop,
-            Stop::Patch { final_diff, .. } if final_diff.outcome == HardGateOutcome::Pass
-        )
+        self.trail.is_intact()
+            && matches!(
+                &self.stop,
+                Stop::Patch { final_diff, .. } if final_diff.outcome == HardGateOutcome::Pass
+            )
     }
 }
 
@@ -159,12 +171,14 @@ pub fn run_local<X: Sandbox>(
     out: &OutputDir,
 ) -> Result<Outcome, LocalError> {
     let run_id = inputs.intent.run_id.clone();
-    let run_dir = out.run_dir(&run_id);
-    if run_dir.exists() {
-        return Err(LocalError::RunExists {
-            run: run_id,
-            path: run_dir,
-        });
+    // The audit trail of an earlier run would hold other records under the same keys.
+    for dir in [out.run_dir(&run_id), out.audit_dir(&run_id)] {
+        if dir.exists() {
+            return Err(LocalError::RunExists {
+                run: run_id,
+                path: dir,
+            });
+        }
     }
     let state = out.state(&run_id);
     if state.exists() {
@@ -218,6 +232,7 @@ impl<X: Sandbox> Local<'_, X> {
                 clock: &SystemClock,
                 github: &NoGitHub,
                 switch: &FixedSwitch(KillSwitch::Off),
+                trail: self.artifacts,
             },
             &settings,
         );
@@ -252,11 +267,14 @@ impl<X: Sandbox> Local<'_, X> {
             };
             if let Some(stop) = stop {
                 tracing::info!(run = %run_id, phase = phase.name(), "the local run stops");
+                let records = self.artifacts.list(&run_id).await?;
+                let trail = verify(&run_id, &records, Some(&self.store.load()?.chain));
                 return Ok(Outcome {
                     run_id,
                     phase,
                     stop,
                     failures,
+                    trail,
                 });
             }
             if wakes == MAX_WAKES {

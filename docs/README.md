@@ -33,6 +33,8 @@ Task-oriented guides for specific goals.
   with no Cloudflare and no network
 - [Set up the GitHub App and the fork](how-to/set-up-github-app-and-fork.md): the deployment checklist of the factory's
   GitHub App, its private key, its forks and the rulesets that require a human approval
+- [Lock the audit trail](how-to/lock-the-audit-trail.md): the bucket lock and the lifecycle rules of the R2 bucket,
+  one retention per data kind, and what keeps logs and traces short
 - [Set up the ingress and the intake queue](how-to/set-up-the-ingress-and-the-intake-queue.md): the deployment
   checklist of the `krixis-ingress` Worker, its role lookup App, its webhook and the queue that starts each run
 - [Shut off the factory](how-to/shut-off-the-factory.md): turn the global kill switch on, wait until every run is

@@ -83,8 +83,10 @@ run.
 ## Verify It Works
 
 - The command exits with `0`, and prints `final diff gate: Pass`.
-- `/tmp/krixis-out/runs/<run_id>/` holds `intent.json`, `plans/1.json`, the decision records under `decisions/`, and
-  the patch under `context/`.
+- `/tmp/krixis-out/runs/<run_id>/` holds `intent.json`, `plans/1.json` and the patch under `context/`.
+- `/tmp/krixis-out/audit/<run_id>/` holds the decision records under `decisions/` and the transition records under
+  `transitions/`, and the command prints `audit trail: ... intact`: the run verified its hash chain
+  ([Lock the audit trail](lock-the-audit-trail.md)).
 - `/tmp/krixis-out/index/<run_id>.json` shows the state `HardGates`.
 - Your repository is unchanged: `git status` in it shows no change.
 

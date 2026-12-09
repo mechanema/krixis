@@ -20,7 +20,12 @@
   "preview_urls": false,
   // Workers Logs indexes the JSON line that each delivery logs: its outcome, its status and its reason.
   "observability": {
-    "enabled": true
+    "enabled": true,
+    // Traces stay off, set explicitly: a later compatibility date may turn them on with `enabled`. They would
+    // record each call of the Worker, and no exporter of Krixis needs them (docs/specification.md, "Observability").
+    "traces": {
+      "enabled": false
+    }
   },
   // KRIXIS_INGRESS_SETTINGS: the lists, as JSON text, as krixis-worker reads KRIXIS_RUN_SETTINGS (see
   // src/settings.rs). Locally, no repository is managed, so every trigger is dropped: `managed_repositories` must

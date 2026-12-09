@@ -12,11 +12,9 @@ use krixis_sandbox_agent::protocol::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::error::Category;
 
 use crate::transport::{HttpRequest, HttpResponse, Method, Transport, TransportError};
-
-/// How many bytes of an unexpected answer an error keeps.
-const PREVIEW_LIMIT: usize = 512;
 
 /// Why a call to the agent failed.
 #[derive(Debug, thiserror::Error)]
@@ -32,26 +30,56 @@ pub enum ClientError {
         /// The error of the agent.
         body: ErrorBody,
     },
-    /// An answer that is not from the agent protocol.
-    #[error("unexpected answer HTTP {status} from the sandbox agent: {preview}")]
+    /// An answer that is not from the agent protocol. The error keeps the length of the body, not
+    /// the body, which can hold the content of a file (issue #17).
+    #[error(
+        "unexpected answer HTTP {status} from the sandbox agent, with a body of {length} bytes"
+    )]
     UnexpectedAnswer {
         /// The HTTP status.
         status: u16,
-        /// The first bytes of the body.
-        preview: String,
+        /// The length of the body, in bytes.
+        length: usize,
     },
     /// The request could not be encoded.
     #[error("cannot encode the request: {0}")]
     Encode(#[source] serde_json::Error),
-    /// The answer could not be decoded.
+    /// The answer could not be decoded. The error keeps the position, not the message of
+    /// `serde_json`, which quotes the answer: a file, a command output (issue #17).
     #[error("cannot decode the answer of the sandbox agent: {0}")]
-    Decode(#[source] serde_json::Error),
+    Decode(#[source] JsonError),
     /// The container could not be started or reached.
     #[error("sandbox container: {0}")]
     Container(String),
     /// The request is refused before it is sent.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+}
+
+/// A JSON error without its message: its kind and its position. A message of `serde_json` quotes
+/// the values it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{kind} at line {line}, column {column}")]
+pub struct JsonError {
+    kind: &'static str,
+    line: usize,
+    column: usize,
+}
+
+impl From<serde_json::Error> for JsonError {
+    fn from(error: serde_json::Error) -> Self {
+        let kind = match error.classify() {
+            Category::Io => "an I/O error",
+            Category::Syntax => "invalid JSON",
+            Category::Data => "JSON of another shape",
+            Category::Eof => "truncated JSON",
+        };
+        Self {
+            kind,
+            line: error.line(),
+            column: error.column(),
+        }
+    }
 }
 
 impl ClientError {
@@ -229,7 +257,7 @@ impl<T: Transport> SandboxClient<T> {
         if !is_success(response.status) {
             return Err(error_of(response));
         }
-        serde_json::from_slice(&response.body).map_err(ClientError::Decode)
+        serde_json::from_slice(&response.body).map_err(|error| ClientError::Decode(error.into()))
     }
 
     /// Seeds the empty workspace from `archive`, the gzip tarball of the repository at `commit`.
@@ -269,7 +297,7 @@ impl<T: Transport> SandboxClient<T> {
         if !is_success(response.status) {
             return Err(error_of(response));
         }
-        serde_json::from_slice(&response.body).map_err(ClientError::Decode)
+        serde_json::from_slice(&response.body).map_err(|error| ClientError::Decode(error.into()))
     }
 
     async fn send<B: Serialize>(
@@ -312,7 +340,7 @@ pub(crate) fn decode<R: DeserializeOwned>(response: HttpResponse) -> Result<R, C
     if !is_success(response.status) {
         return Err(error_of(response));
     }
-    serde_json::from_slice(&response.body).map_err(ClientError::Decode)
+    serde_json::from_slice(&response.body).map_err(|error| ClientError::Decode(error.into()))
 }
 
 /// The error of an answer that is not a success.
@@ -322,13 +350,10 @@ fn error_of(response: HttpResponse) -> ClientError {
             status: response.status,
             body,
         },
-        Err(_) => {
-            let end = response.body.len().min(PREVIEW_LIMIT);
-            ClientError::UnexpectedAnswer {
-                status: response.status,
-                preview: String::from_utf8_lossy(&response.body[..end]).into_owned(),
-            }
-        }
+        Err(_) => ClientError::UnexpectedAnswer {
+            status: response.status,
+            length: response.body.len(),
+        },
     }
 }
 
@@ -337,7 +362,7 @@ mod tests {
     use core::cell::RefCell;
     use std::collections::VecDeque;
 
-    use krixis_sandbox_agent::protocol::{ErrorCode, JobId};
+    use krixis_sandbox_agent::protocol::{ErrorCode, JobId, ReadRequest};
     use serde_json::json;
     use similar_asserts::assert_eq;
 
@@ -451,5 +476,27 @@ mod tests {
             ),
             "got {result:?}"
         );
+    }
+
+    #[test]
+    fn an_error_keeps_no_byte_of_the_answer() {
+        let secret = "the content of a private file";
+        let transport = Scripted::default()
+            .answer(502, json!(secret))
+            .answer(200, json!({"path": "src/lib.rs", "size": 3, "truncated": false, "content": {"text": 7}, "extra": secret}))
+            .answer(200, json!({"path": secret}));
+        let client = SandboxClient::new(&transport);
+        let request = ReadRequest {
+            path: "src/lib.rs".to_owned(),
+            max_bytes: None,
+        };
+
+        for _ in 0..3 {
+            let error =
+                block_on(client.read(&request)).expect_err("the answer should fail the read");
+
+            assert!(!error.to_string().contains(secret), "{error}");
+            assert!(!format!("{error:?}").contains(secret), "{error:?}");
+        }
     }
 }

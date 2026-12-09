@@ -13,12 +13,14 @@ use krixis_agent::Conversation;
 use krixis_core::id::EventId;
 use krixis_core::run::Run;
 use krixis_orchestrator::{
-    Commit, Dispatch, Row, RunContext, RunStore, ScheduleChange, Snapshot, StoreError, agent_name,
+    ChainHead, Commit, Dispatch, Row, RunContext, RunStore, ScheduleChange, Snapshot, StoreError,
+    TrailEntry, agent_name,
 };
 use serde::{Deserialize, Serialize};
 
 /// Every row of one run: the run state, the context of the loop, the conversations, the
-/// attempts that wait for a result, the schedule table and the ids of the events applied.
+/// attempts that wait for a result, the schedule table, the ids of the events applied, and the
+/// head and the outbox of the audit trail.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rows {
@@ -31,6 +33,12 @@ struct Rows {
     /// One per slot, in the order of their names.
     schedule: Vec<Row>,
     applied: BTreeSet<EventId>,
+    /// The head of the hash chain of the audit trail.
+    #[serde(default)]
+    chain: ChainHead,
+    /// The records of the audit trail not yet appended, in the order of the chain.
+    #[serde(default)]
+    trail: Vec<TrailEntry>,
 }
 
 impl Rows {
@@ -82,6 +90,12 @@ impl Rows {
             }
         }
         self.schedule.sort_by_key(|row| row.slot.name());
+        if let Some(chain) = &commit.chain {
+            self.chain = chain.clone();
+        }
+        self.trail.extend(commit.appended.iter().cloned());
+        self.trail
+            .retain(|entry| !commit.flushed.contains(&entry.key));
         Ok(())
     }
 }
@@ -176,6 +190,8 @@ impl RunStore for FileStore {
             conversations: rows.conversations.clone(),
             dispatches: rows.dispatches.clone(),
             schedule: rows.schedule.clone(),
+            chain: rows.chain.clone(),
+            unflushed: rows.trail.clone(),
         })
     }
 

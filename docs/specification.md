@@ -174,6 +174,9 @@ Decided by [ADR-0001].
   blindly: a sandbox job is looked up by its job id; a file operation or an artifact write runs again, since both are
   idempotent; a model, Decision Model or GitHub call is fed back as `CommandFailed`, and the command retries decide
   ([#60]).
+- The transaction that stores a new state also stores the records of the audit trail that the event produced: its
+  decision record and its transition record. The Durable Object appends them to R2 after the transaction, never before
+  ([Audit Trail and Retention](#audit-trail-and-retention)).
 - The Durable Object is not a public endpoint. Events reach it from the queue consumer, after the ingress checks.
 
 ### Agents and LLM Access
@@ -223,14 +226,14 @@ Proposed in [#6] and built in [#49]. Credentials decided by [ADR-0002].
 
 Decided by [ADR-0001] and [ADR-0003]. Proposed in [#7], [#8], [#14], [#21] and [#22].
 
-| Store                              | Holds                                                                                                                      |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| Durable Object SQLite storage      | Run state, applied event ids, pending commands, schedule table ([ADR-0001]).                                               |
-| R2                                 | Run artifacts under `runs/<run_id>/`: intent, plans, decision records, patches, large tool outputs, full logs.             |
-| D1, bound to `krixis-worker`       | Run index, one row per run, written on each state change ([ADR-0001], [Run Index](#run-index)). Calibration scores ([#8]). |
-| D1, bound only to `krixis-ingress` | Requester records ([ADR-0003]).                                                                                            |
-| A Durable Object for GitHub writes | Daily write count per repository ([#14]).                                                                                  |
-| Workers KV, bound to both Workers  | The global kill switch, under the key `state` ([#16]).                                                                     |
+| Store                              | Holds                                                                                                                                                                                  |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Durable Object SQLite storage      | Run state, applied event ids, pending commands, schedule table ([ADR-0001]). The head of the run's hash chain, and the records of the audit trail not yet in R2 ([#17]).               |
+| R2                                 | Run artifacts under `runs/<run_id>/`: intent, plans, patches, large tool outputs, full logs. The audit trail under `audit/<run_id>/`: decision records and transition records ([#17]). |
+| D1, bound to `krixis-worker`       | Run index, one row per run, written on each state change ([ADR-0001], [Run Index](#run-index)). Calibration scores ([#8]).                                                             |
+| D1, bound only to `krixis-ingress` | Requester records ([ADR-0003]).                                                                                                                                                        |
+| A Durable Object for GitHub writes | Daily write count per repository ([#14]).                                                                                                                                              |
+| Workers KV, bound to both Workers  | The global kill switch, under the key `state` ([#16]).                                                                                                                                 |
 
 The run index is a derived view. When it disagrees with the run's Durable Object, the Durable Object wins
 ([ADR-0001]). Workers stream artifacts from and to R2, and never hold a whole repository or diff in memory ([#21]).
@@ -1398,28 +1401,53 @@ Every artifact records the time and identifiers that the Durable Object passed i
 | `cache_key`  | Hash of the canonical JSON of the rubric, provider, model and context ([#8]).                        |
 | `answers`    | For each question: the answer, its confidence, its band, whether it blocks, and the expected answer. |
 | `verdict`    | The outcome of the gate.                                                                             |
-| `prev_hash`  | Hash of the previous record of the run, if the hash chain is chosen ([#17]).                         |
+| `prev_hash`  | Hash of the previous record of the run's audit trail. None in the first record ([#17]).              |
 | `decided_at` | When the decision was made.                                                                          |
+
+### `transition_record.json`
+
+One record per state change of the run, in the order of the revisions ([#17]). It is the transition log: the run's
+Durable Object keeps only its current state, and the D1 run index only the last row of each run.
+
+| Field        | Meaning                                                                                              |
+| ------------ | ---------------------------------------------------------------------------------------------------- |
+| `run_id`     | The run identifier.                                                                                  |
+| `revision`   | The revision of the run after the change: 1 for the start, then one more per state change.           |
+| `from`       | The state before the change, as JSON. None in the first record.                                      |
+| `to`         | The state after the change, as JSON, such as `{"escalated":"stuck"}` ([States](#states)).            |
+| `event`      | The id of the event whose transition made the change.                                                |
+| `event_kind` | The kind of that event, such as `decision_made`.                                                     |
+| `decision`   | The `seq` of the decision record that the event carried, if any. That record comes just before.      |
+| `cost`       | The cost that the run had spent then, in the unit of its budget ([Limits](#limits)).                 |
+| `changed_at` | When the run entered the new state, in milliseconds since the Unix epoch.                            |
+| `prev_hash`  | Hash of the previous record of the run's audit trail. None in the first record.                      |
+
+A transition raises the revision by one when it changes the state, and an event makes one transition. So the
+revisions of a run's records are contiguous from 1, and an event that changes nothing writes no transition record.
 
 ### R2 Layout
 
 Proposed here: each key is written once and never overwritten. R2 bucket locks block overwrites, so this layout keeps
-them usable ([#17]). [#7] puts the patch under `runs/<run_id>/`, and [#22] names the `context/` prefix.
+them usable ([#17]). [#7] puts the patch under `runs/<run_id>/`, and [#22] names the `context/` prefix. The audit trail
+has its own prefix, `audit/`, so that a lock and a retention cover it alone
+([Audit Trail and Retention](#audit-trail-and-retention)).
 
 ```text
 runs/<run_id>/
   intent.json
   plans/<attempt>.json
-  decisions/<seq>-<gate>.json
   questions/<seq>.json          the question of a clarify outcome, while GitHub writes are off (#60)
   patches/<iteration>.patch
   context/<id>                  large tool outputs (#22), the patch of each iteration (#60)
   logs/<seq>-<gate>.log         full hard gate logs (#22)
+audit/<run_id>/
+  decisions/<seq>-<gate>.json   the decision records (#17)
+  transitions/<revision>.json   the transition records (#17)
 ```
 
 - A question is named by the `seq` of the triage decision record that asked it.
-- Each attempt of a decision gate reserves its `seq` before it calls the Decision Model. An attempt that an eviction cut
-  leaves its record under its own `seq`, and the retry takes the next one, so no key is written twice ([#60]).
+- Each attempt of a decision gate reserves its `seq` before it calls the Decision Model. An attempt that a crash cuts
+  leaves no record: its `seq` stays a gap, and the retry takes the next one, so no key is written twice ([#60], [#17]).
 - The patch of each `Coding` iteration is kept under `context/` for the Critic and the pull request review gate.
   `Publishing` copies the final one to `patches/` ([#60]).
 
@@ -1547,8 +1575,9 @@ line at error level with `"alert": "krixis.write_cap.reached"`, the repository, 
 Logs indexes the fields of a JSON log line, and a log-query alert can send matching lines by email, webhook or PagerDuty
 ([Workers Logs]). The check point logs the same alert through `tracing`, for a host with a subscriber such as the local
 runner ([#23]). The denied write fails its command with the reason, which the run's Durable Object logs as an error.
-[#16] routes the alert with the other alerts of the factory ([Alerts](#alerts)). [#17] should keep and export these logs
-with the audit trail. The deployment must keep Workers Logs on, as both `wrangler.jsonc` files set it.
+[#16] routes the alert with the other alerts of the factory ([Alerts](#alerts)). Workers Logs keeps these lines 7 days,
+as every log of the factory ([Audit Trail and Retention](#audit-trail-and-retention)). The deployment must keep Workers
+Logs on, as both `wrangler.jsonc` files set it.
 
 **Comments.** The question of a `clarify` outcome and the notice of an `Escalated` or `Closed` run are issue comments,
 with the `issues: write` token of the managed repository.
@@ -1845,25 +1874,96 @@ routes them all, and each deployment routes it to a person.
 | `krixis.audit.installation`     | The audit job                | An installation of the App that the factory does not expect.     |
 | `krixis.audit.comment`          | The audit job, once it lists | A comment of the App that no command of the factory wrote.       |
 | `krixis.audit.unreadable`       | The audit job                | The audit could not run.                                         |
+| `krixis.audit_trail.unwritten`  | The run's Durable Object     | A record of the audit trail is not in R2 yet ([#17]).            |
 
 ### Audit Trail and Retention
 
-Proposed in [#17].
+Decided in [#17]. The operator steps are in [Lock the audit trail][how-to: audit trail].
 
-- Decision records and transitions are append-only. Two options make them tamper-evident: each record carries the hash
-  of the previous one (one hash chain per run), or R2 bucket locks protect the objects.
-- R2 bucket locks prevent the deletion and the overwrite of objects, for a period or indefinitely. A rule can cover a
-  prefix. Locks do not prevent new objects. Lock rules take precedence over lifecycle rules ([R2 bucket locks]).
-- Each data kind has a retention period set in code: run artifacts, decision records, traces, logs and sandbox
-  snapshots. The values are open.
-- OpenTelemetry exports leave out or redact prompts and diffs by default.
+The audit trail of a run is its decision records and its transition records, under `audit/<run_id>/`
+([R2 Layout](#r2-layout)). It is the transition log that [ADR-0001] asks for: the run's Durable Object keeps only its
+current state, and the D1 run index is a derived view.
+
+**Both a hash chain and a bucket lock.** Each guards against what the other misses.
+
+- The chain shows a change. Each record carries the hash of the record before it, one chain per run, so a changed,
+  removed or reordered record breaks a link. A lock alone would not show a record that someone wrote with the
+  credentials of the bucket under a key that was free.
+- The lock prevents a change. Nobody can delete or overwrite a record under `audit/` for 365 days, not even with the
+  credentials of the bucket. A chain alone would show the damage, but not prevent it. Locks do not prevent new objects,
+  so the run keeps appending ([R2 bucket locks]).
+- The run's Durable Object keeps the head of the chain: the number of records and the hash of the last one. So removing
+  the last records, or writing a whole new chain, does not go unseen. The object never deletes its storage.
+
+**The chain.**
+
+- The body of a record is the canonical JSON of RFC 8785, as `krixis-decider` writes it for its cache key ([#8]).
+  `prev_hash` is the SHA-256 hash, in lower-case hexadecimal, of the stored bytes of the record before it. The verifier
+  hashes the bytes it reads, and never parses then writes them again.
+- One chain per run holds both kinds, in the order of the commits. The decision record of an event comes before the
+  transition record of the same event, which names its `seq` in `decision`.
+- A decision that the run no longer waits for is still chained: it has a decision record and no transition record.
+
+**Written in the same step as the state ([ADR-0001]).**
+
+- The commit that applies an event builds its records, links them to the head, and stores them with the new state and
+  the new head, in one SQLite transaction: an outbox. A replay of the event finds its id applied, and builds nothing.
+  Two calls of the same object can interleave while one waits on R2 ([Rules of Durable Objects]): building the records
+  in the commit keeps the chain from forking.
+- After the commit, the object appends each record of the outbox to R2, then removes it from the outbox. A key is
+  written once. An append that finds the same bytes is a retry, and succeeds. An append that finds other bytes fails.
+- A record that R2 does not take stays in the outbox. The object logs the alert `krixis.audit_trail.unwritten`, sets a
+  wake 60 seconds later at most, and appends it again then ([Alerts](#alerts)). A key that holds other bytes never
+  succeeds: the alert repeats until an operator looks.
+
+**The verifier.** `verify` in `krixis-orchestrator` walks the stored records of a run from the first, and compares the
+walk with the head that the run's storage keeps.
+
+- It accepts the gaps of `seq` by rule: each attempt of a decision gate reserves its `seq` before it calls the Decision
+  Model, and an attempt that a crash cuts leaves no record ([R2 Layout](#r2-layout)).
+- It reports a record whose link is broken, which shows a changed or removed record before it; a fork; a record that
+  the walk does not reach; a `seq` that does not grow, or a revision that is not the next; a record under another key
+  than its own; a transition whose decision is not the record before it; and a walk whose end is not the stored head.
+- A local run verifies its trail when it stops ([Local Mode](#local-mode)).
+
+**Retention.** One period per data kind, as constants of `krixis_core::retention`. The operator applies the R2 rules
+with Wrangler, and a test checks the documented commands against the constants.
+
+| Data kind                                         | Kept     | Why                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Run artifacts, `runs/`                            | 90 days  | Long enough to read back a run whose pull request is still open. A lifecycle rule deletes them, and no lock covers them: a leaked secret must stay deletable.                                                                                                                   |
+| Decision records and transition records, `audit/` | 365 days | A year covers a yearly review of the factory. A lock holds each record 365 days, and a lifecycle rule deletes it when the lock ends.                                                                                                                                            |
+| Traces                                            | 7 days   | Off: both `wrangler.jsonc` files turn Workers traces off explicitly. Turned on, Workers traces keep 7 days ([Workers traces]).                                                                                                                                                  |
+| Logs                                              | 7 days   | Workers Logs and the logs of the containers keep 7 days at most ([Workers Logs], [Observability datasets]). So does AI Gateway, for a gateway created since September 24, 2026; an older one keeps Legacy Logs until they are deleted, without payloads ([AI Gateway logging]). |
+| Sandbox snapshots                                 | Not kept | None is taken: only the `durable_object` scheduling policy takes snapshots, and the sandbox keeps the default policy ([Container snapshots]).                                                                                                                                   |
+
+- Lock rules take precedence over lifecycle rules ([R2 bucket locks]). So the rules contradict when a lifecycle rule
+  would expire a locked prefix before its lock ends, or when a lock covers `runs/`. The tests of `krixis-core` refuse
+  both.
+- The head of a chain outlives its records. A run is verified within its 365 days.
+- The D1 run index and the SQLite storage of the run's Durable Object have no retention yet. Neither holds a prompt or a
+  diff, except the conversation of an agent, in the storage of its run.
 
 ### Observability
 
-Decided by [ADR-0001].
+Decided by [ADR-0001]. The exports and the redaction rule are decided in [#17].
 
 - The run's Durable Object writes one row per run to the D1 run index on each state change ([Run Index](#run-index)).
-- Workers traces and logs are exported over OpenTelemetry ([Workers OpenTelemetry export]).
+- What leaves the Workers: the lines that they write to the console, in Workers Logs; the standard output and error of
+  the sandbox containers, in the logs of the containers; and the metadata of each model call, in the logs of AI
+  Gateway. Workers traces are off, and the Workers have no `tracing` subscriber, so the spans and events of the
+  orchestrator stay in the process. An OpenTelemetry export, if a deployment sets one in the dashboard, carries the same
+  logs ([Workers OpenTelemetry export]).
+- **The redaction rule.** No log line, span or error message holds a prompt, a model response, a diff or file contents.
+  Each of them stays in its store: the conversation in the run's Durable Object, the patch and the tool outputs in R2.
+  - An error of a reply keeps its HTTP status, and sometimes the length of its body, never a byte of the body: AI
+    Gateway, GitHub and the sandbox agent.
+  - An error that decodes JSON keeps its kind, line and column, never the message of `serde_json`, which can quote the
+    input.
+  - AI Gateway stores no request and no response body: the Worker sends `cf-aig-collect-log-payload: false`
+    ([AI Gateway logging]).
+  - The sandbox agent logs the program that it runs, never its arguments or its output.
+  - Tests of each client feed a reply that holds a marker, and check that the error does not.
 - Spans of pure computation show no duration in Rust Workers, unless they include I/O ([#21]).
 
 ## 11. Platform Constraints
@@ -1922,8 +2022,8 @@ Proposed and built in [#23]. The command is described in the [command-line refer
   already gives it the local runner. The library lets the integration tests, and the evaluation harness
   ([#34](https://github.com/mechanema/krixis/issues/34)), drive a run without the binary.
 - Local implementations:
-  - Files instead of R2 and D1, under the output directory: the artifacts under `runs/<run_id>/`, in the
-    [R2 Layout](#r2-layout), each key written once; the run index as `index/<run_id>.json`, the row of D1 with the same
+  - Files instead of R2 and D1, under the output directory: the artifacts under `runs/<run_id>/` and the audit trail
+    under `audit/<run_id>/`, in the [R2 Layout](#r2-layout), each key written once, with the same chain; the run index as `index/<run_id>.json`, the row of D1 with the same
     rule on the revision ([Run Index](#run-index)); and the storage of the
     run's Durable Object as `state/<run_id>.json`, one JSON file that each commit replaces, by a rename.
   - A local process: `krixis-sandbox-agent` runs inside the `krixis` process, on a temporary copy of the repository.
@@ -2014,7 +2114,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 | [#14] | Settled in [Managed Repositories](#managed-repositories-and-daily-write-cap): a push is checked through the managed repository it derives from, its fork is derived again by the fixed rule and must not be managed, and it counts on the cap of that repository; the cap is 20 writes a UTC day by default, in the `github` settings of the loop; the alert is a JSON error log line with `"alert": "krixis.write_cap.reached"`, which [#16] should route. A marker that someone else plants is ignored: the client trusts only a comment whose `performed_via_github_app.client_id` is the App. Still open: GitHub grants a token on any installation of the public App, so the selection bounds only the operator's accounts, and pinning the installation of each managed owner would close it; the first call to GitHub must confirm that a comment of an installation token carries `performed_via_github_app.client_id`.                                                     | [Managed Repositories](#managed-repositories-and-daily-write-cap) |
 | [#15] | Settled in [Pull Requests from a Fork](#pull-requests-from-a-fork): two tokens, one per write; a token per write that is never stored; a fork that the operator creates and the client checks. Still open: whether a token of the managed repository can open a pull request from a private fork, untested without a call to GitHub; a second App for the forks, so that no installation on a managed repository grants `contents: write`; a base branch whose name holds `/`, which the client refuses. The replies that the tests fake, to confirm on the first call to GitHub: `repository_selection` and the permissions of a token reply, `current_user_can_bypass` for an App token, rulesets of an organization read through the repository.                                                                                                                                                                                                                                 | [Pull Requests from a Fork](#pull-requests-from-a-fork)           |
 | [#16] | Settled in [Kill Switch](#kill-switch) and [Operations](#audit-job-stuck-run-detector-and-kill-switch): the switch is the key `state` of one Workers KV namespace that both Workers bind, and fails closed; a suspended run checks it again every 60 seconds by default; the cron jobs run in `krixis-worker`, with its credentials only; the audit reads `GET /app/installations` and the issue comments of each managed repository, not the Events API; a run is stuck when its earliest timer is over 30 minutes late; the alerts are JSON log lines that one query on `alert` routes; the detector reads the D1 run index ([#74]). Still open: the listing of the App's comments, with a read-only token and a read route on the ledger; the audit of pushes and pull requests; Cloudflare documents no read-only KV binding, so the ingress could write the switch. Whether removing `krixis/run` cancels the run: see [Removing the Label](#removing-the-label) ([ADR-0003]). | [Operations](#10-operations)                                      |
-| [#17] | Hash chain, bucket locks or both. Retention values. Redaction rules for exports.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | [Audit Trail](#audit-trail-and-retention)                         |
+| [#17] | Settled in [Audit Trail and Retention](#audit-trail-and-retention) and [Observability](#observability): both a hash chain per run, anchored in the run's Durable Object, and a bucket lock on `audit/`; one retention per data kind, in `krixis_core::retention`; no log line, span or error holds a prompt, a model response, a diff or file contents, and traces are off. Still open: the retention of the D1 run index and of the storage of a run's Durable Object; a verifier that runs on its own, such as a step of the audit job; the push and pull request audit against the ledger ([#16]).                                                                                                                                                                                                                                                                                                                                                                               | [Audit Trail](#audit-trail-and-retention)                         |
 | [#18] | The calibrated thresholds of each provider, model and rubric version ([#50]). The full question list of each rubric, and how many questions one call may carry ([#50], [#21]). The maintainer's review of the departures listed in [Resolution of #18](#resolution-of-18).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | [Decision Gates](#decision-gates)                                 |
 | [#19] | The maintainer's answer on [Removing the Label](#removing-the-label). The default budget and maximum duration. The number of command retries and their delays. How a resume comment or a label removal finds its run: the `run_id` digests the label's delivery id, and each of these events has its own.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | [Run Lifecycle](#6-run-lifecycle)                                 |
 | [#20] | The digest and its inputs for each trigger kind. Retry, backoff and dead-letter settings. Where an issue-triggered intent gets its `allowed_paths`, `forbidden_paths` and budget.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | [`run_id`](#run_id)                                               |
@@ -2034,8 +2134,8 @@ Every issue below is open. Its proposal is described in the sections above, and 
   - [Cron Triggers], [Workers Logs], [Workers: performance], [Rules of Durable Objects]
   - [D1: migrations], [D1: type conversion]
   - [Workers KV: how KV works], [Workers KV: read], [Wrangler: KV commands], [Wrangler: automatic provisioning]
-  - [R2 bucket locks]
-  - [Workers OpenTelemetry export]
+  - [R2 bucket locks], [Container snapshots]
+  - [Workers OpenTelemetry export], [Workers traces], [Observability datasets], [AI Gateway logging]
 - `workers-rs` v0.9.0: [release](https://github.com/cloudflare/workers-rs/releases/tag/v0.9.0),
   [workers-rs `worker-macros`], [workers-rs `queue.rs`], [workers-rs `container.rs`], [workers-rs `secret_store.rs`]
 - Signing: [W3C: Web Cryptography API], [RUSTSEC-2023-0071], [create-pull-request: push to a fork]
@@ -2103,9 +2203,14 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [Wrangler: automatic provisioning]: https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning
 [GitHub: list installations]: https://docs.github.com/en/rest/apps/apps#list-installations-for-the-authenticated-app
 [GitHub: events]: https://docs.github.com/en/rest/activity/events
+[how-to: audit trail]: how-to/lock-the-audit-trail.md
 [how-to: shut off the factory]: how-to/shut-off-the-factory.md
 [R2 bucket locks]: https://developers.cloudflare.com/r2/buckets/bucket-locks/
 [Workers OpenTelemetry export]: https://developers.cloudflare.com/observability/export/opentelemetry/
+[Workers traces]: https://developers.cloudflare.com/workers/observability/traces/
+[Observability datasets]: https://developers.cloudflare.com/observability/logs/datasets/
+[Container snapshots]: https://developers.cloudflare.com/containers/guides/snapshots/
+[AI Gateway logging]: https://developers.cloudflare.com/ai-gateway/observability/logging/
 [workers-rs `worker-macros`]: https://github.com/cloudflare/workers-rs/blob/v0.9.0/worker-macros/src/lib.rs
 [workers-rs `queue.rs`]: https://github.com/cloudflare/workers-rs/blob/v0.9.0/worker/src/queue.rs
 [workers-rs `container.rs`]: https://github.com/cloudflare/workers-rs/blob/v0.9.0/worker/src/container.rs

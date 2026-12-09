@@ -1,20 +1,24 @@
 // SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The keys of the run artifacts: section 8 of the specification, "R2 Layout".
+//! The keys of the run artifacts and of the audit trail: section 8 of the specification, "R2
+//! Layout".
 //!
 //! ```text
 //! runs/<run_id>/
 //!   intent.json
 //!   plans/<attempt>.json
-//!   decisions/<seq>-<gate>.json
 //!   questions/<seq>.json          the question of a `clarify` outcome, <seq> of its decision
 //!   patches/<iteration>.patch
 //!   context/<id>                  working data: the patch of each iteration (#22 adds tool outputs)
+//! audit/<run_id>/
+//!   decisions/<seq>-<gate>.json   the decision records
+//!   transitions/<revision>.json   the transition records
 //! ```
 //!
 //! Each key is written once and never overwritten. A run id holds only `[a-z0-9-]`, so every key
-//! is safe in R2.
+//! is safe in R2. The audit trail has its own prefix: a bucket lock holds `audit/` and not
+//! `runs/` (issue #17).
 
 use krixis_core::gate::Gate;
 use krixis_core::id::RunId;
@@ -31,10 +35,28 @@ pub fn plan(run: &RunId, attempt: u32) -> String {
     format!("runs/{run}/plans/{attempt}.json")
 }
 
-/// `runs/<run_id>/decisions/<seq>-<gate>.json`.
+/// The folder of the decision records in the trail of a run.
+pub const DECISIONS: &str = "decisions/";
+
+/// The folder of the transition records in the trail of a run.
+pub const TRANSITIONS: &str = "transitions/";
+
+/// `audit/<run_id>/`: the audit trail of a run.
+#[must_use]
+pub fn audit(run: &RunId) -> String {
+    format!("audit/{run}/")
+}
+
+/// `audit/<run_id>/decisions/<seq>-<gate>.json`: a decision record.
 #[must_use]
 pub fn decision(run: &RunId, seq: u64, gate: Gate) -> String {
-    format!("runs/{run}/decisions/{seq}-{}.json", gate_name(gate))
+    format!("audit/{run}/{DECISIONS}{seq}-{}.json", gate_name(gate))
+}
+
+/// `audit/<run_id>/transitions/<revision>.json`: the transition record of a revision of the run.
+#[must_use]
+pub fn transition(run: &RunId, revision: u64) -> String {
+    format!("audit/{run}/{TRANSITIONS}{revision}.json")
 }
 
 /// `runs/<run_id>/questions/<seq>.json`: the question of a `clarify` outcome, named by the `seq`
@@ -73,17 +95,19 @@ mod tests {
     use krixis_core::id::RunId;
     use similar_asserts::assert_eq;
 
-    use super::{decision, gate_name, intent, patch, working_patch};
+    use super::{audit, decision, gate_name, intent, patch, transition, working_patch};
 
     #[test]
     fn keys_follow_the_layout_of_section_8() {
         let run = RunId::new("krixis-abc").expect("the run id should be valid");
 
         assert_eq!(intent(&run), "runs/krixis-abc/intent.json");
+        assert_eq!(audit(&run), "audit/krixis-abc/");
         assert_eq!(
             decision(&run, 3, Gate::ToolWatchdog),
-            "runs/krixis-abc/decisions/3-tool_watchdog.json"
+            "audit/krixis-abc/decisions/3-tool_watchdog.json"
         );
+        assert_eq!(transition(&run, 2), "audit/krixis-abc/transitions/2.json");
         assert_eq!(patch(&run, 2), "runs/krixis-abc/patches/2.patch");
         assert_eq!(
             working_patch(&run, 2),

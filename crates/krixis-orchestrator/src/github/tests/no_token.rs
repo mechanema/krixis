@@ -191,6 +191,7 @@ fn no_github_credential_reaches_the_sandbox_the_logs_the_artifacts_or_the_state(
             clock: &harness.clock,
             github: &client,
             switch: &FixedSwitch(KillSwitch::Off),
+            trail: &harness.trail,
         },
         &harness.settings,
     );

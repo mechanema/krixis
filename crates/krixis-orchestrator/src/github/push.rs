@@ -85,6 +85,7 @@ use super::read::{RunBase, reference_commit};
 use super::repository::Repository;
 use super::route::{NewPullRequest, PullRequestText, branch, head};
 use super::token::InstallationToken;
+use crate::redact::JsonError;
 
 /// The largest file that the push reads or writes, in bytes: an old file whose content the patch
 /// needs, or a new one. The JSON of a blob holds it in base64, and the Worker holds that whole, so
@@ -297,7 +298,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
                     .await?;
                 Ok(Written::Found)
             }
-            None => Err(status_error(reply.status, &reply.body, what)),
+            None => Err(status_error(reply.status, what)),
         }
     }
 
@@ -361,7 +362,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         let commit: CommitReply =
             serde_json::from_slice(&reply.body).map_err(|error| GitHubError::Decode {
                 what,
-                detail: error.to_string(),
+                detail: JsonError::of(&error).to_string(),
             })?;
         if commit.sha != sha {
             return Err(GitHubError::Decode {
@@ -391,7 +392,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
             let tree: TreeReply =
                 serde_json::from_slice(&reply.body).map_err(|error| GitHubError::Decode {
                     what,
-                    detail: error.to_string(),
+                    detail: JsonError::of(&error).to_string(),
                 })?;
             if tree.truncated {
                 return Err(GitHubError::Decode {
@@ -542,7 +543,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         let blob: BlobReply =
             serde_json::from_slice(&reply.body).map_err(|error| GitHubError::Decode {
                 what,
-                detail: error.to_string(),
+                detail: JsonError::of(&error).to_string(),
             })?;
         if blob.encoding != "base64" {
             return Err(GitHubError::Decode {
@@ -600,7 +601,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         let created: ShaReply =
             serde_json::from_slice(&reply.body).map_err(|error| GitHubError::Decode {
                 what,
-                detail: error.to_string(),
+                detail: JsonError::of(&error).to_string(),
             })?;
         let expected = blob_id(content);
         if created.sha != expected {
@@ -641,7 +642,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         let tree: ShaReply =
             serde_json::from_slice(&reply.body).map_err(|error| GitHubError::Decode {
                 what,
-                detail: error.to_string(),
+                detail: JsonError::of(&error).to_string(),
             })?;
         Ok(tree.sha)
     }
@@ -686,7 +687,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         let commit: CommitReply =
             serde_json::from_slice(&reply.body).map_err(|error| GitHubError::Decode {
                 what,
-                detail: error.to_string(),
+                detail: JsonError::of(&error).to_string(),
             })?;
         let parents: Vec<&str> = commit
             .parents
@@ -798,7 +799,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         if self.find_pull_request(token, plan, now).await? {
             return Ok(Written::Found);
         }
-        Err(status_error(reply.status, &reply.body, what))
+        Err(status_error(reply.status, what))
     }
 
     /// Whether a pull request from the branch of the run on the fork to the base exists, in any
@@ -824,7 +825,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
         let pulls: Vec<PullReply> =
             serde_json::from_slice(&reply.body).map_err(|error| GitHubError::Decode {
                 what,
-                detail: error.to_string(),
+                detail: JsonError::of(&error).to_string(),
             })?;
         let mut found = false;
         for pull in pulls {

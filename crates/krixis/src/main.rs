@@ -160,6 +160,23 @@ fn summary(outcome: &Outcome, out: &OutputDir) -> String {
         ));
     }
     lines.push(format!("artifacts: {}", out.run_dir(run).display()));
+    let trail = &outcome.trail;
+    let status = if trail.is_intact() {
+        "intact"
+    } else {
+        "broken"
+    };
+    lines.push(format!(
+        "audit trail: {} ({} records, {status})",
+        out.audit_dir(run).display(),
+        trail.head.length
+    ));
+    if !trail.gaps.is_empty() {
+        lines.push(format!("  decision seq with no record: {:?}", trail.gaps));
+    }
+    for finding in &trail.findings {
+        lines.push(format!("  {finding:?}"));
+    }
     lines.push(format!("run storage: {}", out.state(run).display()));
     lines.push(format!("run index: {}", out.index().path(run).display()));
     let mut text = lines.join("\n");

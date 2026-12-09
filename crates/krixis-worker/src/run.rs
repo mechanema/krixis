@@ -64,6 +64,7 @@ use krixis_core::run::{EscalationReason, Event, Phase, Start};
 use krixis_core::units::Timestamp;
 use krixis_orchestrator::{
     IndexError, IndexRow, Intent, LoopError, Orchestrator, Ports, Report, RunIndex as _, Settings,
+    TRAIL_ALERT,
 };
 use krixis_sandbox_client::container::{self, AGENT_BINARY, ContainerTransport};
 use krixis_sandbox_client::protocol::{
@@ -229,6 +230,7 @@ impl RunObject {
                 clock: &WorkerClock,
                 github: &github,
                 switch: &switch,
+                trail: &artifacts,
             },
             &settings,
         );
@@ -277,6 +279,7 @@ impl RunObject {
                 clock: &WorkerClock,
                 github: &github,
                 switch: &switch,
+                trail: &artifacts,
             },
             &settings,
         );
@@ -343,6 +346,24 @@ fn stuck_alert(report: &Report) -> Option<serde_json::Value> {
         })
 }
 
+/// One JSON line per record of the audit trail that a call could not append (issue #17): the
+/// alert [`TRAIL_ALERT`]. The record stays in the outbox of the run, and a later wake appends it.
+fn trail_alerts(report: &Report) -> Vec<serde_json::Value> {
+    report
+        .trail_errors
+        .iter()
+        .map(|error| {
+            serde_json::json!({
+                "alert": TRAIL_ALERT,
+                "message": "a record of the audit trail is not in R2 yet: the run appends it \
+                            again",
+                "run": report.run_id.as_ref().map(RunId::as_str),
+                "error": error,
+            })
+        })
+        .collect()
+}
+
 /// What the answer to a delivery says.
 #[derive(Debug, Serialize)]
 struct Summary {
@@ -359,14 +380,17 @@ fn summary(report: &Report) -> Summary {
     }
 }
 
-/// Logs what a call of the loop did: each state change, and the alert [`STUCK_ALERT`] of a run
-/// escalated as stuck. A row of the run index that a report asks for again is no change, and
+/// Logs what a call of the loop did: each state change, the alert [`STUCK_ALERT`] of a run
+/// escalated as stuck, and the alert [`TRAIL_ALERT`] of a record of the audit trail not appended. A row of the run index that a report asks for again is no change, and
 /// logs nothing. The row is written apart, by the object.
 fn log(report: &Report) {
     for phase in &report.phase_changes {
         console_log!("the run is now {}", phase.name());
     }
     if let Some(alert) = stuck_alert(report) {
+        console_error!("{alert}");
+    }
+    for alert in trail_alerts(report) {
         console_error!("{alert}");
     }
     for dropped in &report.dropped {
@@ -527,7 +551,7 @@ mod tests {
     use krixis_orchestrator::{IndexError, IndexRow, Report};
     use similar_asserts::assert_eq;
 
-    use super::{index_failure, stuck_alert};
+    use super::{index_failure, stuck_alert, trail_alerts};
 
     fn row(phase: Phase, revision: u64) -> IndexRow {
         IndexRow {
@@ -597,5 +621,22 @@ mod tests {
         };
 
         assert_eq!(stuck_alert(&report), None);
+    }
+
+    #[test]
+    fn a_record_of_the_trail_not_appended_logs_one_alert_line() {
+        let report = Report {
+            run_id: RunId::new("krixis-a").ok(),
+            trail_errors: Vec::from(["the audit trail failed: R2 is down".to_owned()]),
+            ..Report::default()
+        };
+
+        let alerts = trail_alerts(&report);
+
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0]["alert"], "krixis.audit_trail.unwritten");
+        assert_eq!(alerts[0]["run"], "krixis-a");
+        assert!(!alerts[0].to_string().contains('\n'), "one line");
+        assert!(trail_alerts(&Report::default()).is_empty());
     }
 }

@@ -164,11 +164,29 @@ fn a_local_run_goes_from_triage_to_the_patch() {
         files(&output.run_dir(&outcome.run_id)),
         vec![
             "context/patch-1.patch".to_owned(),
-            "decisions/1-triage.json".to_owned(),
-            "decisions/2-plan.json".to_owned(),
             "intent.json".to_owned(),
             "plans/1.json".to_owned(),
         ]
+    );
+
+    // The audit trail holds the decision records and one transition record per state change, in
+    // one chain that the verifier walks against the head the run storage keeps.
+    let trail = files(&output.audit_dir(&outcome.run_id));
+    assert_eq!(
+        trail
+            .iter()
+            .filter(|file| file.starts_with("decisions/"))
+            .collect::<Vec<_>>(),
+        ["decisions/1-triage.json", "decisions/2-plan.json"]
+    );
+    assert!(
+        trail.contains(&"transitions/1.json".to_owned()),
+        "the start should be a transition: {trail:?}"
+    );
+    assert!(outcome.trail.is_intact(), "{:?}", outcome.trail.findings);
+    assert_eq!(
+        outcome.trail.head.length,
+        u64::try_from(trail.len()).expect("a small count")
     );
     let plan: serde_json::Value = serde_json::from_slice(
         &fs::read(output.artifact(&format!("runs/{RUN}/plans/1.json"))).expect("should read"),
