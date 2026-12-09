@@ -14,3 +14,4 @@ mod run;
 mod secret_scan;
 mod seed;
 mod tools;
+mod trail;

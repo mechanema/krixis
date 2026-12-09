@@ -14,6 +14,7 @@ use futures_util::StreamExt as _;
 use krixis_agent::gateway::AiGateway;
 use krixis_agent::{MessagesRequest, MessagesResponse, ModelClient};
 use krixis_core::decision::ProviderRef;
+use krixis_core::id::RunId;
 use krixis_core::units::Timestamp;
 use krixis_decider::{Context, DecideError, Decider, ModelAnswers, Rubric, TransportError};
 use krixis_orchestrator::gateway::{
@@ -23,8 +24,8 @@ use krixis_orchestrator::github::{
     ArchiveLink, DownloadReply, GitHubHttp, Method as GitHubMethod, RedirectReply,
 };
 use krixis_orchestrator::{
-    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, Clock, Sandbox, SandboxError,
-    Stored, WorkspaceOrigin,
+    ArchiveError, ArchiveStream, ArtifactError, ArtifactStore, AuditTrail, Clock, Sandbox,
+    SandboxError, Stored, StoredRecord, TrailError, WorkspaceOrigin, layout,
 };
 use krixis_sandbox_client::container::{self, ContainerTransport};
 use krixis_sandbox_client::protocol::{
@@ -249,6 +250,66 @@ impl ArtifactStore for R2Artifacts {
             .map(Some)
             .map_err(|error| ArtifactError(format!("cannot read {key}: {error}")))
     }
+}
+
+/// The audit trail in R2, under `audit/` in the bucket of the run artifacts (issue #17). A bucket
+/// lock holds that prefix: an overwrite or a delete of a record fails.
+impl AuditTrail for R2Artifacts {
+    async fn append(&self, key: &str, body: &[u8]) -> Result<(), TrailError> {
+        let same = |stored: Vec<u8>| {
+            if stored == body {
+                Ok(())
+            } else {
+                Err(TrailError::Conflict {
+                    key: key.to_owned(),
+                })
+            }
+        };
+        if let Some(stored) = self.get(key).await.map_err(trail_error)? {
+            return same(stored);
+        }
+        if let Err(error) = self.bucket.put(key, body.to_vec()).execute().await {
+            // A delivery and a wake of the run can flush the same record at once: the write that
+            // comes second is refused by the bucket lock, and finds the record of the first.
+            return match self.get(key).await.map_err(trail_error)? {
+                Some(stored) => same(stored),
+                None => Err(TrailError::Backend(format!("cannot write {key}: {error}"))),
+            };
+        }
+        Ok(())
+    }
+
+    async fn list(&self, run: &RunId) -> Result<Vec<StoredRecord>, TrailError> {
+        let prefix = layout::audit(run);
+        let mut records = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut listing = self.bucket.list().prefix(prefix.clone());
+            if let Some(cursor) = cursor.take() {
+                listing = listing.cursor(cursor);
+            }
+            let page = listing
+                .execute()
+                .await
+                .map_err(|error| TrailError::Backend(format!("cannot list {prefix}: {error}")))?;
+            for object in page.objects() {
+                let key = object.key();
+                let body =
+                    self.get(&key).await.map_err(trail_error)?.ok_or_else(|| {
+                        TrailError::Backend(format!("{key} is listed, not stored"))
+                    })?;
+                records.push(StoredRecord { key, body });
+            }
+            cursor = page.cursor().filter(|_| page.truncated());
+            if cursor.is_none() {
+                return Ok(records);
+            }
+        }
+    }
+}
+
+fn trail_error(error: ArtifactError) -> TrailError {
+    TrailError::Backend(error.0)
 }
 
 /// One HTTP request with the `Fetch` API of the Worker: the model calls through AI Gateway, and the
@@ -485,5 +546,48 @@ impl Decider for NoDecider {
         Err(DecideError::Transport(TransportError::new(
             "no Decision Model provider is configured yet (issue #50)",
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use krixis_core::retention::{ARTIFACTS_BUCKET, DataKind, Retention};
+
+    use super::ARTIFACTS_BINDING;
+
+    const WORKER: &str = include_str!("../wrangler.jsonc");
+    const INGRESS: &str = include_str!("../../krixis-ingress/wrangler.jsonc");
+
+    #[test]
+    fn the_bucket_of_wrangler_is_the_bucket_of_the_retention_rules() {
+        let binding = format!(
+            "{{\n      \"binding\": \"{ARTIFACTS_BINDING}\",\n      \"bucket_name\": \"{ARTIFACTS_BUCKET}\"\n    }}"
+        );
+
+        assert!(
+            WORKER.contains(&binding),
+            "wrangler.jsonc should bind {ARTIFACTS_BUCKET} as {ARTIFACTS_BINDING}: the lock and \
+             lifecycle rules of docs/how-to/lock-the-audit-trail.md name that bucket"
+        );
+    }
+
+    #[test]
+    fn both_workers_keep_traces_off() {
+        for (name, wrangler) in [("krixis-worker", WORKER), ("krixis-ingress", INGRESS)] {
+            assert!(
+                wrangler.contains("\"traces\": {\n      \"enabled\": false\n    }"),
+                "{name} should turn Workers traces off explicitly"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sandbox_takes_no_snapshot() {
+        // Snapshots need the `durable_object` scheduling policy; the default policy takes none.
+        assert!(
+            !WORKER.contains("\"scheduling_policy\""),
+            "the container of krixis-worker should keep the default scheduling policy"
+        );
+        assert_eq!(DataKind::SandboxSnapshots.retention(), Retention::NotKept);
     }
 }

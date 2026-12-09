@@ -36,6 +36,7 @@ use crate::ports::{
 };
 use crate::settings::{GitHubWriteSettings, HardGateCommands, Rubrics, SandboxSettings, Settings};
 use crate::store::{Commit, MemoryStore, RunStore, Snapshot, StoreError};
+use crate::trail::{AuditTrail, MemoryTrail, StoredRecord, TrailError, Verification, verify};
 
 /// The time of the first event of each test.
 pub(crate) const T0: Timestamp = Timestamp(1_000_000);
@@ -632,6 +633,41 @@ impl KillSwitchSource for TestSwitch {
     }
 }
 
+/// An audit trail that fails every append while it is down, the way R2 can be.
+#[derive(Default)]
+pub(crate) struct FlakyTrail {
+    inner: MemoryTrail,
+    down: Cell<bool>,
+}
+
+impl FlakyTrail {
+    /// Fails every append from now, or no more.
+    pub(crate) fn set_down(&self, down: bool) {
+        self.down.set(down);
+    }
+
+    pub(crate) fn keys(&self) -> Vec<String> {
+        self.inner.keys()
+    }
+
+    pub(crate) fn body(&self, key: &str) -> Option<Vec<u8>> {
+        self.inner.body(key)
+    }
+}
+
+impl AuditTrail for FlakyTrail {
+    async fn append(&self, key: &str, body: &[u8]) -> Result<(), TrailError> {
+        if self.down.get() {
+            return Err(TrailError::Backend("R2 is down".to_owned()));
+        }
+        self.inner.append(key, body).await
+    }
+
+    async fn list(&self, run: &RunId) -> Result<Vec<StoredRecord>, TrailError> {
+        self.inner.list(run).await
+    }
+}
+
 /// A run with its ports.
 pub(crate) struct Harness<M, D> {
     pub(crate) store: FlakyStore,
@@ -642,6 +678,7 @@ pub(crate) struct Harness<M, D> {
     pub(crate) clock: TestClock,
     pub(crate) github: TestGitHub,
     pub(crate) switch: TestSwitch,
+    pub(crate) trail: FlakyTrail,
     pub(crate) settings: Settings,
 }
 
@@ -659,6 +696,7 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
             },
             github: TestGitHub::default(),
             switch: TestSwitch::default(),
+            trail: FlakyTrail::default(),
             settings: settings(),
         }
     }
@@ -677,6 +715,7 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
         TestClock,
         TestGitHub,
         TestSwitch,
+        FlakyTrail,
     > {
         Orchestrator::new(
             Ports {
@@ -688,6 +727,7 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
                 clock: &self.clock,
                 github: &self.github,
                 switch: &self.switch,
+                trail: &self.trail,
             },
             &self.settings,
         )
@@ -739,6 +779,13 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
 
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.store.load().expect("the storage should load")
+    }
+
+    /// What the verifier finds in the trail of the run, against the head that the storage holds.
+    pub(crate) fn verify_trail(&self) -> Verification {
+        let records =
+            pollster::block_on(self.trail.list(&run_id())).expect("the trail should list");
+        verify(&run_id(), &records, Some(&self.snapshot().chain))
     }
 }
 

@@ -127,7 +127,7 @@ mod tests {
         assert!(
             configs[0]
                 .1
-                .contains("\"observability\": {\n    \"enabled\": true\n  }"),
+                .contains("\"observability\": {\n    \"enabled\": true,\n"),
             "krixis-worker should keep Workers Logs on: its alerts are log lines"
         );
         for (name, wrangler) in configs {

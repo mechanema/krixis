@@ -41,6 +41,7 @@ use super::repository::{Repository, check_branch};
 use super::token::{InstallationToken, Permissions};
 use super::{API_URL, GitHubError, USER_AGENT};
 use crate::gateway::HttpError;
+use crate::redact::JsonError;
 
 /// Why the download of an archive failed, whatever the host said: its message could quote the
 /// link, which carries a credential.
@@ -89,7 +90,8 @@ struct ReferenceObject {
 
 /// The commit that the reply of a reference points at, if it is a commit.
 pub(super) fn reference_commit(reply: &[u8]) -> Result<String, String> {
-    let reply: ReferenceReply = serde_json::from_slice(reply).map_err(|error| error.to_string())?;
+    let reply: ReferenceReply =
+        serde_json::from_slice(reply).map_err(|error| JsonError::of(&error).to_string())?;
     if reply.object.kind != "commit" {
         return Err(format!(
             "the reference points at a {}, not a commit",
@@ -184,11 +186,10 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
                 source: HttpError(DOWNLOAD_FAILED.to_owned()),
             })?;
         if reply.status != 200 {
-            // The body is dropped too: an error page could quote the link.
+            // No byte of the body is kept: an error page could quote the link.
             return Err(GitHubError::Status {
                 what,
                 status: reply.status,
-                preview: String::new(),
             });
         }
         tracing::info!(repository = %request.managed, %commit, "downloading the archive of the target commit");
@@ -241,7 +242,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
                 let reply: RepositoryReply =
                     serde_json::from_slice(&reply.body).map_err(|error| GitHubError::Decode {
                         what,
-                        detail: error.to_string(),
+                        detail: JsonError::of(&error).to_string(),
                     })?;
                 check_branch(&reply.default_branch)
                     .map_err(|error| GitHubError::InvalidBase(error.to_string()))?;
@@ -283,7 +284,7 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubClient<H, K, G> {
             .await
             .map_err(|source| GitHubError::Unreachable { what, source })?;
         if reply.status != 302 {
-            return Err(status_error(reply.status, &reply.body, what));
+            return Err(status_error(reply.status, what));
         }
         match reply.location {
             Some(link) if link.is_https() => Ok(link),

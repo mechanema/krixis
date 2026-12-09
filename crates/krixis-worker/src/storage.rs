@@ -10,6 +10,11 @@
 //! | `conversations`  | The conversation of each agent, as JSON.                                |
 //! | `commands`       | Each attempt of a command that waits for a result, with its marker.     |
 //! | `schedule`       | The rows of the schedule table: a slot and its due time, in ms.         |
+//! | `chain`          | One row: the head of the hash chain of the audit trail, as JSON (#17).  |
+//! | `trail_outbox`   | The records of the audit trail not yet appended to R2, in chain order.  |
+//!
+//! The head of the chain stays here for as long as the object's storage: the object never
+//! deletes it, so the verifier of the trail can check the records in R2 against it.
 //!
 //! A commit runs in `ctx.storage.transactionSync()`: the documentation of the SQLite storage API
 //! says that `sql.exec()` cannot run `BEGIN TRANSACTION`, and that a callback of `transactionSync`
@@ -24,7 +29,7 @@ use krixis_core::id::EventId;
 use krixis_core::units::Timestamp;
 use krixis_orchestrator::{
     Attempt, Commit, Dispatch, Row, RunStore, ScheduleChange, Slot, Snapshot, StoreError,
-    agent_name,
+    TrailEntry, agent_name,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen::closure::Closure;
@@ -33,13 +38,16 @@ use worker::js_sys::{Function, Reflect};
 use worker::{SqlStorage, SqlStorageValue, Storage};
 
 /// The schema of the run, created when the object starts. Each statement is idempotent.
-const SCHEMA: [&str; 5] = [
+const SCHEMA: [&str; 7] = [
     "CREATE TABLE IF NOT EXISTS run (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT, context TEXT)",
     "CREATE TABLE IF NOT EXISTS applied_events (id TEXT PRIMARY KEY)",
     "CREATE TABLE IF NOT EXISTS conversations (agent TEXT PRIMARY KEY, conversation TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS commands (command INTEGER NOT NULL, attempt INTEGER NOT NULL, \
      dispatch TEXT NOT NULL, PRIMARY KEY (command, attempt))",
     "CREATE TABLE IF NOT EXISTS schedule (slot TEXT PRIMARY KEY, due INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS chain (id INTEGER PRIMARY KEY CHECK (id = 1), head TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS trail_outbox (key TEXT PRIMARY KEY, position INTEGER NOT NULL, \
+     body TEXT NOT NULL)",
 ];
 
 /// One statement of a commit, with its bindings.
@@ -145,6 +153,37 @@ impl SqlStore {
                 ),
             });
         }
+        if let Some(chain) = &commit.chain {
+            statements.push((
+                "INSERT OR REPLACE INTO chain (id, head) VALUES (1, ?)",
+                vec![serde_json::to_string(chain)?.into()],
+            ));
+            // The position of a record is its place in the chain, from 1. A key that is already in
+            // the outbox fails the transaction: a record is built once.
+            let first = chain
+                .length
+                .saturating_sub(u64::try_from(commit.appended.len()).unwrap_or(u64::MAX));
+            for (position, entry) in (first.saturating_add(1)..).zip(&commit.appended) {
+                statements.push((
+                    "INSERT INTO trail_outbox (key, position, body) VALUES (?, ?, ?)",
+                    vec![
+                        entry.key.as_str().into(),
+                        integer(position)?,
+                        entry.body.as_str().into(),
+                    ],
+                ));
+            }
+        } else if !commit.appended.is_empty() {
+            return Err(StoreError::Invalid(
+                "records of the audit trail without the head of the chain".to_owned(),
+            ));
+        }
+        for key in &commit.flushed {
+            statements.push((
+                "DELETE FROM trail_outbox WHERE key = ?",
+                vec![key.as_str().into()],
+            ));
+        }
         Ok(statements)
     }
 
@@ -213,12 +252,29 @@ impl RunStore for SqlStore {
             .iter()
             .map(|row| schedule_row(row))
             .collect::<Result<_, _>>()?;
+        let chain = self
+            .rows("SELECT head FROM chain WHERE id = 1", Vec::new())?
+            .first()
+            .map(|row| json_column(row, 0))
+            .transpose()?
+            .flatten()
+            .unwrap_or_default();
+        let unflushed = self
+            .rows(
+                "SELECT key, body FROM trail_outbox ORDER BY position",
+                Vec::new(),
+            )?
+            .iter()
+            .map(|row| trail_entry(row))
+            .collect::<Result<_, _>>()?;
         Ok(Snapshot {
             run,
             context,
             conversations,
             dispatches,
             schedule,
+            chain,
+            unflushed,
         })
     }
 
@@ -290,6 +346,18 @@ fn schedule_row(row: &[SqlStorageValue]) -> Result<Row, StoreError> {
         }
         other => Err(StoreError::Invalid(format!(
             "invalid schedule row {other:?}"
+        ))),
+    }
+}
+
+fn trail_entry(row: &[SqlStorageValue]) -> Result<TrailEntry, StoreError> {
+    match row {
+        [SqlStorageValue::String(key), SqlStorageValue::String(body)] => Ok(TrailEntry {
+            key: key.clone(),
+            body: body.clone(),
+        }),
+        other => Err(StoreError::Invalid(format!(
+            "invalid row of the trail outbox {other:?}"
         ))),
     }
 }

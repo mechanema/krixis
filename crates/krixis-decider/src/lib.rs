@@ -47,7 +47,7 @@ pub use answers::{
     Confidence, ModelAnswers, QuestionRecord, Response, UnreadableReason, ValueError,
 };
 pub use cache_key::{CacheKey, CacheKeyError};
-pub use canonical::CanonicalJsonError;
+pub use canonical::{CanonicalJsonError, to_canonical_json};
 pub use context::Context;
 pub use decider::{DecideError, Decider};
 pub use fallback::{FallbackDecider, Generation, GenerationRequest, Transport, TransportError};

@@ -42,14 +42,13 @@ use krixis_agent::gateway::{AUTHORIZATION_HEADER, AiGateway, HEADERS};
 use krixis_agent::{MessagesRequest, MessagesResponse, ModelClient};
 use serde_json::Value;
 
+use crate::redact::JsonError;
+
 /// The error code of AI Gateway when a request needs a provider key and the gateway has none.
 pub const PROVIDER_KEY_MISSING: u64 = 2044;
 
 /// The header that sets the timeout of a request, in milliseconds.
 pub const REQUEST_TIMEOUT_HEADER: &str = "cf-aig-request-timeout";
-
-/// How many bytes of an error reply an error keeps.
-const PREVIEW_LIMIT: usize = 512;
 
 /// How deep the search for an error code goes in a JSON body.
 const MAX_DEPTH: usize = 4;
@@ -123,17 +122,19 @@ pub enum GatewayError {
          falls back to Unified Billing"
     )]
     ProviderKeyMissing,
-    /// Another HTTP error, from the gateway or from Anthropic.
-    #[error("AI Gateway answered HTTP {status}: {preview}")]
+    /// Another HTTP error, from the gateway or from Anthropic. The error keeps the length of the
+    /// body, not the body, which can quote the request ([`crate::redact`]).
+    #[error("AI Gateway answered HTTP {status}, with a body of {length} bytes")]
     Status {
         /// The HTTP status.
         status: u16,
-        /// The first bytes of the body.
-        preview: String,
+        /// The length of the body, in bytes.
+        length: usize,
     },
-    /// A 2XX reply that is not a Messages API reply.
+    /// A 2XX reply that is not a Messages API reply. The error keeps the position, not the
+    /// message of `serde_json`, which quotes the reply ([`crate::redact`]).
     #[error("cannot decode the reply of the Messages API: {0}")]
-    Decode(#[source] serde_json::Error),
+    Decode(#[source] JsonError),
 }
 
 /// The model client of the run, through AI Gateway.
@@ -177,7 +178,8 @@ impl<H: Http> ModelClient for GatewayClient<H> {
             .await
             .map_err(GatewayError::Unreachable)?;
         if (200..300).contains(&reply.status) {
-            return serde_json::from_slice(&reply.body).map_err(GatewayError::Decode);
+            return serde_json::from_slice(&reply.body)
+                .map_err(|error| GatewayError::Decode(error.into()));
         }
         Err(error_of(&reply))
     }
@@ -191,10 +193,9 @@ fn error_of(reply: &HttpReply) -> GatewayError {
     if reply.status == 400 && code {
         return GatewayError::ProviderKeyMissing;
     }
-    let end = reply.body.len().min(PREVIEW_LIMIT);
     GatewayError::Status {
         status: reply.status,
-        preview: String::from_utf8_lossy(&reply.body[..end]).into_owned(),
+        length: reply.body.len(),
     }
 }
 
@@ -349,6 +350,21 @@ mod tests {
             matches!(result, Err(GatewayError::Status { status: 529, .. })),
             "got {result:?}"
         );
+    }
+
+    #[test]
+    fn an_error_keeps_no_byte_of_the_reply() {
+        let secret = "the model reply quotes a private file";
+        let refused = recorder(500, &json!({"error": {"message": secret}}));
+        let malformed = recorder(200, &json!({"content": secret}));
+
+        for http in [refused, malformed] {
+            let error = pollster::block_on(client(&http).send(&request()))
+                .expect_err("the reply should fail the call");
+
+            assert!(!error.to_string().contains(secret), "{error}");
+            assert!(!format!("{error:?}").contains(secret), "{error:?}");
+        }
     }
 
     #[test]

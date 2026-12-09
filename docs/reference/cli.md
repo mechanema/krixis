@@ -124,9 +124,11 @@ The output directory holds:
   runs/<run_id>/                 the artifacts, in the R2 layout of the specification
     intent.json
     plans/<attempt>.json
-    decisions/<seq>-<gate>.json
     questions/<seq>.json         only when triage returns clarify
     context/patch-<iteration>.patch
+  audit/<run_id>/                the audit trail, in the R2 layout of the specification: one hash chain
+    decisions/<seq>-<gate>.json  the decision records
+    transitions/<revision>.json  one transition record per state change
   state/<run_id>.json            the run storage: state, context, conversations, outbox, schedule, applied events
   index/<run_id>.json            the run index: the row of D1, the state of the run and when it entered it
 ```
@@ -136,8 +138,9 @@ The output directory holds:
 - **Standard error**: the warning of `--sandbox host`, then the events of the loop and of the sandbox agent, such as
   each state change and each policy verdict.
 - **Exit status**:
-  - `0`: the run stopped at a patch that passes the final diff gate.
-  - `1`: the run stopped otherwise: escalated, closed, or at a patch that fails the final diff gate.
+  - `0`: the run stopped at a patch that passes the final diff gate, and its audit trail verifies.
+  - `1`: the run stopped otherwise: escalated, closed, at a patch that fails the final diff gate, or with an audit trail
+    that does not verify.
   - `2`: the command could not run: an invalid command line, an input that does not read or parse, a configuration with
     `github_writes`, an output directory that already holds the run, a repository that does not copy, or a store that
     cannot write.
@@ -149,6 +152,7 @@ run <run_id> stopped after the patch of iteration <n>, before the hard gates
 final diff gate: Pass
 patch: <out>/runs/<run_id>/context/patch-<n>.patch
 artifacts: <out>/runs/<run_id>
+audit trail: <out>/audit/<run_id> (<n> records, intact)
 run storage: <out>/state/<run_id>.json
 run index: <out>/index/<run_id>.json
 ```
@@ -159,8 +163,8 @@ Each error prints `error:` and its causes on standard error, and exits with `2`.
 before the run starts.
 
 - A configuration with `"github_writes": true`: `local mode never writes to GitHub`.
-- An output directory that holds `runs/<run_id>/` or `state/<run_id>.json`: artifacts are written once, so a second run
-  would keep the first run's files. Choose another directory, or another `run_id`.
+- An output directory that holds `runs/<run_id>/`, `audit/<run_id>/` or `state/<run_id>.json`: artifacts are written
+  once, so a second run would keep the first run's files. Choose another directory, or another `run_id`.
 - A repository with a symbolic link: the workspace copies no symbolic link.
 
 ### Security

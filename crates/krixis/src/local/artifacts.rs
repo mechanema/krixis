@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The run artifacts in a directory, instead of R2.
+//! The run artifacts and the audit trail in a directory, instead of R2.
 
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use krixis_orchestrator::{ArtifactError, ArtifactStore, Stored};
+use krixis_core::id::RunId;
+use krixis_orchestrator::layout::{self, DECISIONS, TRANSITIONS};
+use krixis_orchestrator::{
+    ArtifactError, ArtifactStore, AuditTrail, Stored, StoredRecord, TrailError,
+};
 
 /// The prefix of the temporary file of each write, next to its key.
 const TEMP_PREFIX: &str = ".krixis-";
@@ -61,8 +65,9 @@ impl DirArtifacts {
     }
 }
 
-impl ArtifactStore for DirArtifacts {
-    async fn put(&self, key: &str, body: Vec<u8>) -> Result<Stored, ArtifactError> {
+impl DirArtifacts {
+    /// Writes `body` under `key`, unless `key` exists.
+    fn write_once(&self, key: &str, body: &[u8]) -> Result<Stored, ArtifactError> {
         let path = self.path(key)?;
         let failed = |error: io::Error| ArtifactError(format!("cannot write {key}: {error}"));
         let parent = path
@@ -73,7 +78,7 @@ impl ArtifactStore for DirArtifacts {
             .prefix(TEMP_PREFIX)
             .tempfile_in(parent)
             .map_err(failed)?;
-        temp.write_all(&body).map_err(failed)?;
+        temp.write_all(body).map_err(failed)?;
         temp.as_file().sync_all().map_err(failed)?;
         // The link fails when the key exists: no check-then-write race, and no overwrite. The
         // temporary file is removed when `temp` drops.
@@ -82,6 +87,12 @@ impl ArtifactStore for DirArtifacts {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Stored::Existing),
             Err(error) => Err(failed(error)),
         }
+    }
+}
+
+impl ArtifactStore for DirArtifacts {
+    async fn put(&self, key: &str, body: Vec<u8>) -> Result<Stored, ArtifactError> {
+        self.write_once(key, &body)
     }
 
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ArtifactError> {
@@ -94,11 +105,68 @@ impl ArtifactStore for DirArtifacts {
     }
 }
 
+/// The audit trail under `<root>/audit/`, as in R2: each record is written once.
+impl AuditTrail for DirArtifacts {
+    async fn append(&self, key: &str, body: &[u8]) -> Result<(), TrailError> {
+        let backend = |error: ArtifactError| TrailError::Backend(error.0);
+        match self.write_once(key, body).map_err(backend)? {
+            Stored::Created => Ok(()),
+            Stored::Existing => {
+                let stored = self.get(key).await.map_err(backend)?;
+                if stored.as_deref() == Some(body) {
+                    Ok(())
+                } else {
+                    Err(TrailError::Conflict {
+                        key: key.to_owned(),
+                    })
+                }
+            }
+        }
+    }
+
+    async fn list(&self, run: &RunId) -> Result<Vec<StoredRecord>, TrailError> {
+        let mut records = Vec::new();
+        for folder in [DECISIONS, TRANSITIONS] {
+            let prefix = format!("{}{folder}", layout::audit(run));
+            let directory = self
+                .path(prefix.trim_end_matches('/'))
+                .map_err(|error| TrailError::Backend(error.0))?;
+            let entries = match fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(TrailError::Backend(format!(
+                        "cannot list {prefix}: {error}"
+                    )));
+                }
+            };
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    TrailError::Backend(format!("cannot list {prefix}: {error}"))
+                })?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(TEMP_PREFIX) {
+                    continue;
+                }
+                let key = format!("{prefix}{name}");
+                let body = fs::read(entry.path())
+                    .map_err(|error| TrailError::Backend(format!("cannot read {key}: {error}")))?;
+                records.push(StoredRecord { key, body });
+            }
+        }
+        records.sort_by(|left, right| left.key.cmp(&right.key));
+        Ok(records)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
-    use krixis_orchestrator::{ArtifactStore as _, Stored};
+    use krixis_core::id::RunId;
+    use krixis_orchestrator::{
+        ArtifactStore as _, AuditTrail as _, Stored, StoredRecord, TrailError,
+    };
     use similar_asserts::assert_eq;
 
     use super::DirArtifacts;
@@ -198,6 +266,35 @@ mod tests {
         assert!(
             !root.path().join("escape").exists(),
             "nothing should be written outside the root"
+        );
+    }
+
+    #[test]
+    fn a_record_of_the_trail_is_appended_once_and_listed_back() {
+        let root = tempfile::tempdir().expect("should create a directory");
+        let store = DirArtifacts::new(root.path());
+        let run = RunId::new("krixis-a").expect("should be a valid run id");
+        let key = "audit/krixis-a/transitions/1.json";
+
+        let first = block_on(store.append(key, b"{}"));
+        let retry = block_on(store.append(key, b"{}"));
+        let other = block_on(store.append(key, b"{ }"));
+        let listed = block_on(store.list(&run)).expect("should list");
+
+        assert_eq!(first, Ok(()));
+        assert_eq!(retry, Ok(()));
+        assert_eq!(
+            other,
+            Err(TrailError::Conflict {
+                key: key.to_owned()
+            })
+        );
+        assert_eq!(
+            listed,
+            vec![StoredRecord {
+                key: key.to_owned(),
+                body: b"{}".to_vec(),
+            }]
         );
     }
 }

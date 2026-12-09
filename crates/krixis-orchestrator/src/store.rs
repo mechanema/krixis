@@ -22,6 +22,7 @@ use krixis_sandbox_agent::protocol::JobId;
 use serde::{Deserialize, Serialize};
 
 use crate::context::RunContext;
+use crate::trail::{ChainHead, TrailEntry};
 
 /// The storage of one run.
 ///
@@ -76,6 +77,11 @@ pub struct Snapshot {
     pub dispatches: Vec<Dispatch>,
     /// The rows of the schedule table.
     pub schedule: Vec<Row>,
+    /// The head of the hash chain of the run's audit trail (issue #17).
+    pub chain: ChainHead,
+    /// The outbox of the audit trail: the records stored with their commit and not yet appended,
+    /// in the order of the chain.
+    pub unflushed: Vec<TrailEntry>,
 }
 
 impl Snapshot {
@@ -225,6 +231,13 @@ pub struct Commit {
     pub started: Option<(Attempt, Started)>,
     /// The changes to the schedule table, in order.
     pub schedule: Vec<ScheduleChange>,
+    /// The new head of the hash chain, when the commit adds records to the audit trail.
+    pub chain: Option<ChainHead>,
+    /// The records that the commit adds to the outbox of the audit trail, in the order of the
+    /// chain.
+    pub appended: Vec<TrailEntry>,
+    /// The keys of the records of the outbox that the audit trail holds now: they leave the outbox.
+    pub flushed: Vec<String>,
 }
 
 /// The name of `agent` in the conversations table.
@@ -256,6 +269,9 @@ struct Rows {
     dispatches: BTreeMap<Attempt, String>,
     schedule: BTreeMap<&'static str, Timestamp>,
     applied: BTreeSet<EventId>,
+    chain: Option<String>,
+    /// The outbox of the audit trail, in the order of the chain.
+    trail: Vec<String>,
 }
 
 impl MemoryStore {
@@ -294,12 +310,25 @@ impl RunStore for MemoryStore {
                     .ok_or_else(|| StoreError::Invalid(format!("unknown schedule slot {name:?}")))
             })
             .collect::<Result<_, _>>()?;
+        let chain = rows
+            .chain
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        let unflushed = rows
+            .trail
+            .iter()
+            .map(|json| serde_json::from_str(json))
+            .collect::<Result<_, _>>()?;
         Ok(Snapshot {
             run,
             context,
             conversations,
             dispatches,
             schedule,
+            chain,
+            unflushed,
         })
     }
 
@@ -349,6 +378,22 @@ impl RunStore for MemoryStore {
                     rows.schedule.remove(slot.name());
                 }
             }
+        }
+        if let Some(chain) = &commit.chain {
+            rows.chain = Some(serde_json::to_string(chain)?);
+        }
+        for entry in &commit.appended {
+            rows.trail.push(serde_json::to_string(entry)?);
+        }
+        if !commit.flushed.is_empty() {
+            let mut kept = Vec::new();
+            for json in rows.trail {
+                let entry: TrailEntry = serde_json::from_str(&json)?;
+                if !commit.flushed.contains(&entry.key) {
+                    kept.push(json);
+                }
+            }
+            rows.trail = kept;
         }
         *self.rows.borrow_mut() = rows;
         Ok(())

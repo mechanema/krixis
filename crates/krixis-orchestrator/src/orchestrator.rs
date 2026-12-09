@@ -10,6 +10,8 @@ use krixis_agent::messages::Usage;
 use krixis_agent::prompt::system_prompt;
 use krixis_agent::tool::Tool;
 use krixis_agent::{Conversation, ModelClient};
+use krixis_core::audit::TransitionRecord;
+use krixis_core::decision::DecisionRecord;
 use krixis_core::id::{EventId, RunId};
 use krixis_core::run::{
     Agent, Command, Estimates, Event, Input, KillSwitch, PendingStatus, Phase, Run, Start,
@@ -29,10 +31,11 @@ use crate::settings::Settings;
 use crate::store::{
     Attempt, Commit, Dispatch, Row, RunStore, ScheduleChange, Slot, Snapshot, Started, StoreError,
 };
+use crate::trail::{AuditTrail, Chain};
 
 /// The ports of the loop: everything it reads and calls, brought by the host.
 #[derive(Debug)]
-pub struct Ports<'a, S, M, X, D, A, C, G, K> {
+pub struct Ports<'a, S, M, X, D, A, C, G, K, T> {
     /// The storage of the run.
     pub store: &'a S,
     /// The model of the agents: [`GatewayClient`](crate::gateway::GatewayClient) in the Worker,
@@ -53,6 +56,10 @@ pub struct Ports<'a, S, M, X, D, A, C, G, K> {
     /// The global kill switch (issue #16): the Workers KV namespace in the Worker,
     /// [`FixedSwitch`](crate::ports::FixedSwitch) in the tests and the local runner.
     pub switch: &'a K,
+    /// The audit trail of the runs (issue #17): the `audit/` prefix of the R2 bucket in the
+    /// Worker, a directory in the local runner, [`MemoryTrail`](crate::trail::MemoryTrail) in the
+    /// tests.
+    pub trail: &'a T,
 }
 
 /// What one call of the loop did, for the logs of the host.
@@ -75,7 +82,16 @@ pub struct Report {
     pub dropped: Vec<String>,
     /// The attempts of commands that failed, and why.
     pub failures: Vec<CommandError>,
+    /// The records of the audit trail that could not be appended, and why. They stay in the outbox
+    /// of the run, and a later wake appends them: the host logs [`TRAIL_ALERT`] for each.
+    pub trail_errors: Vec<String>,
 }
+
+/// The alert of a record of the audit trail that could not be appended (issue #17).
+pub const TRAIL_ALERT: &str = "krixis.audit_trail.unwritten";
+
+/// How long the loop waits before it appends the outbox of the audit trail again: one minute.
+pub const TRAIL_RETRY: DurationMs = DurationMs(60_000);
 
 /// The loop of one run, over its [`Ports`] and its [`Settings`].
 ///
@@ -86,8 +102,8 @@ pub struct Report {
 /// Durable Object, the alarm handler. [`start`](Self::start) and [`deliver`](Self::deliver) apply an
 /// event and store it, then the host sets the alarm to [`next_alarm`](Self::next_alarm).
 #[derive(Debug)]
-pub struct Orchestrator<'a, S, M, X, D, A, C, G, K> {
-    pub(crate) ports: Ports<'a, S, M, X, D, A, C, G, K>,
+pub struct Orchestrator<'a, S, M, X, D, A, C, G, K, T> {
+    pub(crate) ports: Ports<'a, S, M, X, D, A, C, G, K, T>,
     pub(crate) settings: &'a Settings,
 }
 
@@ -131,7 +147,7 @@ struct Applying {
     fired: Option<Slot>,
 }
 
-impl<'a, S, M, X, D, A, C, G, K> Orchestrator<'a, S, M, X, D, A, C, G, K>
+impl<'a, S, M, X, D, A, C, G, K, T> Orchestrator<'a, S, M, X, D, A, C, G, K, T>
 where
     S: RunStore,
     M: ModelClient,
@@ -141,10 +157,11 @@ where
     C: Clock,
     G: GitHubWriter,
     K: KillSwitchSource,
+    T: AuditTrail,
 {
     /// The loop of the run that `ports.store` holds.
     #[must_use]
-    pub const fn new(ports: Ports<'a, S, M, X, D, A, C, G, K>, settings: &'a Settings) -> Self {
+    pub const fn new(ports: Ports<'a, S, M, X, D, A, C, G, K, T>, settings: &'a Settings) -> Self {
         Self { ports, settings }
     }
 
@@ -195,6 +212,8 @@ where
         };
         let kill_switch = self.kill_switch().await;
         self.apply(&mut report, applying, kill_switch)?;
+        self.flush_trail(&mut report).await?;
+        self.retry_trail()?;
         self.finish(report)
     }
 
@@ -220,6 +239,8 @@ where
             fired: None,
         };
         self.apply(&mut report, applying, kill_switch)?;
+        self.flush_trail(&mut report).await?;
+        self.retry_trail()?;
         self.finish(report)
     }
 
@@ -241,6 +262,7 @@ where
         self.fire_timers(&mut report, kill_switch)?;
         self.settle_started(&mut report, kill_switch).await?;
         self.run_waiting(&mut report, kill_switch, began).await?;
+        self.flush_trail(&mut report).await?;
         self.reschedule()?;
         self.finish(report)
     }
@@ -300,6 +322,7 @@ where
         let snapshot = store.load()?;
         let prior = snapshot.run.as_ref().map(Run::revision);
         let now = self.ports.clock.now();
+        let mut chain = Chain::new(snapshot.chain.clone());
         let input = Input {
             id: applying.id.clone(),
             now,
@@ -380,6 +403,28 @@ where
                         due: now,
                     }));
                 }
+                // The records of the commit: the decision that the event carries, then the state
+                // change it made, if any.
+                let decision = decision_of(&input.event);
+                if let Some(record) = decision {
+                    chain.decision(record).map_err(LoopError::Audit)?;
+                }
+                if prior.unwrap_or(0) < state.revision() {
+                    chain
+                        .transition(TransitionRecord {
+                            run_id: state.run_id().clone(),
+                            revision: state.revision(),
+                            from: snapshot.run.as_ref().map(Run::phase),
+                            to: state.phase(),
+                            event: input.id.clone(),
+                            event_kind: input.event.kind(),
+                            decision: decision.map(|record| record.seq),
+                            cost: state.spent(),
+                            changed_at: now,
+                            prev_hash: None,
+                        })
+                        .map_err(LoopError::Audit)?;
+                }
                 commit.run = Some(state);
                 commit.context = applying.staged.context;
                 commit.conversations = applying.staged.conversation.into_iter().collect();
@@ -389,10 +434,76 @@ where
                 report
                     .dropped
                     .push(format!("event {} was rejected: {error}", input.id));
+                // A decision that the run no longer waits for was still made, and paid for: its
+                // record joins the trail, with no state change.
+                if let (Some(record), Some(_)) = (decision_of(&input.event), &snapshot.run) {
+                    chain.decision(record).map_err(LoopError::Audit)?;
+                }
             }
+        }
+        if let Some((head, appended)) = chain.into_parts() {
+            commit.chain = Some(head);
+            commit.appended = appended;
         }
         store.commit(&commit)?;
         Ok(())
+    }
+
+    // The audit trail.
+
+    /// Appends each record of the outbox to the audit trail, in the order of the chain, then
+    /// removes the appended ones from the outbox. A record that cannot be appended stays, and its
+    /// error goes to [`Report::trail_errors`]. The chain is in the records, not in the order of
+    /// the appends, so the records after it are still appended.
+    async fn flush_trail(&self, report: &mut Report) -> Result<(), LoopError> {
+        let unflushed = self.ports.store.load()?.unflushed;
+        let mut flushed = Vec::new();
+        for entry in unflushed {
+            if let Err(error) = self
+                .ports
+                .trail
+                .append(&entry.key, entry.body.as_bytes())
+                .await
+            {
+                tracing::error!(alert = TRAIL_ALERT, key = %entry.key, %error, "a record of the audit trail was not written");
+                report.trail_errors.push(error.to_string());
+                continue;
+            }
+            flushed.push(entry.key);
+        }
+        if !flushed.is_empty() {
+            self.ports.store.commit(&Commit {
+                flushed,
+                ..Commit::default()
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Sets the wake row for a record left in the outbox: after [`TRAIL_RETRY`], unless the row is
+    /// due sooner. A [`TrailError::Conflict`](crate::trail::TrailError::Conflict) stays too: each retry logs its alert again, until an
+    /// operator looks into it.
+    fn retry_trail(&self) -> Result<(), LoopError> {
+        let snapshot = self.ports.store.load()?;
+        let Some(due) = self.trail_retry(&snapshot) else {
+            return Ok(());
+        };
+        if snapshot.due(Slot::Wake).is_some_and(|set| set <= due) {
+            return Ok(());
+        }
+        self.ports.store.commit(&Commit {
+            schedule: Vec::from([ScheduleChange::Set(Row {
+                slot: Slot::Wake,
+                due,
+            })]),
+            ..Commit::default()
+        })?;
+        Ok(())
+    }
+
+    /// When a wake should append the outbox again, if it holds a record.
+    fn trail_retry(&self, snapshot: &Snapshot) -> Option<Timestamp> {
+        (!snapshot.unflushed.is_empty()).then(|| self.ports.clock.now().saturating_add(TRAIL_RETRY))
     }
 
     /// The estimates of the next calls, checked against the budget before each call.
@@ -462,7 +573,7 @@ where
     }
 
     /// Sets the wake row: now when a command waits to run, after the poll interval when a sandbox
-    /// job runs, and no row otherwise.
+    /// job runs or a record of the audit trail waits to be appended, and no row otherwise.
     fn reschedule(&self) -> Result<(), LoopError> {
         let snapshot = self.ports.store.load()?;
         let now = self.ports.clock.now();
@@ -481,7 +592,7 @@ where
         } else if polling {
             Some(now.saturating_add(DurationMs(self.settings.sandbox.poll_interval_ms)))
         } else {
-            None
+            self.trail_retry(&snapshot)
         };
         if snapshot.due(Slot::Wake) == due {
             return Ok(());
@@ -660,6 +771,14 @@ struct Change {
 
 /// The row of the run index of `change` of `run`. The repository and the issue come from the
 /// intent of the run, in `context`, and the cost is what the run has spent so far.
+/// The decision record that `event` carries, for a `DecisionMade`.
+fn decision_of(event: &Event) -> Option<&DecisionRecord> {
+    match event {
+        Event::DecisionMade { record, .. } => Some(record),
+        _ => None,
+    }
+}
+
 fn index_row(run: &Run, context: Option<&RunContext>, change: Change) -> IndexRow {
     let intent = context.map(|context| &context.intent);
     IndexRow {

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use krixis_core::id::RunId;
 use krixis_decider::ValueError;
-use krixis_orchestrator::{ArtifactError, LoopError, StoreError};
+use krixis_orchestrator::{ArtifactError, LoopError, StoreError, TrailError};
 use krixis_sandbox_agent::server::ServeError;
 
 use crate::local::seed::SeedError;
@@ -80,6 +80,9 @@ pub enum LocalError {
     /// The artifact store failed.
     #[error(transparent)]
     Artifact(#[from] ArtifactError),
+    /// The audit trail could not be read back.
+    #[error(transparent)]
+    Trail(#[from] TrailError),
     /// The loop could not store what it did.
     #[error(transparent)]
     Loop(#[from] LoopError),

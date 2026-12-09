@@ -65,7 +65,8 @@ pub struct DecisionRecord {
     /// The gate and its verdict, serialized as the `gate` and `verdict` fields.
     #[serde(flatten)]
     pub verdict: Verdict,
-    /// The hash of the previous record of the run, if the hash chain is chosen (issue #17).
+    /// The hash of the previous record of the run's audit trail, or `None` in the first record
+    /// (issue #17). The loop sets it when it chains the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_hash: Option<String>,
     /// When the decision was made. The run's Durable Object passes the time in.

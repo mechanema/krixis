@@ -187,15 +187,14 @@ pub enum GitHubError {
         #[source]
         source: HttpError,
     },
-    /// GitHub answered with another status.
-    #[error("GitHub answered HTTP {status} to {what}: {preview}")]
+    /// GitHub answered with another status. The error keeps no byte of the body, which can quote
+    /// an issue or a file ([`crate::redact`]).
+    #[error("GitHub answered HTTP {status} to {what}")]
     Status {
         /// What the request was.
         what: &'static str,
         /// The HTTP status.
         status: u16,
-        /// The first bytes of the body.
-        preview: String,
     },
     /// The reply cannot be decoded.
     #[error("cannot decode the reply to {what}: {detail}")]

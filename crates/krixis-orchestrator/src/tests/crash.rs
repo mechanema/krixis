@@ -250,8 +250,8 @@ fn a_long_job_is_polled_on_the_next_wakes() {
 }
 
 #[test]
-fn a_decision_cut_by_a_crash_keeps_its_record_and_the_retry_takes_the_next_seq() {
-    // Arrange: the triage decision is written to R2, then lost with the object.
+fn a_decision_cut_by_a_crash_leaves_a_gap_and_the_retry_takes_the_next_seq() {
+    // Arrange: the triage decision is made, then lost with the object before its commit.
     let harness = Harness::new(ReplayClient::new(happy_replies()), confident_decider());
     harness.start(config());
     harness.store.fail_once(|commit, snapshot| {
@@ -270,11 +270,11 @@ fn a_decision_cut_by_a_crash_keeps_its_record_and_the_retry_takes_the_next_seq()
     let cut = pollster::block_on(harness.orchestrator().wake());
     harness.run_to_rest();
 
-    // Assert: each attempt reserved its own seq, so the retry never meets the key of the lost
-    // record, which stays in R2 for the audit.
+    // Assert: each attempt reserved its own seq. The lost attempt left no record, so seq 1 is a
+    // gap that the verifier accepts, and the retry never meets a key of the lost attempt.
     assert!(cut.is_err(), "the wake should stop on the failed commit");
     let decisions: Vec<String> = harness
-        .artifacts
+        .trail
         .keys()
         .into_iter()
         .filter(|key| key.contains("/decisions/"))
@@ -282,12 +282,14 @@ fn a_decision_cut_by_a_crash_keeps_its_record_and_the_retry_takes_the_next_seq()
     assert_eq!(
         decisions,
         vec![
-            "runs/krixis-loop-test/decisions/1-triage.json",
-            "runs/krixis-loop-test/decisions/2-triage.json",
-            "runs/krixis-loop-test/decisions/3-plan.json",
-            "runs/krixis-loop-test/decisions/4-pr_review.json",
+            "audit/krixis-loop-test/decisions/2-triage.json",
+            "audit/krixis-loop-test/decisions/3-plan.json",
+            "audit/krixis-loop-test/decisions/4-pr_review.json",
         ]
     );
+    let verification = harness.verify_trail();
+    assert_eq!(verification.findings, Vec::new());
+    assert_eq!(verification.gaps, [1]);
     assert_eq!(
         harness
             .snapshot()

@@ -22,7 +22,12 @@
   // (krixis.write_cap.reached, krixis.kill_switch.unreadable, krixis.run.stuck, krixis.audit.*), see
   // docs/specification.md, "Operations".
   "observability": {
-    "enabled": true
+    "enabled": true,
+    // Traces stay off, set explicitly: a later compatibility date may turn them on with `enabled`. They would
+    // record each call of the Worker, and no exporter of Krixis needs them (docs/specification.md, "Observability").
+    "traces": {
+      "enabled": false
+    }
   },
   // KRIXIS_DEV_ROUTES turns on POST /dev/runs/<run_id>/sandbox/smoke and POST /dev/runs/<run_id>/events: see
   // src/lib.rs.
