@@ -15,8 +15,8 @@
 //! - The single alarm of the object is set to the earliest row of the schedule table.
 //!
 //! The object is not a public endpoint. For local development, `POST /sandbox/smoke` runs fixed
-//! probes against the sandbox; `src/lib.rs` routes to it, and to `POST /events`, only when
-//! `KRIXIS_DEV_ROUTES` is `enabled`.
+//! probes against the sandbox, the crate prefetch of a fixed lockfile among them; `src/lib.rs`
+//! routes to it, and to `POST /events`, only when `KRIXIS_DEV_ROUTES` is `enabled`.
 //!
 //! # Configuration
 //!
@@ -45,6 +45,10 @@
 //! of each wake, and again just before each model, Decision Model and GitHub call. It fails
 //! closed: a switch that cannot be read counts as on.
 //!
+//! The crate prefetch fetches the crates of the lockfile from `static.crates.io` through
+//! [`StaticCrates`] (issue #51), and logs one JSON line per download: the run, the host, the
+//! crate, the version, the outcome and the size, never a byte of the body.
+//!
 //! # The run index
 //!
 //! After each event and each wake, the object writes the row of its latest state change to the
@@ -62,9 +66,10 @@ use core::time::Duration;
 use krixis_core::id::{EventId, RunId};
 use krixis_core::run::{EscalationReason, Event, Phase, Start};
 use krixis_core::units::Timestamp;
+use krixis_orchestrator::prefetch::{CrateFetch, LOCKFILE, Prefetch, Prefetched};
 use krixis_orchestrator::{
-    CONTEXT_ALERT, IndexError, IndexRow, Intent, LoopError, Orchestrator, Ports, Report,
-    RunIndex as _, Settings, TRAIL_ALERT,
+    CONTEXT_ALERT, IndexError, IndexRow, Intent, LoopError, Orchestrator, Ports, PrefetchSettings,
+    Report, RunIndex as _, Settings, TRAIL_ALERT,
 };
 use krixis_sandbox_client::container::{self, AGENT_BINARY, ContainerTransport};
 use krixis_sandbox_client::protocol::{
@@ -82,7 +87,8 @@ use crate::cron::STUCK_ALERT;
 use crate::github::GitHubPort;
 use crate::index::D1Index;
 use crate::ports::{
-    ARTIFACTS_BINDING, ContainerSandbox, ModelPort, NoDecider, R2Artifacts, WorkerClock,
+    ARTIFACTS_BINDING, ContainerSandbox, ModelPort, NoDecider, R2Artifacts, StaticCrates,
+    WorkerClock,
 };
 use crate::storage::SqlStore;
 use crate::switch::KvSwitch;
@@ -91,6 +97,8 @@ use crate::switch::KvSwitch;
 pub const SMOKE_PATH: &str = "/sandbox/smoke";
 /// The path of the events on the Durable Object.
 pub const EVENTS_PATH: &str = "/events";
+/// The header of a development route that names the run of the Durable Object, for its logs.
+pub const RUN_HEADER: &str = "x-krixis-run";
 /// The variable that holds the settings of the loop, as JSON text.
 pub(crate) const SETTINGS_VAR: &str = "KRIXIS_RUN_SETTINGS";
 /// The delay before the next alarm when a wake fails: the next wake goes on from the stored
@@ -112,6 +120,21 @@ const EGRESS_PROBE_ADDRESS: &str = "1.1.1.1:443";
 const EGRESS_HTTP_PROBE_ADDRESS: &str = "1.1.1.1:80";
 /// The file that the smoke probes write and read back.
 const SMOKE_FILE: &str = "smoke/hello.txt";
+/// The time that the smoke probes give the crate prefetch.
+const SMOKE_PREFETCH_MS: u64 = 60_000;
+/// The lockfile of the smoke probes (issue #51): one small crate of crates.io, whose checksum is
+/// the one of the lockfile of this repository.
+const SMOKE_LOCKFILE: &str = "# A lockfile of the smoke probes of Krixis (issue #51).\n\
+version = 4\n\
+\n\
+[[package]]\n\
+name = \"itoa\"\n\
+version = \"1.0.19\"\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+checksum = \"3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4\"\n";
+/// The probe of the crate directory: the Cargo configuration that the agent wrote, then the
+/// directory that it names, and the crate of [`SMOKE_LOCKFILE`] in it.
+const SMOKE_CRATES_PROBE: &str = r#"cat "$CARGO_HOME/config.toml"; dir=$(sed -n 's/^directory = "\(.*\)"$/\1/p' "$CARGO_HOME/config.toml"); ls -A "$dir" "$dir/itoa-1.0.19"; cat "$dir/itoa-1.0.19/.cargo-checksum.json""#;
 
 /// An event that the queue consumer delivers to the run.
 #[derive(Debug, Deserialize)]
@@ -161,7 +184,7 @@ impl DurableObject for RunObject {
             return Response::error("Not Found", 404);
         }
         match req.path().as_str() {
-            SMOKE_PATH => match self.smoke().await {
+            SMOKE_PATH => match self.smoke(smoke_run(&req)).await {
                 Ok(report) => Response::from_json(&report),
                 Err(err) => Response::error(format!("sandbox smoke check failed: {err}"), 502),
             },
@@ -234,6 +257,7 @@ impl RunObject {
                 github: &github,
                 switch: &switch,
                 trail: &artifacts,
+                registry: &StaticCrates,
             },
             &settings,
         );
@@ -283,6 +307,7 @@ impl RunObject {
                 github: &github,
                 switch: &switch,
                 trail: &artifacts,
+                registry: &StaticCrates,
             },
             &settings,
         );
@@ -388,6 +413,26 @@ fn context_alerts(report: &Report) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// One JSON line per download of a crate of the crate prefetch (issue #51): the run, the host,
+/// the crate, the version, the outcome and the size of the body, never a byte of it.
+fn crate_fetches(run: Option<&RunId>, fetches: &[CrateFetch]) -> Vec<serde_json::Value> {
+    fetches
+        .iter()
+        .map(|fetch| {
+            serde_json::json!({
+                "krixis": "crate_fetch",
+                "run": run.map(RunId::as_str),
+                "host": fetch.host,
+                "crate": fetch.name,
+                "version": fetch.version,
+                "outcome": fetch.outcome.name(),
+                "status": fetch.outcome.status(),
+                "bytes": fetch.bytes,
+            })
+        })
+        .collect()
+}
+
 /// What the answer to a delivery says.
 #[derive(Debug, Serialize)]
 struct Summary {
@@ -420,6 +465,9 @@ fn log(report: &Report) {
     }
     for alert in context_alerts(report) {
         console_error!("{alert}");
+    }
+    for line in crate_fetches(report.run_id.as_ref(), &report.crate_fetches) {
+        console_log!("{line}");
     }
     for dropped in &report.dropped {
         console_log!("{dropped}");
@@ -455,11 +503,20 @@ impl RunObject {
         })
     }
 
-    /// Fixed probes: file write and read, a command, the egress checks and the patch. No part of
-    /// a probe comes from the request.
-    async fn smoke(&self) -> core::result::Result<SmokeReport, ClientError> {
+    /// Fixed probes: the crate prefetch of a fixed lockfile and the crate directory, file write
+    /// and read, a command, the egress checks and the patch. No part of a probe comes from the
+    /// request: `run` only names the run in the logs.
+    async fn smoke(&self, run: Option<RunId>) -> core::result::Result<SmokeReport, ClientError> {
         let sandbox = self.sandbox().await?;
         let client = &sandbox.client;
+        // As in a run: the lockfile is in the workspace before the prefetch and the baseline.
+        client
+            .write(&WriteRequest {
+                path: LOCKFILE.to_owned(),
+                content: Content::text(SMOKE_LOCKFILE),
+            })
+            .await?;
+        let prefetch = self.smoke_prefetch(run.as_ref(), &sandbox.boot_id).await;
         let baseline = client.baseline().await?;
         let content = Content::text("written by the run Durable Object\n");
         let written = client
@@ -507,9 +564,17 @@ impl RunObject {
         )
         .await?;
         let patch = client.diff(&DiffRequest::default()).await?;
+        let crates = run_job(
+            client,
+            job_id("smoke-crates", suffix)?,
+            &["sh", "-c", SMOKE_CRATES_PROBE],
+        )
+        .await?;
         Ok(SmokeReport {
             container_started_now: sandbox.started,
             boot_id: sandbox.boot_id,
+            prefetch,
+            crates,
             baseline_tree: baseline.tree,
             written_path: written.path,
             read_back_matches: read.content == content,
@@ -520,6 +585,69 @@ impl RunObject {
             patch: String::from_utf8_lossy(&patch).into_owned(),
         })
     }
+}
+
+impl RunObject {
+    /// The crate prefetch of [`SMOKE_LOCKFILE`], through the ports of a run: crates.io, then the
+    /// sandbox. A crate that the sandbox holds is skipped, as on a retry.
+    async fn smoke_prefetch(&self, run: Option<&RunId>, boot_id: &str) -> SmokePrefetch {
+        let sandbox = ContainerSandbox::new(&self.state);
+        let settings = PrefetchSettings::default();
+        let prefetch = Prefetch {
+            registry: &StaticCrates,
+            sandbox: &sandbox,
+            clock: &WorkerClock,
+            settings: &settings,
+        };
+        let deadline = Timestamp(Date::now().as_millis())
+            .saturating_add(krixis_core::units::DurationMs(SMOKE_PREFETCH_MS));
+        let mut fetches = Vec::new();
+        let result = prefetch.run(boot_id, deadline, &mut fetches).await;
+        for line in crate_fetches(run, &fetches) {
+            console_log!("{line}");
+        }
+        let fetched = fetches
+            .iter()
+            .map(|fetch| {
+                serde_json::json!({
+                    "crate": fetch.name,
+                    "version": fetch.version,
+                    "outcome": fetch.outcome.name(),
+                    "bytes": fetch.bytes,
+                })
+            })
+            .collect();
+        match result {
+            Ok(done) => SmokePrefetch {
+                done: Some(done),
+                fetches: fetched,
+                error: None,
+            },
+            Err(error) => SmokePrefetch {
+                done: None,
+                fetches: fetched,
+                error: Some(error.to_string()),
+            },
+        }
+    }
+}
+
+/// The run that a development route names, from [`RUN_HEADER`]: `None` when it is absent or not
+/// a run id.
+fn smoke_run(req: &Request) -> Option<RunId> {
+    let header = req.headers().get(RUN_HEADER).ok().flatten()?;
+    RunId::new(header).ok()
+}
+
+/// What the crate prefetch of the smoke probes did.
+#[derive(Debug, Serialize)]
+struct SmokePrefetch {
+    /// The counts of the prefetch, when it succeeded.
+    done: Option<Prefetched>,
+    /// Each download: the crate, the version, the outcome and the size.
+    fetches: Vec<serde_json::Value>,
+    /// Why the prefetch failed.
+    error: Option<String>,
 }
 
 /// A client of a ready agent.
@@ -534,6 +662,10 @@ struct Sandbox {
 struct SmokeReport {
     container_started_now: bool,
     boot_id: String,
+    /// The crate prefetch of [`SMOKE_LOCKFILE`].
+    prefetch: SmokePrefetch,
+    /// The probe of the crate directory: [`SMOKE_CRATES_PROBE`].
+    crates: JobStatus,
     baseline_tree: String,
     written_path: String,
     read_back_matches: bool,
@@ -597,13 +729,16 @@ mod tests {
     use krixis_core::id::RunId;
     use krixis_core::run::{ActivePhase, EscalationReason, Phase};
     use krixis_core::units::{Cost, Timestamp};
+    use krixis_orchestrator::prefetch::{CRATES_IO_HOST, CrateFetch, FetchOutcome};
     use krixis_orchestrator::{IndexError, IndexRow, Report, Unstored};
     use krixis_sandbox_client::protocol::{
         Content, JobEnd, JobId, JobState, JobStatus, Output, PROBE_REACHED, PROBE_UNREACHED,
     };
     use similar_asserts::assert_eq;
 
-    use super::{context_alerts, egress_blocked, index_failure, stuck_alert, trail_alerts};
+    use super::{
+        context_alerts, crate_fetches, egress_blocked, index_failure, stuck_alert, trail_alerts,
+    };
 
     fn probe(state: JobState) -> JobStatus {
         JobStatus {
@@ -772,5 +907,46 @@ mod tests {
         assert_eq!(alerts[0]["bytes"], 20_000);
         assert!(!alerts[0].to_string().contains('\n'), "one line");
         assert!(context_alerts(&Report::default()).is_empty());
+    }
+
+    #[test]
+    fn each_download_of_a_crate_logs_one_line_with_the_run_and_no_body() {
+        let run = RunId::new("krixis-a").expect("should be a valid run id");
+        let fetches = [
+            CrateFetch {
+                host: CRATES_IO_HOST,
+                name: "itoa".to_owned(),
+                version: "1.0.19".to_owned(),
+                outcome: FetchOutcome::Installed,
+                bytes: 15_000,
+            },
+            CrateFetch {
+                host: CRATES_IO_HOST,
+                name: "ryu".to_owned(),
+                version: "1.0.23".to_owned(),
+                outcome: FetchOutcome::Status(404),
+                bytes: 0,
+            },
+        ];
+
+        let lines = crate_fetches(Some(&run), &fetches);
+
+        assert_eq!(
+            lines[0],
+            serde_json::json!({
+                "krixis": "crate_fetch",
+                "run": "krixis-a",
+                "host": "static.crates.io",
+                "crate": "itoa",
+                "version": "1.0.19",
+                "outcome": "installed",
+                "status": null,
+                "bytes": 15_000,
+            })
+        );
+        assert_eq!(lines[1]["outcome"], "http_status");
+        assert_eq!(lines[1]["status"], 404);
+        assert!(!lines[0].to_string().contains('\n'), "one line");
+        assert!(crate_fetches(None, &[]).is_empty());
     }
 }

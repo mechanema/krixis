@@ -6,9 +6,9 @@
 use core::future::Future;
 
 use krixis_sandbox_agent::protocol::{
-    self, BaselineResponse, DiffRequest, ErrorBody, ErrorCode, ExecRequest, HealthResponse, JobId,
-    JobStatus, ReadRequest, ReadResponse, SecretScanResponse, SeedResponse, WriteRequest,
-    WriteResponse,
+    self, BaselineResponse, CrateResponse, CratesResponse, DiffRequest, ErrorBody, ErrorCode,
+    ExecRequest, HealthResponse, JobId, JobStatus, ReadRequest, ReadResponse, SecretScanResponse,
+    SeedResponse, WriteRequest, WriteResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -285,6 +285,45 @@ impl<T: Transport> SandboxClient<T> {
         decode(response)
     }
 
+    /// The crates of the crate directory of the agent, which a retry of the prefetch skips
+    /// (issue #51).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ClientError`] when the agent cannot be reached or has no crate directory.
+    pub async fn crates(&self) -> Result<CratesResponse, ClientError> {
+        self.call(Method::Get, protocol::CRATES.to_owned(), None::<&()>)
+            .await
+    }
+
+    /// Sends the `.crate` file of the crate `name` at `version`, whose SHA-256 is `checksum`, to
+    /// the crate directory of the agent (issue #51).
+    ///
+    /// The whole file is in memory here: the tests send it this way. The run's Durable Object
+    /// streams it instead, through `container::ContainerTransport::install_crate_stream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidRequest`] for a name, a version or a checksum that Krixis
+    /// does not take, and a [`ClientError`] when the agent cannot be reached or refuses the crate.
+    pub async fn install_crate(
+        &self,
+        name: &str,
+        version: &str,
+        checksum: &str,
+        archive: Vec<u8>,
+    ) -> Result<CrateResponse, ClientError> {
+        check_crate(name, version, checksum)?;
+        let request = HttpRequest {
+            method: Method::Post,
+            path: protocol::crate_path(name, version, checksum),
+            body: Some(archive),
+            content_type: protocol::ARCHIVE_CONTENT_TYPE,
+        };
+        let response = self.transport.send(request).await?;
+        decode(response)
+    }
+
     /// The transport of the client.
     pub fn transport(&self) -> &T {
         &self.transport
@@ -335,6 +374,22 @@ pub(crate) fn check_commit(commit: &str) -> Result<(), ClientError> {
         Err(ClientError::InvalidRequest(format!(
             "{commit:?} is not 40 lowercase hexadecimal digits"
         )))
+    }
+}
+
+/// Checks the name, the version and the checksum of a crate. The error quotes none of them: they
+/// come from a lockfile.
+pub(crate) fn check_crate(name: &str, version: &str, checksum: &str) -> Result<(), ClientError> {
+    if protocol::is_crate_name(name)
+        && protocol::is_crate_version(version)
+        && protocol::is_checksum(checksum)
+    {
+        Ok(())
+    } else {
+        Err(ClientError::InvalidRequest(
+            "the name, the version or the checksum of the crate is not one that Krixis takes"
+                .to_owned(),
+        ))
     }
 }
 

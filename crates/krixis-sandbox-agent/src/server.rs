@@ -25,12 +25,13 @@ use http_body_util::BodyExt as _;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
+use crate::crates::{CrateConfig, CrateError, Crates};
 use crate::diff::{DiffError, Differ};
 use crate::jobs::{JobError, JobLimits, Jobs};
 use crate::protocol::{
-    self, BaselineResponse, DiffRequest, ErrorBody, ErrorCode, ExecRequest, HealthResponse, JobId,
-    JobStatus, ReadRequest, ReadResponse, SecretScanResponse, SeedResponse, WriteRequest,
-    WriteResponse,
+    self, BaselineResponse, CrateResponse, CratesResponse, DiffRequest, ErrorBody, ErrorCode,
+    ExecRequest, HealthResponse, JobId, JobStatus, ReadRequest, ReadResponse, SecretScanResponse,
+    SeedResponse, WriteRequest, WriteResponse,
 };
 use crate::scan::{ScanError, Scanner, ScannerConfig};
 use crate::seed::{BodyChunks, SeedError, SeedLimits, Seeder};
@@ -63,6 +64,10 @@ pub struct AgentConfig {
     pub secret_scan: ScannerConfig,
     /// The caps of the seed of the workspace.
     pub seed: SeedLimits,
+    /// The crate directory and the Cargo home (issue #51), or `None`: the agent then refuses
+    /// every crate. The local runner sets none, so that it never writes the `config.toml` of a
+    /// developer.
+    pub crates: Option<CrateConfig>,
 }
 
 impl Default for AgentConfig {
@@ -79,6 +84,7 @@ impl Default for AgentConfig {
             max_diff_limit: 64 * 1024 * 1024,
             secret_scan: ScannerConfig::default(),
             seed: SeedLimits::default(),
+            crates: None,
         }
     }
 }
@@ -129,6 +135,7 @@ struct Inner {
     jobs: Jobs,
     scanner: Scanner,
     seeder: Seeder,
+    crates: Crates,
     config: AgentConfig,
 }
 
@@ -162,6 +169,15 @@ impl AppState {
             path: config.state_dir.clone(),
             source,
         })?;
+        let crates = Crates::new(
+            &config.state_dir,
+            config.crates.clone(),
+            Arc::clone(&boot_id),
+        )
+        .map_err(|source| ServeError::StateDir {
+            path: config.state_dir.clone(),
+            source,
+        })?;
         Ok(Self {
             inner: Arc::new(Inner {
                 boot_id,
@@ -170,6 +186,7 @@ impl AppState {
                 jobs,
                 scanner,
                 seeder,
+                crates,
                 config,
             }),
         })
@@ -201,6 +218,13 @@ pub fn router(state: AppState) -> Router {
         .route(
             protocol::SEED,
             post(seed).layer(DefaultBodyLimit::disable()),
+        )
+        // A crate streams its body to disk under its own caps too.
+        .route(
+            protocol::CRATES,
+            get(list_crates)
+                .post(install_crate)
+                .layer(DefaultBodyLimit::disable()),
         )
         .route(protocol::EXEC, post(exec))
         .route(
@@ -332,6 +356,23 @@ impl From<SeedError> for ApiError {
     }
 }
 
+impl From<CrateError> for ApiError {
+    fn from(err: CrateError) -> Self {
+        let code = match &err {
+            CrateError::Disabled | CrateError::InvalidRequest(_) => ErrorCode::InvalidRequest,
+            CrateError::ChecksumMismatch { .. } => ErrorCode::ChecksumMismatch,
+            CrateError::Conflict { .. } | CrateError::ForeignConfig(_) => ErrorCode::Io,
+            CrateError::Archive(SeedError::InvalidArchive(_)) => ErrorCode::InvalidArchive,
+            CrateError::Archive(SeedError::TooLarge(_)) => ErrorCode::ArchiveTooLarge,
+            CrateError::Archive(SeedError::Body(_) | SeedError::NotEmpty(_)) => {
+                ErrorCode::InvalidRequest
+            }
+            CrateError::Archive(SeedError::Io { .. }) => ErrorCode::Io,
+        };
+        Self::new(code, err.to_string())
+    }
+}
+
 impl From<BytesRejection> for ApiError {
     fn from(rejection: BytesRejection) -> Self {
         let code = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -448,6 +489,43 @@ async fn seed(
             .inner
             .seeder
             .seed(&query.commit, &mut RequestChunks(body))
+            .await?;
+        Ok(response)
+    }
+    .await;
+    respond(&state, result)
+}
+
+/// The query of a crate: its name, its version and its checksum.
+#[derive(Debug, Deserialize)]
+struct CrateQuery {
+    name: String,
+    version: String,
+    checksum: String,
+}
+
+async fn list_crates(State(state): State<AppState>) -> Response {
+    let result: Result<CratesResponse, ApiError> =
+        state.inner.crates.list().await.map_err(ApiError::from);
+    respond(&state, result)
+}
+
+async fn install_crate(
+    State(state): State<AppState>,
+    query: Result<Query<CrateQuery>, QueryRejection>,
+    body: Body,
+) -> Response {
+    let result = async {
+        let Query(query) = query?;
+        let response: CrateResponse = state
+            .inner
+            .crates
+            .install(
+                &query.name,
+                &query.version,
+                &query.checksum,
+                &mut RequestChunks(body),
+            )
             .await?;
         Ok(response)
     }

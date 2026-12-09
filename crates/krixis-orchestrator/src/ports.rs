@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The ports of the loop that are not in another crate: the sandbox, the artifact store, the
-//! clock, the kill switch, and the archive that the GitHub port downloads and the sandbox port
-//! takes. The model client is [`krixis_agent::ModelClient`] and the decider is
+//! clock, the kill switch, the registry of the crates, and the archive that the GitHub port and
+//! the registry download and the sandbox port takes. The model client is [`krixis_agent::ModelClient`] and the decider is
 //! [`krixis_decider::Decider`].
 //!
 //! No future has a `Send` bound: the futures of `worker::Fetch` are not `Send` in Wasm, and both
@@ -12,9 +12,12 @@
 use krixis_core::run::KillSwitch;
 use krixis_core::units::Timestamp;
 use krixis_sandbox_agent::protocol::{
-    BaselineResponse, DiffRequest, ErrorCode, ExecRequest, JobId, JobStatus, ReadRequest,
-    ReadResponse, SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
+    BaselineResponse, CrateResponse, CratesResponse, DiffRequest, ErrorCode, ExecRequest, JobId,
+    JobStatus, ReadRequest, ReadResponse, SecretScanResponse, SeedResponse, WriteRequest,
+    WriteResponse,
 };
+
+use crate::lockfile::LockedCrate;
 
 /// The gzip tarball of the repository at the target commit, on its way from GitHub to the
 /// sandbox, one chunk at a time: the control plane never holds it whole (section 11, "Rust as Wasm
@@ -42,6 +45,39 @@ pub trait ArchiveStream {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the download of the archive stopped: {0}")]
 pub struct ArchiveError(pub String);
+
+/// The registry of the crates of the lockfile: crates.io, read with the `fetch` of the runtime
+/// (issue #51). The crate prefetch downloads each crate through it, and streams it to the sandbox,
+/// which has no internet access.
+#[expect(
+    async_fn_in_trait,
+    reason = "no Send bound on purpose: the futures of worker::Fetch are not Send, and both hosts \
+              await on one thread"
+)]
+pub trait CrateRegistry {
+    /// The body of one download, one chunk at a time.
+    type Download: ArchiveStream + 'static;
+
+    /// Opens the download of the `.crate` file of `krate`, from
+    /// [`download_url`](crate::prefetch::download_url).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RegistryError`] when the registry cannot be reached or answers anything but
+    /// `200`.
+    async fn download(&self, krate: &LockedCrate) -> Result<Self::Download, RegistryError>;
+}
+
+/// A download of a crate that did not start. Its message never holds a byte of the body.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RegistryError {
+    /// The registry answered with another status than `200`.
+    #[error("the registry answered HTTP {0}")]
+    Status(u16),
+    /// The registry could not be reached.
+    #[error("the registry cannot be reached: {0}")]
+    Unreachable(String),
+}
 
 /// Where the workspace of a sandbox comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,6 +116,28 @@ pub trait Sandbox {
         commit: &str,
         archive: A,
     ) -> Result<SeedResponse, SandboxError>;
+
+    /// The crates of the crate directory of the sandbox, outside the workspace (issue #51). A
+    /// retry of the crate prefetch skips them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SandboxError`] when the agent cannot be reached or has no crate directory.
+    async fn crates(&self) -> Result<CratesResponse, SandboxError>;
+
+    /// Streams the `.crate` file of `krate` to the crate directory of the sandbox. The agent
+    /// checks its checksum again, and unpacks it with the checks of the seed. An error of `body`
+    /// aborts the request: the agent then refuses the crate, cut.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SandboxError`] when the agent cannot be reached, `body` fails, or the agent
+    /// refuses the crate: the crate directory is left as it was.
+    async fn install_crate<A: ArchiveStream + 'static>(
+        &self,
+        krate: &LockedCrate,
+        body: A,
+    ) -> Result<CrateResponse, SandboxError>;
 
     /// Records the workspace as it is now as the baseline of [`diff`](Self::diff).
     ///

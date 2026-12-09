@@ -122,7 +122,8 @@ GitHub until phase 3.
 3. Deploy the run's Durable Object ([ADR-0001]) with the agent loop calling a real LLM through AI Gateway ([ADR-0002],
    [#33]), and the sandbox in a Container ([#6]). No issue tracks the deployment yet.
 4. Respect the Worker limits in Wasm ([#21]) and offload large tool outputs to R2 ([#22]).
-5. Give the sandbox a controlled path to fetch the dependencies of a build ([#51]).
+5. Give the sandbox a controlled path to fetch the dependencies of a build ([#51]): the crate prefetch, decided and
+   built in [#51].
 
 **Done when:**
 
@@ -252,7 +253,7 @@ implements.
 | [#20] | Queue, `run_id` and deduplication              | [#13]                                                      | Open   | 2     |
 | [#21] | Worker limits in Wasm                          | None                                                       | Open   | 2     |
 | [#22] | Agent context in R2                            | [#5]                                                       | Open   | 2     |
-| [#51] | Sandbox egress through the controlled proxy    | None                                                       | Open   | 2     |
+| [#51] | Sandbox egress: the crate prefetch             | None                                                       | Open   | 2     |
 | [#15] | Fork and GitHub App tokens                     | [#13]                                                      | Open   | 3     |
 | [#7]  | Git credentials out of the sandbox             | [#5], [#15]                                                | Open   | 3     |
 | [#14] | `managed_repositories` and daily write cap     | [#15]                                                      | Open   | 3     |
@@ -269,9 +270,12 @@ implements.
 
 ## Risks and Open Points
 
-- **Dependencies for cargo with internet off.** The sandbox starts with internet access off ([#6]). How it fetches
-  crates for builds and tests is open ([#51]). This can block the end of phase 2. Until it is solved, a workaround is a
-  target repository that vendors its dependencies or has none.
+- **Dependencies for cargo with internet off.** The sandbox starts with internet access off ([#6]). The crate prefetch
+  of [#51] puts the crates of crates.io that the lockfile lists in the sandbox before any command runs, and the
+  container stays offline ([Sandbox Egress](specification.md#sandbox-egress)). Gaps remain, with no issue yet. The
+  image has no Rust toolchain, so no build runs in the sandbox before it gets one: this can block the end of phase 2.
+  Git dependencies, and a lockfile outside the root of the workspace, are not fetched: such a repository must vendor
+  its dependencies.
 - **Role names on GitHub.** The ingress reads the sender's role, and [ADR-0003] leaves the exact role names to confirm.
   Until they are confirmed, phase 2 can rely on the static allow-list.
 - **Removing the label.** Whether removing `krixis/run` cancels a run is left open by [ADR-0003], [#16] and [#19].

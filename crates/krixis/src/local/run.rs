@@ -15,6 +15,7 @@ use krixis_decider::{Confidence, MockDecider};
 use krixis_orchestrator::final_diff::{FinalDiff, final_diff};
 use krixis_orchestrator::github::NoGitHub;
 use krixis_orchestrator::layout;
+use krixis_orchestrator::prefetch::NoRegistry;
 use krixis_orchestrator::{
     ArtifactStore as _, AuditTrail as _, Clock as _, CommandError, FixedSwitch, Orchestrator,
     Ports, Report, RunIndex as _, RunStore as _, Sandbox, Verification, verify,
@@ -233,6 +234,8 @@ impl<X: Sandbox> Local<'_, X> {
                 github: &NoGitHub,
                 switch: &FixedSwitch(KillSwitch::Off),
                 trail: self.artifacts,
+                // The host seeds the workspace: the loop runs no crate prefetch.
+                registry: &NoRegistry,
             },
             &settings,
         );

@@ -168,8 +168,48 @@ pub struct SandboxSettings {
     /// own on the tarball and on what it extracts.
     #[serde(default = "default_archive_max_bytes")]
     pub archive_max_bytes: u64,
+    /// The caps of the crate prefetch, between the seed and the baseline (issue #51).
+    #[serde(default)]
+    pub prefetch: PrefetchSettings,
     /// The cost of one second of command run time.
     pub cost_per_second: Cost,
+}
+
+/// The caps of the crate prefetch (issue #51): the loop reads the lockfile of the workspace, then
+/// streams each crate of crates.io that it lists from the registry to the sandbox. A cap that
+/// overflows fails the command, which the state machine retries, then escalates: no crate is ever
+/// cut (section 11 of the specification, "Rust as Wasm in a Worker", issue #21).
+///
+/// Each crate costs two subrequests, its download and its request to the sandbox, and a prefetch
+/// two more, the lockfile and the listing of the crates that the sandbox holds: 4,002 at most with
+/// the default [`max_crates`](Self::max_crates), under the 10,000 of a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrefetchSettings {
+    /// The largest lockfile that the loop reads, in bytes. A larger one fails the command. The
+    /// sandbox agent reads 8 MiB at most.
+    pub lockfile_max_bytes: u64,
+    /// The largest `.crate` file, in bytes: above the 10MB that the Cargo book gives as the limit
+    /// of crates.io.
+    pub crate_max_bytes: u64,
+    /// The most bytes of `.crate` files that one attempt streams. A retry skips the crates that
+    /// the sandbox holds, and counts again from zero.
+    pub crates_max_bytes: u64,
+    /// The most crates of crates.io that the lockfile may list.
+    pub max_crates: u32,
+}
+
+impl Default for PrefetchSettings {
+    /// 4 MiB of lockfile, 16 MiB per crate, 256 MiB of crates and 2,000 crates. The lockfile of
+    /// Krixis, on 2026-12-09: 210 crates of crates.io, 22 MB of `.crate` files, the largest 3 MB.
+    fn default() -> Self {
+        Self {
+            lockfile_max_bytes: 4 * 1024 * 1024,
+            crate_max_bytes: 16 * 1024 * 1024,
+            crates_max_bytes: 256 * 1024 * 1024,
+            max_crates: 2_000,
+        }
+    }
 }
 
 /// The largest patch that the loop takes from the sandbox, in bytes: 16 MiB (section 11 of the
@@ -309,7 +349,8 @@ mod tests {
 
     use super::{
         DEFAULT_ARCHIVE_MAX_BYTES, DEFAULT_DAILY_WRITE_CAP, DEFAULT_OUTPUT_LIMIT,
-        DEFAULT_PREVIEW_LIMIT, GitHubWriteSettings, MAX_PATCH_BYTES, SandboxSettings,
+        DEFAULT_PREVIEW_LIMIT, GitHubWriteSettings, MAX_PATCH_BYTES, PrefetchSettings,
+        SandboxSettings,
     };
     use crate::github::Repository;
 
@@ -367,6 +408,7 @@ mod tests {
             read_max_bytes: None,
             diff_max_bytes: None,
             archive_max_bytes: DEFAULT_ARCHIVE_MAX_BYTES,
+            prefetch: PrefetchSettings::default(),
             cost_per_second: Cost(1_000),
         };
 

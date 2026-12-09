@@ -218,11 +218,13 @@ Proposed in [#6] and built in [#49]. Credentials decided by [ADR-0002].
   startup options are `entrypoint`, `enable_internet` and `env`. It has no `exec` ([ADR-0002],
   [workers-rs `container.rs`]).
 - The container image runs `krixis-sandbox-agent`, a native Rust HTTP server. It exposes exec (argv, working
-  directory, timeout, output limits), read, write and diff ([#6]).
+  directory, timeout, output limits), read, write and diff ([#6]). It also takes the crates of the lockfile, and
+  unpacks them outside the workspace ([#51]).
 - `krixis-sandbox-client` reaches the agent through `get_tcp_port`, from the run's Durable Object.
 - The agent resolves real paths, symlinks included, before any read or write. It refuses paths outside the workspace.
-- Containers start with `enable_internet(false)`. How a build fetches its dependencies is open ([#51], [ADR-0002]):
-  [Sandbox Egress](#sandbox-egress) compares the options. Under `wrangler dev`, a request from the container to the
+- Containers start with `enable_internet(false)`. A build gets the crates of crates.io that its lockfile lists through
+  the crate prefetch: the control plane fetches them before any command runs, and the agent unpacks them in the crate
+  directory ([Sandbox Egress](#sandbox-egress), [#51]). Under `wrangler dev`, a request from the container to the
   internet gets no answer ([Containers](#containers), [#52]).
 - A long command cannot be one blocking call, because each step must fit in one alarm. The agent runs each command as a
   job: the Durable Object starts it, then polls its status. Each status carries the agent's boot id, so a restarted
@@ -2004,6 +2006,8 @@ Decided by [ADR-0001]. The exports and the redaction rule are decided in [#17].
   Each of them stays in its store: the conversation in the run's Durable Object, the patch and the tool outputs in R2.
   - A stored tool output or hard gate log is logged by its key, its size and the error of its store, never by a byte of
     its content ([Agent Context](#agent-context)).
+  - A download of a crate is logged by its run, its host, its crate, its version, its outcome and its size, never by a
+    byte of its body ([Sandbox Egress](#sandbox-egress)).
   - An error of a reply keeps its HTTP status, and sometimes the length of its body, never a byte of the body: AI
     Gateway, GitHub and the sandbox agent.
   - An error that decodes JSON keeps its kind, line and column, never the message of `serde_json`, which can quote the
@@ -2025,17 +2029,18 @@ Decided in [#21]. The rules hold for `krixis-worker` and `krixis-ingress`, and f
 sets its memory for the life of the isolate. Each artifact body is streamed, or bounded by a cap whose overflow fails the
 run. None is ever cut.
 
-| Body                                                      | Rule                                                                                                                                                                                                      | Reason                                                                                                                                                                                                                                                                                                                                                                                 |
-| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The tarball of the repository, from GitHub to the sandbox | Streamed chunk by chunk, under `archive_max_bytes`, 256 MiB by default ([#7]).                                                                                                                            | A repository can be larger than the isolate, and the control plane never reads it: the agent extracts it.                                                                                                                                                                                                                                                                              |
-| The patch, from the sandbox (`Sandbox::diff`)             | Bounded by `MAX_PATCH_BYTES`, 16 MiB. The loop always asks for an explicit limit, `diff_max_bytes` or the cap, and checks the length it gets again. The settings refuse a `diff_max_bytes` above the cap. | The loop needs the patch whole: it hashes it, parses it for the final diff gate and builds the commit from it. 16 MiB is the default limit of the sandbox agent, and a few copies of it, about 48 MiB, fit in an isolate.                                                                                                                                                              |
-| Every answer of the sandbox agent                         | Read chunk by chunk, `MAX_REPLY_BYTES` at most, 24 MiB, and exactly its `Content-Length`.                                                                                                                 | The agent is untrusted ([#9]). The cap holds the largest patch, which the agent sends as raw bytes, and the JSON of the largest read or job output in base64. Text that JSON escapes grows up to six times: such an answer can pass the cap, and fails its call. The `ByteStream` of `workers-rs` v0.9.0 ends an aborted body as if it were whole: the length check makes it an error. |
-| The patch, to R2 under `context/`                         | Moved into the write, with no copy.                                                                                                                                                                       | The loop read it once from the sandbox, under the cap.                                                                                                                                                                                                                                                                                                                                 |
-| The patch, to the secret scan                             | Read once from R2, and moved into the request.                                                                                                                                                            | The scan reads the stored bytes, which the cap bounded at write.                                                                                                                                                                                                                                                                                                                       |
-| The patch, from `context/` to `patches/` (`Publishing`)   | Streamed by the store from one key to the other (`ArtifactStore::copy`), through a `FixedLengthStream` of the size of the source.                                                                         | The Durable Object needs none of its bytes. R2 takes a stream of a known length only ([R2: Workers API]), and the fixed length fails a short body.                                                                                                                                                                                                                                     |
-| The patch, to the pull request review gate                | A ranged read of `context_limit` bytes at most. A larger patch fails the call.                                                                                                                            | The gate never reviews a cut patch, and the store sends no byte past the limit.                                                                                                                                                                                                                                                                                                        |
-| The patch, to the GitHub commit                           | Read whole from `patches/`, under the cap. The push reads and writes one file at a time: 8 MiB per file and 1,000 files at most ([Git Flow](#git-flow)).                                                  | The commit holds every file of the patch. At its peak the push holds the patch, one old file, one new file and their base64 JSON: about 64 MiB, the largest of a run.                                                                                                                                                                                                                  |
-| Tool outputs and hard gate logs                           | As [#22] decided: one large output at a time, a preview, and the rest read back by range ([Agent Context](#agent-context)).                                                                               | The limits of the agent bound them, and the loop never reads a stored one whole again.                                                                                                                                                                                                                                                                                                 |
+| Body                                                      | Rule                                                                                                                                                                                                           | Reason                                                                                                                                                                                                                                                                                                                                                                                 |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The tarball of the repository, from GitHub to the sandbox | Streamed chunk by chunk, under `archive_max_bytes`, 256 MiB by default ([#7]).                                                                                                                                 | A repository can be larger than the isolate, and the control plane never reads it: the agent extracts it.                                                                                                                                                                                                                                                                              |
+| The crates of the lockfile, from crates.io to the sandbox | Streamed chunk by chunk and hashed, under `crate_max_bytes`, 16 MiB, and `crates_max_bytes`, 256 MiB per attempt, 2,000 crates at most. The lockfile is read whole, under `lockfile_max_bytes`, 4 MiB ([#51]). | The control plane needs no byte of a crate: it checks the SHA-256 on the way, and the agent unpacks it ([Sandbox Egress](#sandbox-egress)).                                                                                                                                                                                                                                            |
+| The patch, from the sandbox (`Sandbox::diff`)             | Bounded by `MAX_PATCH_BYTES`, 16 MiB. The loop always asks for an explicit limit, `diff_max_bytes` or the cap, and checks the length it gets again. The settings refuse a `diff_max_bytes` above the cap.      | The loop needs the patch whole: it hashes it, parses it for the final diff gate and builds the commit from it. 16 MiB is the default limit of the sandbox agent, and a few copies of it, about 48 MiB, fit in an isolate.                                                                                                                                                              |
+| Every answer of the sandbox agent                         | Read chunk by chunk, `MAX_REPLY_BYTES` at most, 24 MiB, and exactly its `Content-Length`.                                                                                                                      | The agent is untrusted ([#9]). The cap holds the largest patch, which the agent sends as raw bytes, and the JSON of the largest read or job output in base64. Text that JSON escapes grows up to six times: such an answer can pass the cap, and fails its call. The `ByteStream` of `workers-rs` v0.9.0 ends an aborted body as if it were whole: the length check makes it an error. |
+| The patch, to R2 under `context/`                         | Moved into the write, with no copy.                                                                                                                                                                            | The loop read it once from the sandbox, under the cap.                                                                                                                                                                                                                                                                                                                                 |
+| The patch, to the secret scan                             | Read once from R2, and moved into the request.                                                                                                                                                                 | The scan reads the stored bytes, which the cap bounded at write.                                                                                                                                                                                                                                                                                                                       |
+| The patch, from `context/` to `patches/` (`Publishing`)   | Streamed by the store from one key to the other (`ArtifactStore::copy`), through a `FixedLengthStream` of the size of the source.                                                                              | The Durable Object needs none of its bytes. R2 takes a stream of a known length only ([R2: Workers API]), and the fixed length fails a short body.                                                                                                                                                                                                                                     |
+| The patch, to the pull request review gate                | A ranged read of `context_limit` bytes at most. A larger patch fails the call.                                                                                                                                 | The gate never reviews a cut patch, and the store sends no byte past the limit.                                                                                                                                                                                                                                                                                                        |
+| The patch, to the GitHub commit                           | Read whole from `patches/`, under the cap. The push reads and writes one file at a time: 8 MiB per file and 1,000 files at most ([Git Flow](#git-flow)).                                                       | The commit holds every file of the patch. At its peak the push holds the patch, one old file, one new file and their base64 JSON: about 64 MiB, the largest of a run.                                                                                                                                                                                                                  |
+| Tool outputs and hard gate logs                           | As [#22] decided: one large output at a time, a preview, and the rest read back by range ([Agent Context](#agent-context)).                                                                                    | The limits of the agent bound them, and the loop never reads a stored one whole again.                                                                                                                                                                                                                                                                                                 |
 
 A cap that overflows fails its command, with the reason in the run context. The state machine retries the command, then
 escalates the run once its retries run out ([Run Lifecycle](#6-run-lifecycle)). An overflow costs no model call.
@@ -2047,7 +2052,7 @@ below the limit, on the Wasm module that `worker-build` writes:
 
 | Worker           | Wasm budget             | Measured on 2026-12-09 | Gzip, for reference |
 | ---------------- | ----------------------- | ---------------------- | ------------------- |
-| `krixis-worker`  | 3 MiB (3,145,728 bytes) | 1,727,982 bytes        | 615,802 bytes       |
+| `krixis-worker`  | 3 MiB (3,145,728 bytes) | 1,794,178 bytes        | 642,938 bytes       |
 | `krixis-ingress` | 1 MiB (1,048,576 bytes) | 366,338 bytes          | 147,548 bytes       |
 
 - The budget catches a regression early: a regex engine or a YAML parser adds hundreds of KiB. It leaves room for the
@@ -2115,11 +2120,15 @@ Decided by [ADR-0002]. Proposed in [#6].
 - The `workers-rs` `Container` has no `exec`. `krixis-sandbox-agent` provides it over HTTP.
 - A container started with `enable_internet(false)` can only send the HTTP and HTTPS requests that an outbound
   intercept handles. `workers-rs` has no intercept API, and the Rust path to one is not confirmed ([ADR-0002]).
-  [Sandbox Egress](#sandbox-egress) lists what it would need.
+  [Sandbox Egress](#sandbox-egress) lists what it would need. Krixis registers none: the crates of a build come
+  through the crate prefetch ([#51]).
 - The image has no `ENTRYPOINT`: its `CMD` is the entrypoint of the start options. Under `wrangler dev`, the runtime
   gives that entrypoint to Docker as the command of the container, after the `ENTRYPOINT` of the image, so an image
   with one ran it twice, and the agent exited ([#52]). How a deployed container reads the entrypoint was not checked:
   Cloudflare documents it only as the "command and arguments to run in the container" ([Containers: start options]).
+- The image sets `HOME` to `/home/sandbox` and `CARGO_HOME` to `/home/sandbox/.cargo`, and the jobs inherit both. Its
+  `CMD` passes `--cargo-home /home/sandbox/.cargo` to the agent, which writes the `config.toml` of that Cargo home
+  ([Sandbox Egress](#sandbox-egress)).
 
 **Under `wrangler dev`.** Checked in [#52], on 2026-12-09, with wrangler 4.170.0 and Docker 29.5.2 on an arm64 host.
 The steps are in [how-to: sandbox container].
@@ -2136,8 +2145,8 @@ The steps are in [how-to: sandbox container].
   the same address, from the same image on the default bridge network of Docker, got an answer: the engine reaches the
   internet, and the request stops in the setup of the sandbox.
 - For [#51]: under `wrangler dev`, a command in the sandbox already gets no answer from the internet, as Cloudflare
-  documents for `enable_internet(false)` ([Containers: outbound traffic]). A build that fetches its dependencies needs
-  the egress of [#51] locally too. A container started with internet access was not compared: the sandbox never starts
+  documents for `enable_internet(false)` ([Containers: outbound traffic]). The crate prefetch of [#51] fills the crate
+  directory with internet access still off: checked on 2026-12-09 ([Sandbox Egress](#sandbox-egress)). A container started with internet access was not compared: the sandbox never starts
   one, and the build of `krixis-sandbox-client` fails if it would. How the sidecar handles HTTPS (`--tls-intercept`)
   and an outbound intercept was not checked.
 - The container runs as the user `sandbox`, with the capability `SYS_ADMIN` and the device `/dev/fuse`: `wrangler dev`
@@ -2145,7 +2154,8 @@ The steps are in [how-to: sandbox container].
 
 ### Sandbox Egress
 
-Proposed in [#51]. This section compares four options. The maintainer chooses one.
+Decided in [#51]: the crate prefetch, option 2 of the comparison below, which is the reason of the decision. Built in
+[#51]. The Rust toolchain of the image is a separate issue.
 
 The sandbox starts with `enable_internet(false)` ([ADR-0002]). A build or a test of a Rust repository needs the crates
 that its `Cargo.lock` lists. [#51] asks for a path that meets four criteria:
@@ -2154,6 +2164,98 @@ that its `Cargo.lock` lists. [#51] asks for a path that meets four criteria:
 2. Nothing else leaves the container.
 3. Every request that leaves the container is logged with its `run_id`.
 4. The sandbox holds no credential ([ADR-0002], [#7]).
+
+**The crate prefetch.** Between the seed and the baseline, the run's Durable Object reads the lockfile of the workspace.
+It fetches each crate of crates.io that the lockfile lists from `static.crates.io`, and streams it to the sandbox agent.
+The agent unpacks it in the crate directory, outside the workspace, and Cargo in the sandbox reads it from there,
+offline. The container stays offline: its start options keep `enable_internet(false)`.
+
+- **When.** The step runs after each seed, so only for a sandbox whose workspace starts empty: the Container. The host
+  seeds the workspace of a local run, and Cargo there uses the network of the host ([Local Mode](#local-mode)).
+- **The lockfile.** The loop reads `Cargo.lock` at the root of the workspace, through the sandbox agent. A Cargo
+  workspace in a subdirectory, or a second lockfile, gets no prefetch. No lockfile: the step does nothing, and a build
+  that needs a crate fails offline, with the error of Cargo in its log. The reply of the agent is untrusted ([#9]): a
+  forged lockfile can only fetch public crates, under the caps.
+- **The parser.** `krixis_orchestrator::lockfile` reads what Cargo writes in the lockfile versions 3 and 4: the comments
+  of the header, `version`, the `[[package]]` tables with their `name`, `version`, `source`, `checksum` and
+  `dependencies`, and the `[[patch.unused]]` tables, which list the patches that no package uses. It refuses any other
+  version, line or key, a backslash and a carriage return. An error names the line, never its text. No TOML crate enters
+  a Wasm crate.
+- **The sources.** A package with no `source` is a member of the workspace or a path dependency: nothing to fetch. A
+  package of crates.io needs a checksum of 64 lowercase hexadecimal digits, and a name and a version that the agent
+  accepts. A Git source, another registry or any other source fails the command, with the source in the reason, without
+  its user name and password, and cut to 200 characters.
+- **The fetch.** For each crate of crates.io, those of other targets too, the `CrateRegistry` port sends one `GET` to
+  `https://static.crates.io/crates/<name>/<version>/download` with the `fetch` of the runtime. It is the URL that Cargo
+  builds from the `dl` of the index ([Cargo: registry index]). The request carries no header and no credential, and
+  follows no redirect: any status but `200` fails the crate. The loop hashes each chunk with SHA-256 while it streams
+  it to the agent, so it holds one chunk of one crate at a time. A crate whose hash differs from the checksum of the
+  lockfile fails at the end of its body: the loop cuts the request to the agent instead of ending it, and the agent,
+  which checks the checksum too, unpacks nothing.
+- **The agent.** `POST /v1/crates?name=<name>&version=<version>&checksum=<checksum>` takes the `.crate` file. The agent
+  hashes the body again, and answers `422 checksum_mismatch` on a mismatch. It unpacks the crate in its state directory
+  with the checks of the seed ([Git Flow](#git-flow)): one top-level directory, `<name>-<version>`, regular files and
+  directories only, no absolute path, no `..`, no `.git` and no setuid bit. A crate with no file, or with its own
+  `.cargo-checksum.json`, is refused. The agent writes `.cargo-checksum.json`, `{"files":{},"package":"<checksum>"}`,
+  then renames the crate into the crate directory, `/var/lib/krixis-sandbox/crates/<name>-<version>`.
+- **Cargo.** Before the first crate, the agent writes `$CARGO_HOME/config.toml`: the source replacement of `crates-io`
+  by the directory source `krixis-crates`, and `net.offline = true`. It refuses a `config.toml` with other content. It
+  writes one only when it starts with `--cargo-home`: the image passes `/home/sandbox/.cargo`, and sets `HOME` and
+  `CARGO_HOME` for the jobs. The agent of a local run has no crate directory, so it never writes the Cargo configuration
+  of a machine. A `.cargo/config.toml` of the repository wins over this one ([Cargo configuration]).
+- **Retries.** A failed prefetch fails its command, and the state machine retries it ([Run Lifecycle](#6-run-lifecycle)).
+  The retry seeds the same commit again, which the agent answers as a retry, then reads the crates that the crate
+  directory holds, `GET /v1/crates`, and fetches only the others. A lockfile whose crates need more attempts than the
+  retries of a command escalates the run. Each answer of the agent must carry the boot id of the seed: a restarted
+  container fails the command.
+- **Time and subrequests.** No crate starts once the wake has run `max_wake_ms`, the bound that keeps a wake within the
+  15 minutes of an alarm ([Durable Object Limits](#durable-object-limits)): the command fails, and its retry goes on.
+  Each crate costs two subrequests, its download and its request to the agent, and a prefetch costs two more, the
+  lockfile and the list of the crates held. With 2,000 crates, that is 4,002, under the 10,000 of a call ([ADR-0002]).
+  The client of the container is kept for the wake, so a crate starts no container.
+- **Logs.** The loop reports each download, and the run's Durable Object logs one JSON line for it, never a byte of the
+  body ([Observability](#observability)):
+  `{"krixis":"crate_fetch","run":"<run_id>","host":"static.crates.io","crate":"<name>","version":"<version>","outcome":"<outcome>","status":null,"bytes":<size>}`.
+  The outcome is `installed`, `http_status` with its `status`, `unreachable`, `cut`, `crate_too_large`,
+  `crates_too_large`, `checksum_mismatch` or `refused_by_the_sandbox`.
+
+Each cap fails the command on overflow, as [#21] rules: no crate is ever cut. The caps of the loop are in
+`sandbox.prefetch`, in the settings of the loop. The lockfile of Krixis, on 2026-12-09, lists 210 crates of crates.io: 22 MB of `.crate` files,
+the largest 3 MB.
+
+| Cap                            | Default                    | Checked by | Reason                                                                                                       |
+| ------------------------------ | -------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------ |
+| `lockfile_max_bytes`           | 4 MiB                      | The loop   | The lockfile is read whole, to parse it.                                                                     |
+| `crate_max_bytes`              | 16 MiB                     | The loop   | Above the 10MB that the Cargo book gives as the limit of a `.crate` file on crates.io ([Cargo: publishing]). |
+| `crates_max_bytes`             | 256 MiB per attempt        | The loop   | A retry skips the crates held, and counts again from zero.                                                   |
+| `max_crates`                   | 2,000                      | The loop   | Bounds the subrequests of a prefetch.                                                                        |
+| The `.crate` file              | 64 MiB                     | The agent  | The agent is the last check, whatever the settings of the loop.                                              |
+| One crate, unpacked            | 256 MiB and 50,000 entries | The agent  | A decompression bomb stops at the cap, as in the seed.                                                       |
+| The crates of a boot, unpacked | 2 GiB                      | The agent  | The disk of the container.                                                                                   |
+
+**Checked.** Native tests cover the parser, the step through the ports (a checksum mismatch, each cap, a retry, the end
+of the wake), the endpoint of the agent (a bad checksum, unsafe paths in the archive), and a `cargo build --offline
+--locked` on the host against a directory source that the code of the agent wrote. No test reaches the network: the
+crates are small fixtures built by the tests.
+
+Under `wrangler dev`, on 2026-12-09, the smoke probes ran the step on a fixed lockfile that lists `itoa` 1.0.19
+([how-to: sandbox container]):
+
+- The Worker fetched the 16,014 bytes of the crate from `static.crates.io`, and streamed them to the container.
+- The agent unpacked the crate in `/var/lib/krixis-sandbox/crates/itoa-1.0.19`, with its `.cargo-checksum.json`, and
+  wrote `/home/sandbox/.cargo/config.toml`. A job read both.
+- The Worker logged one `crate_fetch` line, with the run, the host, the crate, the version, `installed` and the size.
+- A second call on the same boot skipped the crate held, and fetched nothing. A call on a new container fetched it again.
+- The HTTP probe that followed still got no answer: the container stayed offline.
+- It was the first request body streamed to a container. The seed streams its tarball through the same transport.
+
+**Follow-ups.** No issue tracks them yet.
+
+- A Rust toolchain in the image. No build runs in the sandbox before it holds `cargo`.
+- Git dependencies. The Worker could fetch the tarball of the locked commit, but the lockfile holds no checksum for
+  them.
+
+**The comparison.** The rest of this section is the comparison of [#51], kept as it led to the decision.
 
 **What was checked.** On 2026-12-09, from local copies only, with no call to GitHub or Cloudflare:
 
@@ -2235,8 +2337,9 @@ It writes the source replacement and `net.offline` in `$CARGO_HOME/config.toml`.
 
 - The lockfile is read through the sandbox agent, from the workspace it just seeded, before any command runs. The reply
   of the agent is untrusted ([#9]): a forged list can only fetch public crates, under the caps. A parser written for the
-  lockfile reads `name`, `version`, `source` and `checksum` from each `[[package]]` of versions 3 and 4. It refuses any
-  other version, and any line it does not recognize. No TOML crate enters a Wasm crate.
+  lockfile reads `name`, `version`, `source` and `checksum` from each `[[package]]` of versions 3 and 4. It also reads
+  the `dependencies` of a package and the `[[patch.unused]]` tables, which Cargo writes too. It refuses any other
+  version, and any line it does not recognize. No TOML crate enters a Wasm crate.
 - Criteria. (1) Yes: every package from crates.io, those of other targets too. Cargo checks each one against the
   lockfile again. (2) Yes: the container sends nothing out, and its egress stays as [#52] found it. (3) The container
   sends no request to log. The Worker logs each of its own requests: the `run_id`, the host, the crate, the version,
@@ -2244,10 +2347,13 @@ It writes the source replacement and `net.offline` in `$CARGO_HOME/config.toml`.
 - Memory: one chunk of one crate in flight, and the state of SHA-256: `sha2` is already a dependency of
   `krixis-orchestrator`. New caps on the bytes of a crate, the bytes of all crates and the number of crates fail the
   command on overflow, as [#21] rules ([Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)). One fetch and one
-  request to the container per crate, under the 10,000 subrequests of a call ([ADR-0002]). The step must fit in the 15
-  minutes of an alarm, and a retry skips the crates that the agent already holds.
-- Bundle: the parser and the step, a few KiB. Code: the parser, a port that fetches a crate, an endpoint of the agent
-  that reuses the extraction of the seed, and a native test that builds offline against what the agent wrote.
+  request to the container per crate, and two requests to the container per prefetch, under the 10,000 subrequests of
+  a call ([ADR-0002]). A prefetch longer than a wake fails its command, and the retry skips the crates that the agent
+  already holds.
+- Bundle: 65,556 bytes of Wasm in `krixis-worker`, measured on 2026-12-09: the parser, the step, the port and the smoke
+  probe of the prefetch. Code: the parser, a port that fetches a crate, an endpoint of the agent
+  that reuses the extraction of the seed, and a native test that builds offline against what the agent wrote. The
+  image passes `--cargo-home` to the agent, and sets `CARGO_HOME` for the jobs.
 - Under `wrangler dev`: the whole path, from the fetch to the crate directory in the container, then the HTTP probe,
   which must still get no answer. A build needs the toolchain above.
 - No lockfile: nothing to fetch, and the step does nothing. A build that needs a crate fails offline, with the error of
@@ -2282,12 +2388,12 @@ that points to it. The tarball carries the crates ([Git Flow](#git-flow)). It is
 | Logged with its `run_id`     | Each request, in the handler           | Each fetch of the Worker. The container sends none | As option 1 or 2                       | Nothing leaves                |
 | No credential in the sandbox | Yes                                    | Yes                                                | Yes, if the Worker holds the mirror's  | Yes                           |
 | Memory                       | Streamed                               | One chunk in flight, under new caps                | As option 1 or 2                       | None                          |
-| Bundle                       | A few KiB                              | A few KiB, no TOML crate                           | As option 1 or 2                       | None                          |
-| Not checked yet              | The binding, HTTPS or DNS, an eviction | Nothing beyond the toolchain                       | A store or a server to run             | Nothing                       |
+| Bundle                       | A few KiB                              | 64 KiB, no TOML crate                              | As option 1 or 2                       | None                          |
+| Not checked yet              | The binding, HTTPS or DNS, an eviction | A build in the sandbox, which needs the toolchain  | A store or a server to run             | Nothing                       |
 | No lockfile                  | The live index, the newest versions    | Nothing fetched                                    | As option 1 or 2                       | The repository commits one    |
 | Git dependencies             | An intercept for their host            | Refused, a follow-up                               | As option 1 or 2                       | Vendored                      |
 
-**Proposal: option 2, the crate prefetch.**
+**Why option 2, the crate prefetch.**
 
 - The container stays offline, so criterion 2 holds by construction, not by an allowlist that runs next to code of the
   change.
@@ -2456,7 +2562,7 @@ These questions do not change the decisions. The issues named in each one answer
 From [ADR-0002]:
 
 1. If a hybrid design comes back: how a Rust Worker registers an outbound intercept. `workers-rs` has no API for it
-   ([#51]).
+   ([#51]). [#51] needs none: it chose the crate prefetch ([Sandbox Egress](#sandbox-egress)).
 2. Which LLM provider, and whether calls go through AI Gateway or straight to the provider. Decided in [#33]: AI
    Gateway, to the Anthropic Messages API, with a stored key. See [Agents and LLM Access](#agents-and-llm-access).
 3. Where the loop reads the usage of each model call. Decided in [#33]: from the `usage` field of each response, not
@@ -2468,7 +2574,9 @@ From [ADR-0002]:
    state. Decided in [#22]: a tool output above the size threshold lives in R2, and the conversation keeps its preview
    ([Agent Context](#agent-context)).
 6. Which existing harness, if any, would justify reopening the decision.
-7. How the sandbox fetches dependencies while `enable_internet(false)` is on ([#51]).
+7. How the sandbox fetches dependencies while `enable_internet(false)` is on. Decided in [#51]: the crate prefetch, for
+   the crates of crates.io ([Sandbox Egress](#sandbox-egress)). The Rust toolchain of the image and Git dependencies
+   are follow-ups.
 8. Which crate holds the agent loop. Decided in [#33]: `krixis-agent`, which builds for Wasm and native, so the local
    mode reuses it ([#23]). The loop of the run's Durable Object, which drives `krixis-agent` and the run state machine,
    is in `krixis-orchestrator` ([#60]).
@@ -2487,7 +2595,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 
 | Issue | Open points                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Section                                                           |
 | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| [#7]  | Settled in [Git Flow](#git-flow): the tarball reaches the sandbox through the sandbox agent, streamed by the control plane under caps, not through R2; the patch is the output of `git diff --binary --full-index --no-renames`, stored as is, and the commit applies it in the control plane. To confirm on the first call to GitHub: whether a fork resolves a commit that only its upstream holds (the client syncs it when it does not); whether a non-recursive tree gives the `size` of a blob, optional in the schema (without it, each modified file fails the push); whether GitHub signs a commit of an App; what the `Location` of a tarball holds. Open: a base other than the default branch; the author `Krixis <noreply@krixis.invalid>`; files above 8 MiB; `export-ignore`, `export-subst`; a streamed body to a container, not run on Cloudflare.                                                                                                                 | [Git Flow](#git-flow)                                             |
+| [#7]  | Settled in [Git Flow](#git-flow): the tarball reaches the sandbox through the sandbox agent, streamed by the control plane under caps, not through R2; the patch is the output of `git diff --binary --full-index --no-renames`, stored as is, and the commit applies it in the control plane. To confirm on the first call to GitHub: whether a fork resolves a commit that only its upstream holds (the client syncs it when it does not); whether a non-recursive tree gives the `size` of a blob, optional in the schema (without it, each modified file fails the push); whether GitHub signs a commit of an App; what the `Location` of a tarball holds. Open: a base other than the default branch; the author `Krixis <noreply@krixis.invalid>`; files above 8 MiB; `export-ignore`, `export-subst`; a streamed body to a deployed container: the crate prefetch streamed one to a container under `wrangler dev` ([#51]).                                                  | [Git Flow](#git-flow)                                             |
 | [#9]  | Settled: gitleaks v8.30.1 on the added lines of the stored patch ([Secret Scan](#secret-scan)). Open: a process left behind by code of the change, under the same `sandbox` user, could forge the verdict. A fresh container for the scan, two users, or a second check in the control plane would close it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | [Hard Gates](#hard-gates)                                         |
 | [#10] | The rules are implemented in `krixis-policy`, and wait for approval. [#7] must build the commit from the files that the gate read, or check the tree again.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | [Final Diff Gate](#final-diff-gate)                               |
 | [#11] | How to complete the list: a manifest can name another build script, and add dependencies whose build scripts run, and `pyproject.toml` and `Cargo.toml` can hold a prek configuration. Who may set an override, and where the Durable Object logs it. Whether to also deny the names that HFS+ and NTFS map to `.git`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | [Forbidden Paths](#forbidden-paths)                               |
@@ -2504,7 +2612,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 | [#23] | Settled: `krixis-decider` builds natively as it is, and `krixis-sandbox-client` too, with its `container` module and the `worker` crate behind a default feature that the local runner turns off. Open: a Docker container of the sandbox image, whose agent the runner reaches while the container has no network; the hard gates in a local run, which need the toolchain of the repository and gitleaks owned by root; scripted answers of the mock decider; the `limits` of `intent.json`, which the intent of the loop does not hold, so a local run reads them from its configuration.                                                                                                                                                                                                                                                                                                                                                                                        | [Local Mode](#local-mode)                                         |
 | [#24] | The phases and the MVP, written in parallel in `docs/roadmap.md`. Where a managed repository declares its hard gate commands. Where the evaluation harness reads which pull requests a human merged: the run index does not hold it ([Run Index](#run-index)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | [Roadmap and Evaluation](#12-roadmap-and-evaluation)              |
 | [#50] | Which provider comes first, after reading its contract. The fallback model. The labelled set used for calibration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | [Decision Providers](#decision-providers)                         |
-| [#51] | How the sandbox fetches dependencies with `enable_internet(false)`. [Sandbox Egress](#sandbox-egress) compares an outbound intercept, a crate prefetch by the Worker, a registry mirror and dependencies vendored by the repository, and proposes the crate prefetch, for the maintainer to choose. Every option needs a Rust toolchain in the image before a build runs in the sandbox.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | [Sandbox Egress](#sandbox-egress)                                 |
+| [#51] | Settled in [Sandbox Egress](#sandbox-egress): the crate prefetch. Between the seed and the baseline, the control plane reads the `Cargo.lock` of the root of the workspace through the agent, with a parser of its own for the versions 3 and 4, fetches each crate of crates.io from `static.crates.io`, and checks its SHA-256 on the way; the agent checks it again and unpacks it outside the workspace, and Cargo reads it offline. A Git source or another registry fails the command. Caps: 4 MiB of lockfile, 16 MiB per crate, 256 MiB per attempt, 2,000 crates. One JSON line per download. Still open: the Rust toolchain of the image, before any build in the sandbox; Git dependencies, for which the lockfile holds no checksum; a lockfile outside the root of the workspace; an R2 cache of crates; the path on a deployed container.                                                                                                                             | [Sandbox Egress](#sandbox-egress)                                 |
 
 ## References
 
@@ -2656,6 +2764,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [Git 2.2.1 release notes]: https://github.com/git/git/blob/v2.56.1/Documentation/RelNotes/2.2.1.adoc
 [Cargo: Cargo.lock]: https://doc.rust-lang.org/cargo/guide/cargo-toml-vs-cargo-lock.html
 [Cargo: registry index]: https://doc.rust-lang.org/cargo/reference/registry-index.html
+[Cargo: publishing]: https://doc.rust-lang.org/cargo/reference/publishing.html
 [Cargo: source replacement]: https://doc.rust-lang.org/cargo/reference/source-replacement.html
 [GNU make: makefile names]: https://www.gnu.org/software/make/manual/html_node/Makefile-Names.html
 [GNU make `read.c`]: https://cgit.git.savannah.gnu.org/cgit/make.git/tree/src/read.c?h=4.4.1#n240

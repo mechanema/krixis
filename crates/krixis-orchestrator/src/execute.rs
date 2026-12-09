@@ -23,7 +23,7 @@ use krixis_core::run::{
     ActivePhase, Agent, AgentStep, Artifact, Command, DeciderRequest, Event, GitHubWrite,
     PatchInfo, Phase, SandboxReply, SandboxRequest,
 };
-use krixis_core::units::{Cost, Timestamp};
+use krixis_core::units::{Cost, DurationMs, Timestamp};
 use krixis_decider::{Context as Material, Decider};
 use krixis_policy::{plan, pr_review, tool_watchdog, triage};
 use krixis_sandbox_agent::protocol::{
@@ -42,9 +42,12 @@ use crate::github::{
     GitHubWriter, IssueComment, Push, ReadRequest as GitHubRead, WriteRequest as GitHubRequest,
 };
 use crate::layout;
-use crate::orchestrator::{Orchestrator, Outcome, Staged};
+use crate::orchestrator::{Orchestrator, Outcome, Report, Staged};
 use crate::policy::RunPolicy;
-use crate::ports::{ArchiveError, ArchiveStream, ArtifactStore, Clock, Sandbox, WorkspaceOrigin};
+use crate::ports::{
+    ArchiveError, ArchiveStream, ArtifactStore, Clock, CrateRegistry, Sandbox, WorkspaceOrigin,
+};
+use crate::prefetch::Prefetch;
 use crate::store::{Commit, Dispatch, RunStore, Snapshot, Started, StoreError};
 
 /// Why an attempt that started before the wake is fed back as `CommandFailed`.
@@ -70,7 +73,7 @@ struct QuestionArtifact<'a> {
     question: String,
 }
 
-impl<S, M, X, D, A, C, G, K, T> Orchestrator<'_, S, M, X, D, A, C, G, K, T>
+impl<S, M, X, D, A, C, G, K, T, R> Orchestrator<'_, S, M, X, D, A, C, G, K, T, R>
 where
     S: RunStore,
     M: ModelClient,
@@ -79,6 +82,7 @@ where
     A: ArtifactStore,
     C: Clock,
     G: GitHubWriter,
+    R: CrateRegistry,
 {
     /// Settles an attempt that started before this wake.
     pub(crate) async fn resume(&self, dispatch: &Dispatch, snapshot: &Snapshot) -> Outcome {
@@ -154,14 +158,18 @@ where
     ///
     /// A sandbox whose workspace starts empty ([`WorkspaceOrigin::Empty`]) is seeded first, from
     /// the tarball of the target commit, and the baseline must come from the boot that seeded it
-    /// (issue #7).
+    /// (issue #7). Between the seed and the baseline, the crate prefetch streams the crates of the
+    /// lockfile to the sandbox, up to the time of the wake that `began` (issue #51): its downloads
+    /// go to `report`.
     ///
     /// Returns the outcome of the attempt when the seed or the baseline fails: the attempt fails
     /// without starting, and the retry rule of the state machine decides.
     pub(crate) async fn ensure_baseline(
         &self,
+        report: &mut Report,
         dispatch: &Dispatch,
         snapshot: &Snapshot,
+        began: Timestamp,
     ) -> Result<Option<Outcome>, LoopError> {
         // A `retrieve_context` call reads R2, not the sandbox: it never seeds the workspace.
         let needs = matches!(dispatch.command, Command::CallSandbox { .. })
@@ -187,6 +195,23 @@ where
             Some(Ok(seed)) => Some(seed),
             None => None,
         };
+        if let Some(seed) = &seed {
+            let prefetch = Prefetch {
+                registry: self.ports.registry,
+                sandbox: self.ports.sandbox,
+                clock: self.ports.clock,
+                settings: &self.settings.sandbox.prefetch,
+            };
+            // The wake starts no command past its time: the prefetch stops there too.
+            let deadline = began.saturating_add(DurationMs(self.settings.max_wake_ms));
+            if let Err(error) = prefetch
+                .run(&seed.boot_id, deadline, &mut report.crate_fetches)
+                .await
+            {
+                let message = format!("cannot prefetch the crates of the lockfile: {error}");
+                return Ok(Some(self.failed(dispatch, snapshot, None, message)));
+            }
+        }
         let baseline = match self.ports.sandbox.baseline().await {
             Ok(baseline) => baseline,
             Err(error) => {

@@ -48,8 +48,8 @@ mod switch;
 use krixis_core::units::Timestamp;
 use worker::js_sys::Uint8Array;
 use worker::{
-    Context, Env, MessageBatch, Method, Request, RequestInit, Response, Result, ScheduleContext,
-    ScheduledEvent, event,
+    Context, Env, Headers, MessageBatch, Method, Request, RequestInit, Response, Result,
+    ScheduleContext, ScheduledEvent, event,
 };
 
 /// The binding of the run Durable Object namespace.
@@ -76,6 +76,10 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let body = req.bytes().await?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
+    // The run id is checked by `dev_route`: the object names it in its logs.
+    let headers = Headers::new();
+    headers.set(run::RUN_HEADER, run_id)?;
+    init.with_headers(headers);
     if !body.is_empty() {
         init.with_body(Some(Uint8Array::from(body.as_slice()).into()));
     }

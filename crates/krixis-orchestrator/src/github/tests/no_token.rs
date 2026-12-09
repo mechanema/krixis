@@ -17,8 +17,9 @@ use krixis_agent::ReplayClient;
 use krixis_core::id::EventId;
 use krixis_core::run::{KillSwitch, Phase, RunConfig};
 use krixis_sandbox_agent::protocol::{
-    BaselineResponse, DiffRequest, ExecRequest, JobId, JobStatus, ReadRequest, ReadResponse,
-    SecretScanResponse, SeedResponse, WriteRequest, WriteResponse,
+    self, BaselineResponse, CrateResponse, CratesResponse, DiffRequest, ExecRequest, JobId,
+    JobStatus, ReadRequest, ReadResponse, SecretScanResponse, SeedResponse, WriteRequest,
+    WriteResponse,
 };
 use serde_json::json;
 use similar_asserts::assert_eq;
@@ -28,6 +29,7 @@ use super::{BASE_COMMIT, DOWNLOAD, FakeGitHub, FakeSigner, LINK, Logs, Method, g
 use crate::github::apply::tests::git_patch;
 use crate::github::token::tests::TOKEN;
 use crate::github::{GitHubClient, ManagedGuard, MemoryCap, Repository};
+use crate::lockfile::LockedCrate;
 use crate::orchestrator::{Orchestrator, Ports};
 use crate::ports::{ArchiveStream, FixedSwitch, Sandbox, SandboxError, WorkspaceOrigin};
 use crate::settings::GitHubWriteSettings;
@@ -72,6 +74,23 @@ impl Sandbox for RecordingSandbox {
             "POST /v1/workspace/seed?commit={commit}\n{archive}"
         ));
         Ok(response)
+    }
+
+    async fn crates(&self) -> Result<CratesResponse, SandboxError> {
+        self.record(format!("GET {}", protocol::CRATES));
+        self.inner.crates().await
+    }
+
+    async fn install_crate<A: ArchiveStream + 'static>(
+        &self,
+        krate: &LockedCrate,
+        body: A,
+    ) -> Result<CrateResponse, SandboxError> {
+        self.record(format!(
+            "POST {}",
+            protocol::crate_path(&krate.name, &krate.version, &krate.checksum)
+        ));
+        self.inner.install_crate(krate, body).await
     }
 
     async fn baseline(&self) -> Result<BaselineResponse, SandboxError> {
@@ -192,6 +211,7 @@ fn no_github_credential_reaches_the_sandbox_the_logs_the_artifacts_or_the_state(
             github: &client,
             switch: &FixedSwitch(KillSwitch::Off),
             trail: &harness.trail,
+            registry: &harness.registry,
         },
         &harness.settings,
     );
