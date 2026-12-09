@@ -4,7 +4,7 @@
 //! The run artifacts and the audit trail in a directory, instead of R2.
 
 use std::fs::{self, File};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, Read, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use krixis_core::id::RunId;
@@ -66,8 +66,9 @@ impl DirArtifacts {
 }
 
 impl DirArtifacts {
-    /// Writes `body` under `key`, unless `key` exists.
-    fn write_once(&self, key: &str, body: &[u8]) -> Result<Stored, ArtifactError> {
+    /// Writes the bytes of `body` under `key`, unless `key` exists. It copies them from the reader
+    /// to the temporary file, so a copy of a stored file never holds it whole.
+    fn write_once(&self, key: &str, body: &mut dyn Read) -> Result<Stored, ArtifactError> {
         let path = self.path(key)?;
         let failed = |error: io::Error| ArtifactError(format!("cannot write {key}: {error}"));
         let parent = path
@@ -78,7 +79,7 @@ impl DirArtifacts {
             .prefix(TEMP_PREFIX)
             .tempfile_in(parent)
             .map_err(failed)?;
-        temp.write_all(body).map_err(failed)?;
+        io::copy(body, &mut temp).map_err(failed)?;
         temp.as_file().sync_all().map_err(failed)?;
         // The link fails when the key exists: no check-then-write race, and no overwrite. The
         // temporary file is removed when `temp` drops.
@@ -92,7 +93,7 @@ impl DirArtifacts {
 
 impl ArtifactStore for DirArtifacts {
     async fn put(&self, key: &str, body: Vec<u8>) -> Result<Stored, ArtifactError> {
-        self.write_once(key, &body)
+        self.write_once(key, &mut body.as_slice())
     }
 
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ArtifactError> {
@@ -132,13 +133,27 @@ impl ArtifactStore for DirArtifacts {
             size,
         }))
     }
+
+    /// Copies the file of `from` to `to` through a temporary file, as a write: the file is never
+    /// read whole, and `to` is never overwritten.
+    async fn copy(&self, from: &str, to: &str) -> Result<Option<Stored>, ArtifactError> {
+        if self.path(to)?.exists() {
+            return Ok(Some(Stored::Existing));
+        }
+        let mut file = match File::open(self.path(from)?) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(ArtifactError(format!("cannot read {from}: {error}"))),
+        };
+        self.write_once(to, &mut file).map(Some)
+    }
 }
 
 /// The audit trail under `<root>/audit/`, as in R2: each record is written once.
 impl AuditTrail for DirArtifacts {
     async fn append(&self, key: &str, body: &[u8]) -> Result<(), TrailError> {
         let backend = |error: ArtifactError| TrailError::Backend(error.0);
-        match self.write_once(key, body).map_err(backend)? {
+        match self.write_once(key, &mut &*body).map_err(backend)? {
             Stored::Created => Ok(()),
             Stored::Existing => {
                 let stored = self.get(key).await.map_err(backend)?;
@@ -254,6 +269,40 @@ mod tests {
             names,
             vec!["1.json".to_owned()],
             "no temporary file should be left"
+        );
+    }
+
+    #[test]
+    fn a_copy_writes_its_target_once_and_reports_a_missing_source() {
+        let root = tempfile::tempdir().expect("should create a directory");
+        let store = DirArtifacts::new(root.path());
+        let from = "runs/krixis-a/context/patch-1.diff";
+        let to = "runs/krixis-a/patches/1.diff";
+        block_on(store.put(from, b"diff --git a/x b/x\n".to_vec())).expect("should write");
+
+        let copied = block_on(store.copy(from, to)).expect("should copy");
+        let again =
+            block_on(store.copy("runs/krixis-a/context/patch-2.diff", to)).expect("should answer");
+        let missing = block_on(store.copy(
+            "runs/krixis-a/context/patch-2.diff",
+            "runs/krixis-a/patches/2.diff",
+        ))
+        .expect("should answer");
+
+        assert_eq!(copied, Some(Stored::Created));
+        assert_eq!(
+            block_on(store.get(to)).expect("should read"),
+            Some(b"diff --git a/x b/x\n".to_vec())
+        );
+        assert_eq!(
+            again,
+            Some(Stored::Existing),
+            "the target is never overwritten"
+        );
+        assert_eq!(missing, None, "a missing source copies nothing");
+        assert_eq!(
+            block_on(store.get("runs/krixis-a/patches/2.diff")).expect("should read"),
+            None
         );
     }
 

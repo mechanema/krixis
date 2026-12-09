@@ -23,6 +23,9 @@ krixis-core = { path = "../krixis-core" }
 # The input of the decision gates: the rubric and the answers of a Decision Model, before policy.
 # It builds for Wasm too, so the gates take its types with no conversion.
 krixis-decider = { path = "../krixis-decider" }
+# Reads the rubrics that the build compiled to JSON (src/compiled.rs), and the stored decision
+# record in the tests. JSON only: no YAML parser reaches a Wasm crate (issue #21).
+serde_json = "1.0.157"
 # Derives the error types of the gates, the thresholds, the paths, the patterns and the overrides.
 thiserror = "2.0.21"
 
@@ -31,8 +34,6 @@ thiserror = "2.0.21"
 # pattern matching, the patch parser and the final diff gate.
 # No default features: the tests need neither the fork nor the timeout support.
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-# Reads the gate names of krixis-core as they serialize, and the stored decision record as JSON.
-serde_json = "1.0.157"
 # Assertions that print a readable diff.
 similar-asserts = "2.0.0"
 # Temporary repositories, in which git writes the patches of the final diff gate tests.

@@ -129,11 +129,15 @@ pub trait Sandbox {
     /// The secret scan of the `SecretScan` hard gate, on the lines that `patch` adds. The agent
     /// fixes the scanner, its arguments and its configuration: the request carries the patch only.
     ///
+    /// It takes the patch by value: the patch becomes the body of the request, and the loop keeps
+    /// no second copy of it. The transport copies it once, into the body that the runtime sends
+    /// (issue #21).
+    ///
     /// # Errors
     ///
     /// Returns a [`SandboxError`] when the agent cannot be reached, cannot read the patch, or the
     /// scanner gives no verdict.
-    async fn secret_scan(&self, patch: &[u8]) -> Result<SecretScanResponse, SandboxError>;
+    async fn secret_scan(&self, patch: Vec<u8>) -> Result<SecretScanResponse, SandboxError>;
 }
 
 /// A sandbox call that failed.
@@ -224,6 +228,18 @@ pub trait ArtifactStore {
         offset: u64,
         length: u64,
     ) -> Result<Option<StoredRange>, ArtifactError>;
+
+    /// Copies the body stored under `from` to `to`, unless `to` exists: then it writes nothing.
+    /// `None` when neither key exists.
+    ///
+    /// The store streams the body from one key to the other: the run's Durable Object never holds
+    /// it whole. `Publishing` copies the patch of the run this way, from `context/` to `patches/`
+    /// (issue #21).
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ArtifactError`] when the store fails.
+    async fn copy(&self, from: &str, to: &str) -> Result<Option<Stored>, ArtifactError>;
 }
 
 /// A byte range of a stored body, as [`ArtifactStore::get_range`] read it.

@@ -44,6 +44,9 @@ pub enum GateError {
     /// Two questions of the rubric share an id.
     #[error("two questions of the rubric have the id {0}")]
     DuplicateQuestion(QuestionId),
+    /// No question of the rubric blocks: the gate would pass on answers that block nothing.
+    #[error("no question of the rubric blocks")]
+    NoBlockingQuestion,
     /// A question that the gate's decision table names is missing from the rubric.
     #[error("the rubric has no question {id}")]
     MissingQuestion {

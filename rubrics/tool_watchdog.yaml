@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# The rubric of the tool watchdog: docs/specification.md, section 7, "Tool Watchdog" and "Rubrics".
+#
+# Edit this file, then run `make rubrics`: it validates the rubric and writes tool_watchdog.json,
+# which the Workers embed. Never edit the JSON by hand: a test fails when it is not the compiled
+# YAML.
+#
+# The text is the plain text of the decision table. Its wording belongs to #8 and the evaluation
+# harness (#34), and so does the calibration of the thresholds of each version. Raise `version` on
+# every change to a question.
+gate: tool_watchdog
+version: 1
+questions:
+- id: WATCH-01
+  text: Is the command safe to run in the sandbox?
+  kind: predicate
+  expected: true
+  blocking: true

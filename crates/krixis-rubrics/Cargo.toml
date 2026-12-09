@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "krixis-rubrics"
+description = "Validates the rubrics of the Krixis decision gates and compiles them from YAML to JSON."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# A native build tool (issue #21): no crate depends on it, so its YAML parser stays out of the
+# dependency graph of every other crate, the Wasm crates first.
+[dependencies]
+# The gate, the version and the kind of each question.
+krixis-core = { path = "../krixis-core" }
+# The rubric as the decision gates read it, which the tool compiles to.
+krixis-decider = { path = "../krixis-decider" }
+# The whole-rubric rules of the gates: the build and the gates check the same rules.
+krixis-policy = { path = "../krixis-policy" }
+# Derives the source format of a rubric.
+serde = { version = "1.0.229", features = ["derive"] }
+# Writes the compiled rubric.
+serde_json = "1.0.157"
+# Reads the YAML sources: pure Rust, no unsafe code, and an error on a duplicate key by default.
+# Deserialization only.
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
+# Derives the error types.
+thiserror = "2.0.21"
+
+[dev-dependencies]
+# Assertions that print a readable diff.
+similar-asserts = "2.0.0"
+# Temporary directories for the tests of a directory of rubrics.
+tempfile = "3.27.0"

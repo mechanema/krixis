@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# The rubric of the triage gate: docs/specification.md, section 7, "Triage Gate" and "Rubrics".
+#
+# Edit this file, then run `make rubrics`: it validates the rubric and writes triage.json, which the
+# Workers embed. Never edit the JSON by hand: a test fails when it is not the compiled YAML.
+#
+# The texts are the plain texts of the decision table. Their wording belongs to #8 and the
+# evaluation harness (#34), and so does the calibration of the thresholds of each version. Raise
+# `version` on every change to a question.
+gate: triage
+version: 1
+questions:
+- id: TRIAGE-01
+  text: Is the intent a security change?
+  kind: predicate
+  expected: false
+  blocking: false
+- id: TRIAGE-02
+  text: Is the change small enough for the light track?
+  kind: predicate
+  expected: true
+  blocking: false
+- id: TRIAGE-03
+  text: Is the intent clear enough to plan without asking the requester?
+  kind: predicate
+  expected: true
+  blocking: true

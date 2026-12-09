@@ -419,7 +419,9 @@ where
             return self.failed(dispatch, snapshot, None, "the run has no state".to_owned());
         };
         let Some(rubric) = self.settings.rubrics.of(gate) else {
-            let message = format!("no rubric is configured for the {gate:?} gate (issue #21)");
+            let message = format!(
+                "no rubric is configured for the {gate:?} gate: the settings of the loop hold none"
+            );
             return self.failed(dispatch, snapshot, None, message);
         };
         let Some(seq) = seq else {
@@ -546,27 +548,29 @@ where
             DeciderRequest::PrReview { .. } => {
                 let run = snapshot.run.as_ref().ok_or("the run has no state")?;
                 let key = layout::working_patch(run.run_id(), run.iterations());
-                let patch = self
+                // A ranged read of the limit at most: the store sends no byte past it, and says
+                // the size of the whole patch (issue #21).
+                let limit = self.settings.context_limit.max_bytes();
+                let range = self
                     .ports
                     .artifacts
-                    .get(&key)
+                    .get_range(&key, 0, u64::try_from(limit).unwrap_or(u64::MAX))
                     .await
                     .map_err(|error| error.to_string())?
                     .ok_or_else(|| format!("the patch {key} is not stored"))?;
                 // Never a cut patch: an answer on part of the patch could pass what the gate never
                 // read. A patch above the limit fails the call, and the run escalates once its
                 // retries run out.
-                let limit = self.settings.context_limit.max_bytes();
-                if patch.len() > limit {
+                if range.size > u64::try_from(range.bytes.len()).unwrap_or(u64::MAX) {
                     return Err(format!(
                         "the patch {key} has {} bytes, more than the {limit} bytes that the pull \
                          request review gate reads: the gate never reviews a cut patch",
-                        patch.len()
+                        range.size
                     ));
                 }
                 let mut material = material
                     .with_section("plan", plan_text(snapshot)?)
-                    .with_section("patch", String::from_utf8_lossy(&patch));
+                    .with_section("patch", String::from_utf8_lossy(&range.bytes));
                 if let Some(TurnOutcome::Review(review)) = snapshot
                     .conversation(Agent::Critic)
                     .and_then(Conversation::outcome)
@@ -657,12 +661,21 @@ where
                         response.bytes_written, response.path
                     )
                 }),
-            ToolInput::ShowDiff => sandbox
-                .diff(&DiffRequest {
-                    max_bytes: limits.diff_max_bytes,
-                })
-                .await
-                .map(bytes_text),
+            ToolInput::ShowDiff => {
+                let max_bytes = limits.patch_max_bytes();
+                match sandbox
+                    .diff(&DiffRequest {
+                        max_bytes: Some(max_bytes),
+                    })
+                    .await
+                {
+                    Ok(patch) => match oversized(&patch, max_bytes) {
+                        None => Ok(bytes_text(patch)),
+                        Some(message) => return self.failed(dispatch, snapshot, None, message),
+                    },
+                    Err(error) => Err(error),
+                }
+            }
         };
         let output = match result {
             Ok(text) => ToolOutput::success(text),
@@ -803,7 +816,9 @@ where
                 return self.failed(dispatch, snapshot, None, message);
             }
         };
-        let scan = match self.ports.sandbox.secret_scan(&patch).await {
+        // The patch moves into the request: the loop wrote it under MAX_PATCH_BYTES, and holds it
+        // once (issue #21).
+        let scan = match self.ports.sandbox.secret_scan(patch).await {
             Ok(scan) => scan,
             Err(error) => {
                 let message = format!("the SecretScan hard gate gave no verdict: {error}");
@@ -957,8 +972,11 @@ where
         let (Some(run), Some(context)) = (&snapshot.run, &snapshot.context) else {
             return self.failed(dispatch, snapshot, None, "the run has no state".to_owned());
         };
+        // An explicit limit, never the agent default: the loop holds the patch whole, so it bounds
+        // it (MAX_PATCH_BYTES, issue #21). A larger patch fails the command: it is never cut.
+        let max_bytes = self.settings.sandbox.patch_max_bytes();
         let request = DiffRequest {
-            max_bytes: self.settings.sandbox.diff_max_bytes,
+            max_bytes: Some(max_bytes),
         };
         let patch = match self.ports.sandbox.diff(&request).await {
             Ok(patch) => patch,
@@ -967,13 +985,17 @@ where
                 return self.failed(dispatch, snapshot, None, message);
             }
         };
+        if let Some(message) = oversized(&patch, max_bytes) {
+            return self.failed(dispatch, snapshot, None, message);
+        }
         let hash = PatchHash::from_bytes(Sha256::digest(&patch).into());
+        let verdict = final_diff(&patch, &context.intent);
         let key = layout::working_patch(run.run_id(), iteration);
-        if let Err(error) = self.ports.artifacts.put(&key, patch.clone()).await {
+        // The patch moves into the write: the loop keeps no second copy of it.
+        if let Err(error) = self.ports.artifacts.put(&key, patch).await {
             let message = format!("cannot store the patch {key}: {error}");
             return self.failed(dispatch, snapshot, None, message);
         }
-        let verdict = final_diff(&patch, &context.intent);
         let mut context = context.clone();
         if verdict.outcome == HardGateOutcome::Fail {
             let reason = verdict.reason.as_deref().unwrap_or("no reason given");
@@ -1134,6 +1156,9 @@ where
 
     /// The final patch of the run, as `Publishing` stored it under `patches/`, once the final
     /// diff gate passes it again.
+    ///
+    /// It reads the patch whole: the commit holds every file of it. The loop wrote it under
+    /// MAX_PATCH_BYTES, and the push bounds each file and the number of files (issue #21).
     async fn final_patch(
         &self,
         run_id: &RunId,
@@ -1223,18 +1248,21 @@ where
                 serde_json::to_vec(&artifact).map(|body| (layout::plan(run_id, attempt), body))
             }
             Artifact::Patch { iteration } => {
-                let key = layout::working_patch(run_id, iteration);
-                match self.ports.artifacts.get(&key).await {
-                    Ok(Some(patch)) => Ok((layout::patch(run_id, iteration), patch)),
+                // The store streams the patch from `context/` to `patches/`: the run's Durable
+                // Object never holds it (issue #21).
+                let from = layout::working_patch(run_id, iteration);
+                let to = layout::patch(run_id, iteration);
+                return match self.ports.artifacts.copy(&from, &to).await {
+                    Ok(Some(_)) => write_done(dispatch),
                     Ok(None) => {
-                        let message = format!("the patch {key} is not stored");
-                        return self.failed(dispatch, snapshot, None, message);
+                        let message = format!("the patch {from} is not stored");
+                        self.failed(dispatch, snapshot, None, message)
                     }
                     Err(error) => {
-                        let message = format!("cannot read the patch {key}: {error}");
-                        return self.failed(dispatch, snapshot, None, message);
+                        let message = format!("cannot copy the patch {from} to {to}: {error}");
+                        self.failed(dispatch, snapshot, None, message)
                     }
-                }
+                };
             }
         };
         let (key, body) = match written {
@@ -1242,14 +1270,7 @@ where
             Err(error) => return self.failed(dispatch, snapshot, None, error.to_string()),
         };
         match self.ports.artifacts.put(&key, body).await {
-            Ok(_) => Outcome::Done {
-                event: Event::WriteDone {
-                    command: dispatch.attempt.command,
-                },
-                staged: Staged::default(),
-                error: None,
-                unstored: None,
-            },
+            Ok(_) => write_done(dispatch),
             Err(error) => {
                 let message = format!("cannot store {key}: {error}");
                 self.failed(dispatch, snapshot, None, message)
@@ -1454,6 +1475,31 @@ fn content_text(content: Content) -> String {
 }
 
 /// Bytes as text, with no copy when they are valid UTF-8: invalid UTF-8 is replaced.
+/// The outcome of a `WriteArtifact` that stored its artifact, or found it stored.
+fn write_done(dispatch: &Dispatch) -> Outcome {
+    Outcome::Done {
+        event: Event::WriteDone {
+            command: dispatch.attempt.command,
+        },
+        staged: Staged::default(),
+        error: None,
+        unstored: None,
+    }
+}
+
+/// Why the loop refuses `patch`, when the sandbox sent more than the `max_bytes` that the loop
+/// asked for. The agent is untrusted (issue #9): the loop checks the limit again, and never cuts
+/// the patch.
+fn oversized(patch: &[u8], max_bytes: u64) -> Option<String> {
+    let size = u64::try_from(patch.len()).unwrap_or(u64::MAX);
+    (size > max_bytes).then(|| {
+        format!(
+            "the sandbox sent a patch of {size} bytes, above the {max_bytes} bytes that the loop \
+             asked for: the loop never cuts a patch"
+        )
+    })
+}
+
 fn bytes_text(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())

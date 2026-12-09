@@ -220,8 +220,11 @@ impl<T: Transport> SandboxClient<T> {
 
     /// The binary-safe patch from the baseline to the workspace.
     ///
-    /// The whole patch is held in memory, up to `max_bytes`. Streaming it to R2 instead, as the
-    /// specification asks of the Workers, waits for the artifact work of #21.
+    /// The whole patch is held in memory, up to `max_bytes`: the loop hashes it, parses it for the
+    /// final diff gate and stores it, so it reads it whole. The loop bounds it instead of streaming
+    /// it, below `MAX_PATCH_BYTES` of `krixis-orchestrator`, and the transport refuses an answer
+    /// above [`MAX_REPLY_BYTES`](crate::transport::MAX_REPLY_BYTES) (section 11 of the
+    /// specification, "Rust as Wasm in a Worker", issue #21).
     ///
     /// # Errors
     ///

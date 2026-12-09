@@ -110,7 +110,8 @@ Decided by [ADR-0001], [ADR-0002] and [ADR-0003]. Proposed in [#9], [#17] and [#
 
 ## 4. Architecture
 
-Decided by [ADR-0001], [ADR-0002] and [ADR-0003]. Proposed in [#6], [#8], [#20] and [#21].
+Decided by [ADR-0001], [ADR-0002] and [ADR-0003]. Proposed in [#6], [#8] and [#20]. The limits of Wasm in a Worker are
+decided in [#21].
 
 ```mermaid
 flowchart LR
@@ -227,7 +228,8 @@ Proposed in [#6] and built in [#49]. Credentials decided by [ADR-0002].
 
 ### Storage
 
-Decided by [ADR-0001] and [ADR-0003]. Proposed in [#7], [#8], [#14], [#21] and [#22].
+Decided by [ADR-0001] and [ADR-0003]. Proposed in [#7], [#8], [#14] and [#22]. How a Worker holds an artifact body is
+decided in [#21].
 
 | Store                              | Holds                                                                                                                                                                                                    |
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -239,7 +241,9 @@ Decided by [ADR-0001] and [ADR-0003]. Proposed in [#7], [#8], [#14], [#21] and [
 | Workers KV, bound to both Workers  | The global kill switch, under the key `state` ([#16]).                                                                                                                                                   |
 
 The run index is a derived view. When it disagrees with the run's Durable Object, the Durable Object wins
-([ADR-0001]). Workers stream artifacts from and to R2, and never hold a whole repository or diff in memory ([#21]).
+([ADR-0001]). A Worker never holds a whole repository: the tarball streams from GitHub to the sandbox. It holds a patch
+whole only under a cap, and R2 copies it from one key to another as a stream
+([Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker), [#21]).
 
 ### Run Index
 
@@ -338,6 +342,7 @@ crate of its own ([#33]), and the loop of the run's Durable Object in `krixis-or
 | `krixis-orchestrator`   | Run loop of the run's Durable Object: load, apply, store, run, behind ports ([#60]) | Wasm and native |
 | `krixis-sandbox-client` | Client of the sandbox agent, from the run Durable Object                            | Wasm            |
 | `krixis-sandbox-agent`  | HTTP server inside the Container                                                    | Native          |
+| `krixis-rubrics`        | Build tool: validates `rubrics/*.yaml` and compiles them to JSON ([#21])            | Native          |
 | `krixis-ingress`        | Ingress Worker: signature, kill switch, sender authorization, enqueue ([ADR-0003])  | Wasm            |
 | `krixis-worker`         | Queue consumer and run Durable Object                                               | Wasm            |
 | `krixis`                | Command-line tool and local runner ([#23])                                          | Native          |
@@ -1317,11 +1322,17 @@ Each row is one proposal of [#18]. The rule takes the proposal, and the last col
 
 ### Rubrics
 
-Proposed in [#8], [#18] and [#21].
+Decided in [#21]: the files, the build and the rules that reject a rubric. Proposed in [#8] and [#18]: the questions and
+their calibration.
 
-- Rubrics are YAML files under `rubrics/`, one per decision gate. The build validates them and compiles them to JSON.
-  The Worker never parses YAML.
+- Each decision gate has one rubric, `rubrics/<gate>.yaml`: `triage.yaml`, `plan.yaml`, `tool_watchdog.yaml` and
+  `pr_review.yaml`. Each is at version 1, and holds the questions that [Decision Gates](#decision-gates) names, with a
+  plain text from its table. The wording of the texts belongs to [#8] and the evaluation harness ([#34]), and so does the
+  calibration of each version.
 - Each rubric has a version. The version is part of the decision cache key, with the provider and the model version.
+- The build validates each rubric and compiles it to JSON, `rubrics/<gate>.json`, next to its YAML. The Workers never
+  parse YAML: `krixis_policy::compiled_rubric` embeds the JSON, reads it into `krixis_decider::Rubric` with
+  `serde_json`, and checks it again.
 
 | Rubric field | Meaning                                                                                                 |
 | ------------ | ------------------------------------------------------------------------------------------------------- |
@@ -1339,20 +1350,43 @@ Proposed in [#8], [#18] and [#21].
 | `min_score`    | Score only. The lowest score that meets the question, an integer from 1 to 5.                         |
 | `blocking`     | `true` when the question follows the blocking rows of its gate's decision table, `false` otherwise.   |
 
+**The build.** `krixis-rubrics` is a native crate: a tool and a test. `make rubrics` validates each YAML and writes its
+JSON. A test of the crate, which `make test` and CI run, fails when a JSON is not its compiled YAML, byte for byte.
+
+- No crate depends on `krixis-rubrics`, so its YAML parser never enters the dependency graph of a Wasm crate, and
+  `make wasm-deps` checks it. A build script of a Wasm crate would put the parser in that graph, as a build dependency,
+  and run it on every build of the Workers.
+- The JSON is checked in, so a review sees what the Workers embed, and the build of a Worker needs no step of its own.
+- The parser is [serde-saphyr] 3.0.0: Rust, with an error on a duplicate key by default. It and its parser,
+  `granit-parser` 3.0.1, forbid unsafe code. RustSec lists `serde_yml` and `libyml` as unsound and unmaintained
+  ([RUSTSEC-2025-0068], [RUSTSEC-2025-0067]), and `unsafe-libyaml`, which `serde_yaml` uses, as unmaintained. That
+  advisory names serde-saphyr as an alternative ([RUSTSEC-2024-0449]).
+
 The build rejects a rubric when:
 
-- a predicate has no `expected`, a score has no `min_score`, or a question has the field of the other kind;
-- two questions share an id;
-- no question blocks;
-- a question named in [Decision Gates](#decision-gates) is missing, or its kind, expected answer or blocking value
-  differs from its table there. `SEC-01` is optional, and follows its table when present;
-- it holds `SCOPE-02` ([#9]);
-- `pass_mark` is missing from the plan rubric, or present in another rubric.
+| Rule                                                                                                                                                                                                     | Reason                                                                                                                                                              |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The YAML does not read: a syntax error, a duplicate key, an unknown field, a missing field, a version of 0, a minimum score outside 1 to 5, a malformed id.                                              | A typo fails the build. It never changes a rule without a word.                                                                                                     |
+| A predicate has no `expected`, a score has no `min_score`, or a question has the field of the other kind.                                                                                                | The JSON keeps the field of the kind only: a stray field would be dropped silently.                                                                                 |
+| Two questions share an id.                                                                                                                                                                               | An answer names its question by id: two questions with one id make the answer ambiguous.                                                                            |
+| No question blocks.                                                                                                                                                                                      | The gate would pass on answers that block nothing.                                                                                                                  |
+| A question has no text.                                                                                                                                                                                  | It asks the Decision Model nothing.                                                                                                                                 |
+| A question named in [Decision Gates](#decision-gates) is missing, or its kind, expected answer or blocking value differs from its table there. `SEC-01` is optional, and follows its table when present. | The rules of each gate read these questions: another rubric would change the rule, not only the question. `SEC-01` is a second layer behind the secret scan ([#9]). |
+| It holds `SCOPE-02` ([#9]).                                                                                                                                                                              | The final diff gate computes it from the patch: no model answers it.                                                                                                |
+| `pass_mark` is missing from the plan rubric or outside 1 to 100, or present in another rubric.                                                                                                           | Only the plan gate counts the questions met.                                                                                                                        |
+
+Each rule is a tested error of `krixis-rubrics`. The whole-rubric rules are `krixis_policy::check_rubric`: the build runs
+them before it writes the JSON, the loader runs them again, and each gate runs them on the rubric it gets and fails
+closed on an error. A JSON changed by hand, or a rule of a gate changed since the build, never decides.
+
+**Loading.** No caller loads a compiled rubric yet. The Worker reads the rubrics with the other settings of the loop, in
+`KRIXIS_RUN_SETTINGS`, a variable of 5 KB at most ([Workers: limits]). `krixis_policy::compiled_rubric` is the loader,
+tested on the four rubrics. The follow-up: the host that wires the first Decision Model provider ([#50]) fills the
+rubrics of the settings from it, so that the variable no longer carries them.
 
 Each gate in [Decision Gates](#decision-gates) names the questions its rules need, and which of them block. The full
-question list of each rubric is open. [#8] calibrates each rubric version against a labelled set, and could not confirm
-how many questions a provider takes in one call. [#21] validates and compiles the rubrics at build time, within the
-limits of a Worker.
+question list of each rubric is open ([#8], [#34]). [#8] calibrates each rubric version against a labelled set, and could
+not confirm how many questions a provider takes in one call.
 
 ## 8. Artifact Contracts
 
@@ -1453,7 +1487,8 @@ audit/<run_id>/
 - Each attempt of a decision gate reserves its `seq` before it calls the Decision Model. An attempt that a crash cuts
   leaves no record: its `seq` stays a gap, and the retry takes the next one, so no key is written twice ([#60], [#17]).
 - The patch of each `Coding` iteration is kept under `context/` for the Critic and the pull request review gate.
-  `Publishing` copies the final one to `patches/` ([#60]).
+  `Publishing` copies the final one to `patches/` ([#60]). The store streams the copy from one key to the other: the
+  Durable Object holds none of it ([Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)).
 - `<command>` is the `CommandId` of the command that ran the tool call or the hard gate, in decimal. A retry of the
   command keeps it, so a crash replay writes the same key, finds it written, and writes nothing
   ([Agent Context](#agent-context)). `<gate>` is `format`, `lint` or `tests`.
@@ -1801,7 +1836,8 @@ the same idempotency key ([Run Orchestrator](#run-orchestrator)). Each write mus
 
 ## 10. Operations
 
-Decided by [ADR-0001] and [ADR-0003]. Proposed in [#16], [#17] and [#21].
+Decided by [ADR-0001] and [ADR-0003]. Proposed in [#16] and [#17]. The limits of Wasm in a Worker are decided in
+[#21].
 
 ### Audit Job, Stuck-Run Detector and Kill Switch
 
@@ -1980,20 +2016,80 @@ Decided by [ADR-0001]. The exports and the redaction rule are decided in [#17].
 
 ### Rust as Wasm in a Worker
 
-Proposed in [#21].
+Decided in [#21]. The rules hold for `krixis-worker` and `krixis-ingress`, and for the crates they build on.
 
-- **Memory.** An isolate has 128 MB, and several Durable Objects of the same class can share it ([ADR-0002]). Workers
-  stream artifacts from and to R2. The loop holds one large tool output at a time, and reads a stored one back by range
-  ([Agent Context](#agent-context)).
-- **Bundle size.** Heavy crates, such as a regex engine, a YAML parser or a full HTTP client, grow the Worker and its
-  startup time. CI tracks the Worker bundle size.
-- **Clock.** `std::time::SystemTime::now()` panics on `wasm32-unknown-unknown`: the standard library uses its
-  unsupported time module there ([Rust std `time/mod.rs`], [Rust std `time/unsupported.rs`]). `krixis-core` and
-  `krixis-policy` take time and identifiers as inputs.
-- **Targets.** The workspace builds `wasm32-unknown-unknown` for the Worker crates and native for
-  `krixis-sandbox-agent` and `krixis`. CI checks each target ([#6]), and runs
-  `cargo check --target wasm32-unknown-unknown` on the Worker crates.
-- **Rubrics.** Compiled to JSON at build time. See [Rubrics](#rubrics).
+**Memory.** An isolate has 128 MB, and several Durable Objects of the same class can share it ([ADR-0002],
+[Workers: limits]). The linear memory of a Wasm module grows and never shrinks, so the largest body that a Worker holds
+sets its memory for the life of the isolate. Each artifact body is streamed, or bounded by a cap whose overflow fails the
+run. None is ever cut.
+
+| Body                                                      | Rule                                                                                                                                                                                                      | Reason                                                                                                                                                                                                                                                                                                                                                                                 |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The tarball of the repository, from GitHub to the sandbox | Streamed chunk by chunk, under `archive_max_bytes`, 256 MiB by default ([#7]).                                                                                                                            | A repository can be larger than the isolate, and the control plane never reads it: the agent extracts it.                                                                                                                                                                                                                                                                              |
+| The patch, from the sandbox (`Sandbox::diff`)             | Bounded by `MAX_PATCH_BYTES`, 16 MiB. The loop always asks for an explicit limit, `diff_max_bytes` or the cap, and checks the length it gets again. The settings refuse a `diff_max_bytes` above the cap. | The loop needs the patch whole: it hashes it, parses it for the final diff gate and builds the commit from it. 16 MiB is the default limit of the sandbox agent, and a few copies of it, about 48 MiB, fit in an isolate.                                                                                                                                                              |
+| Every answer of the sandbox agent                         | Read chunk by chunk, `MAX_REPLY_BYTES` at most, 24 MiB, and exactly its `Content-Length`.                                                                                                                 | The agent is untrusted ([#9]). The cap holds the largest patch, which the agent sends as raw bytes, and the JSON of the largest read or job output in base64. Text that JSON escapes grows up to six times: such an answer can pass the cap, and fails its call. The `ByteStream` of `workers-rs` v0.9.0 ends an aborted body as if it were whole: the length check makes it an error. |
+| The patch, to R2 under `context/`                         | Moved into the write, with no copy.                                                                                                                                                                       | The loop read it once from the sandbox, under the cap.                                                                                                                                                                                                                                                                                                                                 |
+| The patch, to the secret scan                             | Read once from R2, and moved into the request.                                                                                                                                                            | The scan reads the stored bytes, which the cap bounded at write.                                                                                                                                                                                                                                                                                                                       |
+| The patch, from `context/` to `patches/` (`Publishing`)   | Streamed by the store from one key to the other (`ArtifactStore::copy`), through a `FixedLengthStream` of the size of the source.                                                                         | The Durable Object needs none of its bytes. R2 takes a stream of a known length only ([R2: Workers API]), and the fixed length fails a short body.                                                                                                                                                                                                                                     |
+| The patch, to the pull request review gate                | A ranged read of `context_limit` bytes at most. A larger patch fails the call.                                                                                                                            | The gate never reviews a cut patch, and the store sends no byte past the limit.                                                                                                                                                                                                                                                                                                        |
+| The patch, to the GitHub commit                           | Read whole from `patches/`, under the cap. The push reads and writes one file at a time: 8 MiB per file and 1,000 files at most ([Git Flow](#git-flow)).                                                  | The commit holds every file of the patch. At its peak the push holds the patch, one old file, one new file and their base64 JSON: about 64 MiB, the largest of a run.                                                                                                                                                                                                                  |
+| Tool outputs and hard gate logs                           | As [#22] decided: one large output at a time, a preview, and the rest read back by range ([Agent Context](#agent-context)).                                                                               | The limits of the agent bound them, and the loop never reads a stored one whole again.                                                                                                                                                                                                                                                                                                 |
+
+A cap that overflows fails its command, with the reason in the run context. The state machine retries the command, then
+escalates the run once its retries run out ([Run Lifecycle](#6-run-lifecycle)). An overflow costs no model call.
+
+**Bundle size.** A Worker may be 64 MiB uncompressed on both plans, and must start within 1 second. Cloudflare removed
+the compressed limit on 2026-09-04: the gzip size is no longer a limit ([Workers: Worker size],
+[Workers: size changelog]). A larger Wasm module takes longer to compile and to start, so each Worker has a budget far
+below the limit, on the Wasm module that `worker-build` writes:
+
+| Worker           | Wasm budget             | Measured on 2026-12-09 | Gzip, for reference |
+| ---------------- | ----------------------- | ---------------------- | ------------------- |
+| `krixis-worker`  | 3 MiB (3,145,728 bytes) | 1,727,982 bytes        | 615,802 bytes       |
+| `krixis-ingress` | 1 MiB (1,048,576 bytes) | 366,338 bytes          | 147,548 bytes       |
+
+- The budget catches a regression early: a regex engine or a YAML parser adds hundreds of KiB. It leaves room for the
+  planned work, such as the provider adapters of [#50]: 1.8 times the current size for `krixis-worker`.
+- The ingress budget is lower: the ingress answers every webhook delivery, and its role is fixed ([ADR-0003]).
+- `make wasm-size` builds each Worker with the `build.command` of its `wrangler.jsonc` (`worker-build` 0.9.0,
+  `--release`). It measures `build/index_bg.wasm` and `build/index.js`, raw and gzip, and fails above the budget. The job
+  `Worker Bundle Size` of the Rust CI workflow runs it and writes the table to its job summary. It runs no wrangler
+  command and calls no Cloudflare API.
+- A change to a budget changes this table, with its reason, and `hack/wasm-size.sh`.
+- `worker-build` 0.9.0 downloads wasm-bindgen 0.2.130 and binaryen 133 from GitHub releases, and esbuild 0.28.2 from npm,
+  and checks no checksum. Its pinned versions bound what it fetches.
+
+**Dependencies.** No Wasm crate depends on a regex engine, a YAML parser or a full HTTP client:
+
+- The globs of `krixis-policy` match with no regex, in bounded time ([Forbidden Paths](#forbidden-paths)), and the
+  secret scan runs gitleaks in the sandbox ([#9]).
+- The rubrics are JSON at run time ([Rubrics](#rubrics)).
+- The Workers call out with the `fetch` of the runtime, never with hyper, reqwest or ureq.
+
+`make wasm-deps` reads the normal and build dependencies of each Wasm crate with
+`cargo tree --target wasm32-unknown-unknown`, and fails on any of them, or on `krixis-rubrics`. CI runs it after the Wasm
+check. The heavier crates of the tree stay, each with its reason:
+
+| Crate                                            | Pulled by                                         | Reason                                                                                                                                                                                                                |
+| ------------------------------------------------ | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`, `idna` and the `icu` crates               | `worker`                                          | `workers-rs` v0.9.0 depends on `url` whatever its features.                                                                                                                                                           |
+| `tokio`, without its default features            | `worker`                                          | A dependency of `workers-rs` v0.9.0 whatever its features. No runtime is built.                                                                                                                                       |
+| `http`, `http-body`, `matchit` and `chrono`      | `worker`                                          | Dependencies of `workers-rs` v0.9.0 whatever its features: its HTTP types, its router and its dates. RustSec lists `chrono` as unmaintained ([RUSTSEC-2026-0543]), with no fix: it stays until `workers-rs` drops it. |
+| `miniz_oxide`                                    | `krixis-orchestrator`                             | Inflates the data of a `GIT binary patch`, to apply the final patch in the control plane ([#7]). Pure Rust.                                                                                                           |
+| `krixis-sandbox-agent`, without default features | `krixis-orchestrator` and `krixis-sandbox-client` | The wire protocol only. Its `server` feature, which pulls axum and the runtime of tokio, stays off.                                                                                                                   |
+
+**Clock.** `std::time::SystemTime::now()` panics on `wasm32-unknown-unknown`: the standard library uses its unsupported
+time module there ([Rust std `time/mod.rs`], [Rust std `time/unsupported.rs`]). `krixis-core` and `krixis-policy` take
+time and identifiers as inputs, so that a replay of the same events gives the same result, and the native tests check
+the code that runs in the Worker. The `clippy.toml` of each crate denies `SystemTime::now`, `SystemTime::elapsed`,
+`Instant::now` and `Instant::elapsed` through `disallowed-methods`, and `make lint` fails on a use. Neither crate
+depends on a random or a UUID crate: the Durable Object passes the identifiers in.
+
+**Targets.** The workspace builds `wasm32-unknown-unknown` for the Worker crates and native for `krixis-sandbox-agent`,
+`krixis-rubrics` and `krixis`. CI checks each target ([#6]): it runs `cargo check --target wasm32-unknown-unknown` on
+the Wasm crates, then `make wasm-deps`, and builds the Workers in `make wasm-size`.
+
+**Rubrics.** Compiled to JSON by a native tool, and checked by a test. See [Rubrics](#rubrics).
 
 ### Durable Object Limits
 
@@ -2099,7 +2195,8 @@ whatever its size. The Coder gets its first errors.
 
 **Memory.** An isolate has 128 MB, and several Durable Objects can share it ([ADR-0002]). The loop holds one large output
 at a time: it builds the preview from a borrow, then moves the text into the body of the write. The streams of a job move
-into its text with no copy, and `retrieve_context` reads one range.
+into its text with no copy, and `retrieve_context` reads one range. The patch of an iteration is bounded, not streamed
+([Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)).
 
 **Logs.** No log line holds a stored byte. A log line names the key, the size and the error of the store
 ([Observability](#observability)).
@@ -2212,10 +2309,10 @@ Every issue below is open. Its proposal is described in the sections above, and 
 | [#15] | Settled in [Pull Requests from a Fork](#pull-requests-from-a-fork): two tokens, one per write; a token per write that is never stored; a fork that the operator creates and the client checks. Still open: whether a token of the managed repository can open a pull request from a private fork, untested without a call to GitHub; a second App for the forks, so that no installation on a managed repository grants `contents: write`; a base branch whose name holds `/`, which the client refuses. The replies that the tests fake, to confirm on the first call to GitHub: `repository_selection` and the permissions of a token reply, `current_user_can_bypass` for an App token, rulesets of an organization read through the repository.                                                                                                                                                                                                                                 | [Pull Requests from a Fork](#pull-requests-from-a-fork)           |
 | [#16] | Settled in [Kill Switch](#kill-switch) and [Operations](#audit-job-stuck-run-detector-and-kill-switch): the switch is the key `state` of one Workers KV namespace that both Workers bind, and fails closed; a suspended run checks it again every 60 seconds by default; the cron jobs run in `krixis-worker`, with its credentials only; the audit reads `GET /app/installations` and the issue comments of each managed repository, not the Events API; a run is stuck when its earliest timer is over 30 minutes late; the alerts are JSON log lines that one query on `alert` routes; the detector reads the D1 run index ([#74]). Still open: the listing of the App's comments, with a read-only token and a read route on the ledger; the audit of pushes and pull requests; Cloudflare documents no read-only KV binding, so the ingress could write the switch. Whether removing `krixis/run` cancels the run: see [Removing the Label](#removing-the-label) ([ADR-0003]). | [Operations](#10-operations)                                      |
 | [#17] | Settled in [Audit Trail and Retention](#audit-trail-and-retention) and [Observability](#observability): both a hash chain per run, anchored in the run's Durable Object, and a bucket lock on `audit/`; one retention per data kind, in `krixis_core::retention`; no log line, span or error holds a prompt, a model response, a diff or file contents, and traces are off. Still open: the retention of the D1 run index and of the storage of a run's Durable Object; a verifier that runs on its own, such as a step of the audit job; the push and pull request audit against the ledger ([#16]).                                                                                                                                                                                                                                                                                                                                                                               | [Audit Trail](#audit-trail-and-retention)                         |
-| [#18] | The calibrated thresholds of each provider, model and rubric version ([#50]). The full question list of each rubric, and how many questions one call may carry ([#50], [#21]). The maintainer's review of the departures listed in [Resolution of #18](#resolution-of-18).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | [Decision Gates](#decision-gates)                                 |
+| [#18] | The calibrated thresholds of each provider, model and rubric version ([#50]). The full question list of each rubric, and how many questions one call may carry ([#8], [#34], [#50]). The maintainer's review of the departures listed in [Resolution of #18](#resolution-of-18).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | [Decision Gates](#decision-gates)                                 |
 | [#19] | The maintainer's answer on [Removing the Label](#removing-the-label). The default budget and maximum duration. The number of command retries and their delays. How a resume comment or a label removal finds its run: the `run_id` digests the label's delivery id, and each of these events has its own.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | [Run Lifecycle](#6-run-lifecycle)                                 |
 | [#20] | The digest and its inputs for each trigger kind. Retry, backoff and dead-letter settings. Where an issue-triggered intent gets its `allowed_paths`, `forbidden_paths` and budget.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | [`run_id`](#run_id)                                               |
-| [#21] | The bundle size budget, and the crates to avoid.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)             |
+| [#21] | Settled in [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker) and [Rubrics](#rubrics): each artifact body streamed or bounded, with a patch cap of 16 MiB and an answer cap of 24 MiB; a Wasm budget of 3 MiB for `krixis-worker` and 1 MiB for the ingress, checked in CI; no regex engine, YAML parser or full HTTP client in a Wasm crate; the clock rule enforced by Clippy; the rubrics compiled to JSON by `krixis-rubrics`. Still open: filling the rubrics of the settings from the compiled JSON, with the first provider ([#50]); the peak of the push, about 64 MiB, when two runs of one isolate publish at once: a lower cap per file, or blobs streamed to GitHub; the checksums of the tools that `worker-build` downloads; the warning of wasm-bindgen 0.2.130 that `strip = true` in the release profile drops the `target_features` section.                                                                                                                   | [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)             |
 | [#22] | Settled in [Agent Context](#agent-context): a threshold of 16 KiB, a preview of 4 KiB, its first and its last bytes; an id derived from the command, read back by range, from the run of the call only; the first 10 errors of a failed hard gate, with the whole log in R2; a failed store leaves the preview and the alert `krixis.context.unstored`. Still open: a summary of the old turns of a conversation, which keeps every turn with each output whole or as its preview; the first 64 KiB of each stream of a hard gate, which the sandbox agent keeps by default, so the stored log can miss its end.                                                                                                                                                                                                                                                                                                                                                                    | [Agent Context](#agent-context)                                   |
 | [#23] | Settled: `krixis-decider` builds natively as it is, and `krixis-sandbox-client` too, with its `container` module and the `worker` crate behind a default feature that the local runner turns off. Open: a Docker container of the sandbox image, whose agent the runner reaches while the container has no network; the hard gates in a local run, which need the toolchain of the repository and gitleaks owned by root; scripted answers of the mock decider; the `limits` of `intent.json`, which the intent of the loop does not hold, so a local run reads them from its configuration.                                                                                                                                                                                                                                                                                                                                                                                        | [Local Mode](#local-mode)                                         |
 | [#24] | The phases and the MVP, written in parallel in `docs/roadmap.md`. Where a managed repository declares its hard gate commands. Where the evaluation harness reads which pull requests a human merged: the run index does not hold it ([Run Index](#run-index)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | [Roadmap and Evaluation](#12-roadmap-and-evaluation)              |
@@ -2231,11 +2328,14 @@ Every issue below is open. Its proposal is described in the sections above, and 
   - [Cron Triggers], [Workers Logs], [Workers: performance], [Rules of Durable Objects]
   - [D1: migrations], [D1: type conversion]
   - [Workers KV: how KV works], [Workers KV: read], [Wrangler: KV commands], [Wrangler: automatic provisioning]
-  - [R2 bucket locks], [Container snapshots]
+  - [R2 bucket locks], [R2: Workers API], [Container snapshots]
+  - [Workers: Worker size], [Workers: size changelog]
   - [Workers OpenTelemetry export], [Workers traces], [Observability datasets], [AI Gateway logging]
 - `workers-rs` v0.9.0: [release](https://github.com/cloudflare/workers-rs/releases/tag/v0.9.0),
   [workers-rs `worker-macros`], [workers-rs `queue.rs`], [workers-rs `container.rs`], [workers-rs `secret_store.rs`]
 - Signing: [W3C: Web Cryptography API], [RUSTSEC-2023-0071], [create-pull-request: push to a fork]
+- Rubrics and dependencies: [serde-saphyr], [RUSTSEC-2024-0449], [RUSTSEC-2025-0067], [RUSTSEC-2025-0068],
+  [RUSTSEC-2026-0543]
 - GitHub:
   - [GitHub: installation tokens], [GitHub: create a pull request], [GitHub: App JWT], [GitHub: private keys]
   - [GitHub: create a fork], [GitHub: rules], [GitHub: permissions for GitHub Apps], [GitHub: API versions],
@@ -2278,6 +2378,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [#24]: https://github.com/mechanema/krixis/issues/24
 [#25]: https://github.com/mechanema/krixis/issues/25
 [#33]: https://github.com/mechanema/krixis/issues/33
+[#34]: https://github.com/mechanema/krixis/issues/34
 [#40]: https://github.com/mechanema/krixis/issues/40
 [#47]: https://github.com/mechanema/krixis/pull/47
 [#49]: https://github.com/mechanema/krixis/pull/49
@@ -2327,9 +2428,17 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [how-to: GitHub App]: how-to/set-up-github-app-and-fork.md
 [create-pull-request: push to a fork]: https://github.com/peter-evans/create-pull-request/blob/b7e12f4cd17744801df77793f3a957539f56fe2c/docs/concepts-guidelines.md#pushing-to-a-fork-with-fine-grained-permissions
 [RUSTSEC-2023-0071]: https://rustsec.org/advisories/RUSTSEC-2023-0071.html
+[RUSTSEC-2024-0449]: https://rustsec.org/advisories/RUSTSEC-2024-0449.html
+[RUSTSEC-2025-0067]: https://rustsec.org/advisories/RUSTSEC-2025-0067.html
+[RUSTSEC-2025-0068]: https://rustsec.org/advisories/RUSTSEC-2025-0068.html
+[RUSTSEC-2026-0543]: https://rustsec.org/advisories/RUSTSEC-2026-0543.html
+[serde-saphyr]: https://crates.io/crates/serde-saphyr/3.0.0
 [W3C: Web Cryptography API]: https://www.w3.org/TR/WebCryptoAPI/#rsassa-pkcs1-operations-import-key
 [Workers: Web Crypto]: https://developers.cloudflare.com/workers/runtime-apis/web-crypto/
 [Workers: limits]: https://developers.cloudflare.com/workers/platform/limits/#environment-variables
+[Workers: Worker size]: https://developers.cloudflare.com/workers/platform/limits/#worker-size
+[Workers: size changelog]: https://developers.cloudflare.com/changelog/post/2026-09-04-increased-worker-size-limit/
+[R2: Workers API]: https://developers.cloudflare.com/r2/api/workers/workers-api-reference/
 [Wrangler: secrets configuration]: https://developers.cloudflare.com/workers/wrangler/configuration/#secrets-configuration-property
 [Secrets Store: manage secrets]: https://developers.cloudflare.com/secrets-store/manage-secrets/
 [workers-rs `secret_store.rs`]: https://github.com/cloudflare/workers-rs/blob/v0.9.0/worker/src/secret_store.rs

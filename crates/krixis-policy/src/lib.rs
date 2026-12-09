@@ -312,6 +312,7 @@ extern crate alloc;
 
 mod ballot;
 mod command;
+mod compiled;
 mod error;
 mod final_diff;
 mod forbidden;
@@ -329,6 +330,7 @@ mod triage;
 
 pub use ballot::{Decision, Vote, VoteSource};
 pub use command::{COMMAND_ALLOWLIST, CommandDenial, CommandRule, CommandVerdict, check_command};
+pub use compiled::{CompiledRubricError, compiled_json, compiled_rubric};
 pub use error::GateError;
 pub use final_diff::{ALLOWED_CASE, FinalDiffFailure, FinalDiffVerdict, check_final_diff};
 pub use forbidden::{
@@ -343,7 +345,7 @@ pub use patch::{
 pub use path::{PathError, RepoPath};
 pub use plan::plan;
 pub use pr_review::pr_review;
-pub use rubric::rubric_id;
+pub use rubric::{check_rubric, rubric_id};
 pub use thresholds::{Calibration, Calibrations, ThresholdError, Thresholds};
 pub use tool_watchdog::tool_watchdog;
 pub use triage::triage;

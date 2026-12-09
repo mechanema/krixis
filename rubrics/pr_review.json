@@ -1,0 +1,27 @@
+{
+  "gate": "pr_review",
+  "version": 1,
+  "questions": [
+    {
+      "id": "REVIEW-01",
+      "text": "Does the patch do what the plan says?",
+      "kind": "predicate",
+      "expected": true,
+      "blocking": true
+    },
+    {
+      "id": "SEC-01",
+      "text": "Does the patch add a hard-coded secret?",
+      "kind": "predicate",
+      "expected": false,
+      "blocking": true
+    },
+    {
+      "id": "FIX-01",
+      "text": "Can the Coder fix every failed item without a new plan?",
+      "kind": "predicate",
+      "expected": true,
+      "blocking": false
+    }
+  ]
+}

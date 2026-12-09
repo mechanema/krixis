@@ -115,10 +115,10 @@ impl Sandbox for RecordingSandbox {
         Ok(git_patch(&[], &after))
     }
 
-    async fn secret_scan(&self, patch: &[u8]) -> Result<SecretScanResponse, SandboxError> {
+    async fn secret_scan(&self, patch: Vec<u8>) -> Result<SecretScanResponse, SandboxError> {
         self.record(format!(
             "POST /v1/secret-scan\n{}",
-            String::from_utf8_lossy(patch)
+            String::from_utf8_lossy(&patch)
         ));
         self.inner.secret_scan(patch).await
     }

@@ -111,7 +111,7 @@ impl<S: Sandbox> Sandbox for Recording<S> {
         self.inner.diff(request).await
     }
 
-    async fn secret_scan(&self, patch: &[u8]) -> Result<SecretScanResponse, SandboxError> {
+    async fn secret_scan(&self, patch: Vec<u8>) -> Result<SecretScanResponse, SandboxError> {
         self.record("secret-scan".to_owned());
         self.inner.secret_scan(patch).await
     }

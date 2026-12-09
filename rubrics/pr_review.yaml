@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# The rubric of the pull request review gate: docs/specification.md, section 7, "Pull Request
+# Review Gate" and "Rubrics".
+#
+# Edit this file, then run `make rubrics`: it validates the rubric and writes pr_review.json, which
+# the Workers embed. Never edit the JSON by hand: a test fails when it is not the compiled YAML.
+#
+# The texts are the plain texts of the decision table. Their wording and the full question list
+# belong to #8 and the evaluation harness (#34), and so does the calibration of the thresholds of
+# each version. Raise `version` on every change to a question.
+gate: pr_review
+version: 1
+questions:
+- id: REVIEW-01
+  text: Does the patch do what the plan says?
+  kind: predicate
+  expected: true
+  blocking: true
+# A second layer only: the secret scan, a hard gate, passed before this gate runs (#9).
+- id: SEC-01
+  text: Does the patch add a hard-coded secret?
+  kind: predicate
+  expected: false
+  blocking: true
+- id: FIX-01
+  text: Can the Coder fix every failed item without a new plan?
+  kind: predicate
+  expected: true
+  blocking: false
