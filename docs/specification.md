@@ -313,8 +313,8 @@ harness reads the merges is open ([#24]).
 
 ### Decision Providers
 
-Proposed in [#8]. [#47] built the trait, the mock decider, the fallback decider and the cache key. [#50] tracks the
-provider adapters and their calibration.
+Proposed in [#8]. [#47] built the trait, the mock decider, the fallback decider and the cache key. [#86] made the
+fallback decider the decider of the run's Durable Object. [#50] tracks the provider adapters and their calibration.
 
 - `krixis-decider` defines a `Decider` trait. It takes a rubric and a context, and returns a decision record.
 - A mock decider serves tests and the local mode ([#23]).
@@ -330,6 +330,47 @@ provider adapters and their calibration.
 - Thresholds are set per provider, model and rubric version, and calibrated against a labelled set. Calibration scores,
   such as the Brier score, are stored in D1.
 - The decision cache key hashes canonical JSON, and includes the provider, the model version and the rubric version.
+
+**The fallback decider in the Worker.** Built in [#86]. The facts below were checked on 2026-12-10.
+
+- The run's Durable Object builds the fallback decider over the model client of the agents: the same AI Gateway, gateway
+  token and timeout ([Agents and LLM Access](#agents-and-llm-access), [#33]). Its transport,
+  `krixis_orchestrator::decider::MessagesTransport`, sends one Anthropic Messages request per decision. It adds no
+  HTTP client.
+- The request carries the JSON Schema of the rubric in `output_config.format`, as
+  `{"type": "json_schema", "schema": ...}`: structured outputs. The model returns one JSON object that follows the
+  schema, in the text block of its reply. The schema fits the limits of structured outputs: string `enum` values,
+  `required` and `additionalProperties: false` on every object, no numeric constraint such as `minimum`, and no
+  optional property ([Anthropic: structured outputs]).
+- A forced tool with an input schema is the other way to get a fixed JSON shape. Claude Fable 5.2 and 5.1, Claude
+  Mythos 5.2 and 5.1, Claude Opus 5.5 and Claude Sonnet 5.5 answer `tool_choice` `any` or `tool` with HTTP 400. The
+  same page points to structured outputs for a reply in a fixed JSON shape ([Anthropic: define tools]). So the request
+  sends no `tools` and no `tool_choice`.
+- The request sends no `thinking`, no sampling parameter and no `fallbacks`. With server-side fallbacks, another model
+  could answer, while the decision record, the cache key and the calibrations name the model of the settings.
+- AI Gateway reaches Anthropic on its provider-native endpoint, which takes the native API format of the provider
+  ([AI Gateway: provider native], [AI Gateway: Anthropic]). No Cloudflare page names `output_config`, or says that the
+  gateway forwards the body unchanged. The first decision of a deployed run checks it ([#87]).
+- The transport reads `stop_reason`, never the text:
+  - `end_turn`: the text blocks of the reply, without its `thinking` blocks. Claude Opus 5.5 always thinks
+    ([Anthropic: models overview]).
+  - `refusal`: every answer is unreadable ([Answers](#answers)).
+  - `max_tokens` or `model_context_window_exceeded`: the call fails. A cut reply may not follow the schema
+    ([Anthropic: structured outputs]).
+  - An error of the gateway, error 2044 included, fails the call with the message of the gateway client. That message
+    holds no credential and no byte of the reply.
+  - A failed call gives the run `CommandFailed`, and the command retries apply ([Answers](#answers)).
+- The model is a setting, not a constant: `decider` in `KRIXIS_RUN_SETTINGS`, with `model`, `max_tokens` and `effort`.
+  A new model needs no new build, and starts again from the uncalibrated thresholds. The thinking tokens count in
+  `max_tokens`, so the limit leaves room for them. Set `effort`: the default differs between models, `medium` for
+  Claude Opus 5.5 ([Anthropic: models overview]). `decider_estimate` covers the cost of one call.
+- Settings with no `decider`, or a gateway that is not configured, fail each decision call with the reason.
+- Each decision record names the provider `anthropic`, the model id as both the model and the model version, and the
+  version of the rubric. "Every Claude model ID is a pinned snapshot, including the dateless IDs used from the 4.6
+  generation on" ([Anthropic: models overview]).
+- Structured outputs do not guarantee the case of an `enum` value, typically for the first letter of a word after a
+  space ([Anthropic: structured outputs]). The values of the schema are `yes`, `no` and `1` to `5`, with no space. An
+  answer in another case is of the wrong kind: it is unreadable, and fails closed.
 
 ### Workspace
 
@@ -1465,10 +1506,11 @@ Each rule is a tested error of `krixis-rubrics`. The whole-rubric rules are `kri
 them before it writes the JSON, the loader runs them again, and each gate runs them on the rubric it gets and fails
 closed on an error. A JSON changed by hand, or a rule of a gate changed since the build, never decides.
 
-**Loading.** No caller loads a compiled rubric yet. The Worker reads the rubrics with the other settings of the loop, in
-`KRIXIS_RUN_SETTINGS`, a variable of 5 KB at most ([Workers: limits]). `krixis_policy::compiled_rubric` is the loader,
-tested on the four rubrics. The follow-up: the host that wires the first Decision Model provider ([#50]) fills the
-rubrics of the settings from it, so that the variable no longer carries them.
+**Loading.** The Worker loads the four compiled rubrics with `krixis_policy::compiled_rubric`, through
+`Rubrics::compiled` of `krixis-orchestrator` ([#86]). The settings of the loop, in `KRIXIS_RUN_SETTINGS`, no longer
+carry them: that variable holds 5 KB at most ([Workers: limits]). The Worker refuses settings that set `rubrics`, rather
+than overwrite them, so a rubric written by hand never looks applied. A rubric that does not load fails the event. The
+local runner ([#23]) still reads its rubrics from its configuration.
 
 Each gate in [Decision Gates](#decision-gates) names the questions its rules need, and which of them block. The full
 question list of each rubric is open ([#8], [#34]). [#8] calibrates each rubric version against a labelled set, and could
@@ -2132,13 +2174,15 @@ the compressed limit on 2026-09-04: the gzip size is no longer a limit ([Workers
 [Workers: size changelog]). A larger Wasm module takes longer to compile and to start, so each Worker has a budget far
 below the limit, on the Wasm module that `worker-build` writes:
 
-| Worker           | Wasm budget             | Measured on 2026-12-09 | Gzip, for reference |
+| Worker           | Wasm budget             | Measured on 2026-12-10 | Gzip, for reference |
 | ---------------- | ----------------------- | ---------------------- | ------------------- |
-| `krixis-worker`  | 3 MiB (3,145,728 bytes) | 1,794,178 bytes        | 642,938 bytes       |
-| `krixis-ingress` | 1 MiB (1,048,576 bytes) | 366,338 bytes          | 147,548 bytes       |
+| `krixis-worker`  | 3 MiB (3,145,728 bytes) | 1,958,893 bytes        | 701,485 bytes       |
+| `krixis-ingress` | 1 MiB (1,048,576 bytes) | 366,338 bytes          | 147,556 bytes       |
 
 - The budget catches a regression early: a regex engine or a YAML parser adds hundreds of KiB. It leaves room for the
-  planned work, such as the provider adapters of [#50]: 1.8 times the current size for `krixis-worker`.
+  planned work, such as the provider adapters of [#50]: 1.6 times the current size for `krixis-worker`.
+- [#86] added 159,295 bytes to `krixis-worker`, 56,346 bytes gzipped, against 1,799,598 bytes at release 0.5.0: the
+  fallback decider, its transport and the loader of the compiled rubrics, which no code of the Worker called before.
 - The ingress budget is lower: the ingress answers every webhook delivery, and its role is fixed ([ADR-0003]).
 - `make wasm-size` builds each Worker with the `build.command` of its `wrangler.jsonc` (`worker-build` 0.9.0,
   `--release`). It measures `build/index_bg.wasm` and `build/index.js`, raw and gzip, and fails above the budget. The job
@@ -2741,11 +2785,11 @@ Every issue below is open. Its proposal is described in the sections above, and 
 | [#18] | The calibrated thresholds of each provider, model and rubric version ([#50]). The full question list of each rubric, and how many questions one call may carry ([#8], [#34], [#50]). The maintainer's review of the departures listed in [Resolution of #18](#resolution-of-18).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | [Decision Gates](#decision-gates)                                 |
 | [#19] | The maintainer's answer on [Removing the Label](#removing-the-label). The default budget and maximum duration. The number of command retries and their delays. How a resume comment or a label removal finds its run: the `run_id` digests the label's delivery id, and each of these events has its own.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | [Run Lifecycle](#6-run-lifecycle)                                 |
 | [#20] | The digest and its inputs for each trigger kind. Retry, backoff and dead-letter settings. Where an issue-triggered intent gets its `allowed_paths`, `forbidden_paths` and budget.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | [`run_id`](#run_id)                                               |
-| [#21] | Settled in [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker) and [Rubrics](#rubrics): each artifact body streamed or bounded, with a patch cap of 16 MiB and an answer cap of 24 MiB; a Wasm budget of 3 MiB for `krixis-worker` and 1 MiB for the ingress, checked in CI; no regex engine, YAML parser or full HTTP client in a Wasm crate; the clock rule enforced by Clippy; the rubrics compiled to JSON by `krixis-rubrics`. Still open: filling the rubrics of the settings from the compiled JSON, with the first provider ([#50]); the peak of the push, about 64 MiB, when two runs of one isolate publish at once: a lower cap per file, or blobs streamed to GitHub; the checksums of the tools that `worker-build` downloads; the warning of wasm-bindgen 0.2.130 that `strip = true` in the release profile drops the `target_features` section.                                                                                                                   | [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)             |
+| [#21] | Settled in [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker) and [Rubrics](#rubrics): each artifact body streamed or bounded, with a patch cap of 16 MiB and an answer cap of 24 MiB; a Wasm budget of 3 MiB for `krixis-worker` and 1 MiB for the ingress, checked in CI; no regex engine, YAML parser or full HTTP client in a Wasm crate; the clock rule enforced by Clippy; the rubrics compiled to JSON by `krixis-rubrics`, and loaded by the Worker ([#86]). Still open: the peak of the push, about 64 MiB, when two runs of one isolate publish at once: a lower cap per file, or blobs streamed to GitHub; the checksums of the tools that `worker-build` downloads; the warning of wasm-bindgen 0.2.130 that `strip = true` in the release profile drops the `target_features` section.                                                                                                                                                                              | [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)             |
 | [#22] | Settled in [Agent Context](#agent-context): a threshold of 16 KiB, a preview of 4 KiB, its first and its last bytes; an id derived from the command, read back by range, from the run of the call only; the first 10 errors of a failed hard gate, with the whole log in R2; a failed store leaves the preview and the alert `krixis.context.unstored`. Still open: a summary of the old turns of a conversation, which keeps every turn with each output whole or as its preview; the first 64 KiB of each stream of a hard gate, which the sandbox agent keeps by default, so the stored log can miss its end.                                                                                                                                                                                                                                                                                                                                                                    | [Agent Context](#agent-context)                                   |
 | [#23] | Settled: `krixis-decider` builds natively as it is, and `krixis-sandbox-client` too, with its `container` module and the `worker` crate behind a default feature that the local runner turns off. Open: a Docker container of the sandbox image, whose agent the runner reaches while the container has no network; the hard gates in a local run, which need the toolchain of the repository and gitleaks owned by root; scripted answers of the mock decider; the `limits` of `intent.json`, which the intent of the loop does not hold, so a local run reads them from its configuration.                                                                                                                                                                                                                                                                                                                                                                                        | [Local Mode](#local-mode)                                         |
 | [#24] | The phases and the MVP, written in parallel in `docs/roadmap.md`. Where the evaluation harness reads which pull requests a human merged: the run index does not hold it ([Run Index](#run-index)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | [Roadmap and Evaluation](#12-roadmap-and-evaluation)              |
-| [#50] | Which provider comes first, after reading its contract. The fallback model. The labelled set used for calibration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | [Decision Providers](#decision-providers)                         |
+| [#50] | Which provider comes first, after reading its contract. Which model the fallback decider uses: a setting since [#86]. The labelled set used for calibration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | [Decision Providers](#decision-providers)                         |
 | [#51] | Settled in [Sandbox Egress](#sandbox-egress): the crate prefetch. Between the seed and the baseline, the control plane reads the `Cargo.lock` of the root of the workspace through the agent, with a parser of its own for the versions 3 and 4, fetches each crate of crates.io from `static.crates.io`, and checks its SHA-256 on the way; the agent checks it again and unpacks it outside the workspace, and Cargo reads it offline. A Git source or another registry fails the command. Caps: 4 MiB of lockfile, 16 MiB per crate, 256 MiB per attempt, 2,000 crates. One JSON line per download. Still open: Git dependencies, for which the lockfile holds no checksum; a lockfile outside the root of the workspace; an R2 cache of crates; the path on a deployed container.                                                                                                                                                                                               | [Sandbox Egress](#sandbox-egress)                                 |
 | [#82] | Settled in [Containers](#containers): Rust 1.100.1 in `/usr/local/rust`, the components of the minimal profile of rustup and rustfmt and Clippy, from archives whose SHA-256 the Dockerfile pins; owned by root, which the build of the image checks; no rustup, so a `rust-toolchain.toml` selects nothing; `gcc` and `libc6-dev` for the linker; the `bin` directory of the Cargo home last in `PATH`. Checked under `wrangler dev`: a fixture built, tested, formatted and linted offline and locked against the crate of the prefetch, then the HTTP probe got no answer. Still open: the instance type of a deployed sandbox, since the default `lite` gives 2 GB of disk, the image size limit, and 256 MiB of memory; a `config.toml` that code of the change writes in the Cargo home or the workspace, which changes what a later gate runs, as [#9]; a repository that needs another release, target or component.                                                        | [Containers](#containers)                                         |
 | [#88] | Settled in [Gate File](#gate-file): `.krixis/hard-gates.json` at the root of the managed repository, in JSON, version 1, with the argv of `format`, `lint` and `tests` and no other key, so no secret scan; at most 16 KiB; read through the GitHub API at the commit of the seed, once the tarball is seeded, with the blob id of the reply checked so that a symbolic link is refused; each command allowed by the command allowlist when the file is read and before it runs, so `cargo clippy -- -D warnings` is refused; no file, the commands of the settings; an invalid file fails the command, then the run escalates; a built-in forbidden path. Still open: `Cargo.toml`, whose `[lints]` table a run can change; languages other than Rust.                                                                                                                                                                                                                             | [Hard Gates](#hard-gates)                                         |
@@ -2823,6 +2867,8 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [#60]: https://github.com/mechanema/krixis/issues/60
 [#74]: https://github.com/mechanema/krixis/issues/74
 [#82]: https://github.com/mechanema/krixis/issues/82
+[#86]: https://github.com/mechanema/krixis/issues/86
+[#87]: https://github.com/mechanema/krixis/issues/87
 [#88]: https://github.com/mechanema/krixis/issues/88
 [Durable Objects: alarms]: https://developers.cloudflare.com/durable-objects/api/alarms/
 [Durable Objects: `setAlarm`]: https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#setalarm
@@ -2852,6 +2898,11 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [Observability datasets]: https://developers.cloudflare.com/observability/logs/datasets/
 [Container snapshots]: https://developers.cloudflare.com/containers/guides/snapshots/
 [AI Gateway logging]: https://developers.cloudflare.com/ai-gateway/observability/logging/
+[AI Gateway: provider native]: https://developers.cloudflare.com/ai-gateway/usage/providers/
+[AI Gateway: Anthropic]: https://developers.cloudflare.com/ai-gateway/usage/providers/anthropic/
+[Anthropic: structured outputs]: https://platform.claude.com/docs/en/build-with-claude/structured-outputs
+[Anthropic: define tools]: https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools
+[Anthropic: models overview]: https://platform.claude.com/docs/en/about-claude/models/overview
 [workers-rs `worker-macros`]: https://github.com/cloudflare/workers-rs/blob/v0.9.0/worker-macros/src/lib.rs
 [workers-rs `queue.rs`]: https://github.com/cloudflare/workers-rs/blob/v0.9.0/worker/src/queue.rs
 [workers-rs `container.rs`]: https://github.com/cloudflare/workers-rs/blob/v0.9.0/worker/src/container.rs

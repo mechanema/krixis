@@ -1053,6 +1053,7 @@ pub(crate) fn settings() -> Settings {
             cache_read: Cost(1_000_000),
         },
         decider_estimate: Cost(10),
+        decider: None,
         prompt_margin_bytes: 10_000,
         output_limit: OutputLimit::new(4_096),
         preview_limit: OutputLimit::new(1_024),

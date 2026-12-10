@@ -234,7 +234,10 @@ impl Conversation {
                 .map(|tool| tool.definition())
                 .collect(),
             messages: self.messages.clone(),
-            output_config: settings.effort.map(|effort| OutputConfig { effort }),
+            output_config: settings.effort.map(|effort| OutputConfig {
+                effort: Some(effort),
+                format: None,
+            }),
         })
     }
 

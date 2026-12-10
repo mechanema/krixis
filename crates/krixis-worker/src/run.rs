@@ -27,7 +27,8 @@
 //! | `AI_GATEWAY_ACCOUNT_ID` | Variable | The Cloudflare account of the gateway.                        |
 //! | `AI_GATEWAY_ID`         | Variable | The gateway.                                                  |
 //! | `KRIXIS_RUN_SETTINGS`   | Variable | The settings of the loop, as JSON text: model, prices, gates, |
-//! |                         |          | and `github`: `managed_repositories` and the daily write cap. |
+//! |                         |          | `github`: `managed_repositories` and the daily write cap, and |
+//! |                         |          | `decider`: the model of the fallback decider. No `rubrics`.   |
 //! | `KILL_SWITCH`           | KV       | The global kill switch, key `state`: only `off` lets runs     |
 //! |                         |          | call. The namespace that `krixis-ingress` binds too.          |
 //! | `ARTIFACTS`             | R2       | The run artifacts, under `runs/<run_id>/`.                    |
@@ -41,6 +42,13 @@
 //!
 //! The Anthropic key never reaches the Worker: AI Gateway holds it (BYOK). A missing gateway
 //! setting fails each model call with `CommandFailed`, and missing settings fail the event.
+//!
+//! The decision gates call the fallback decider through the same gateway ([`DeciderPort`], issue
+//! #86): one Messages API call per decision, with the model, the token limit and the effort of
+//! `decider`. Settings with no `decider`, or a gateway that is not configured, fail each decision
+//! call with `CommandFailed` and the reason. The rubrics of the gates are the rubrics of the
+//! repository, compiled into the Worker ([`Rubrics::compiled`]): settings that set `rubrics` fail
+//! the event.
 //!
 //! The loop reads the kill switch through [`KvSwitch`] (issue #16): with each event, at the start
 //! of each wake, and again just before each model, Decision Model and GitHub call. It fails
@@ -70,7 +78,7 @@ use krixis_core::units::Timestamp;
 use krixis_orchestrator::prefetch::{CrateFetch, LOCKFILE, Prefetch, Prefetched};
 use krixis_orchestrator::{
     CONTEXT_ALERT, IndexError, IndexRow, Intent, LoopError, Orchestrator, Ports, PrefetchSettings,
-    Report, RunIndex as _, Settings, TRAIL_ALERT,
+    Report, Rubrics, RunIndex as _, Settings, TRAIL_ALERT,
 };
 use krixis_sandbox_client::container::{self, AGENT_BINARY, ContainerTransport};
 use krixis_sandbox_client::protocol::{
@@ -88,7 +96,7 @@ use crate::cron::STUCK_ALERT;
 use crate::github::GitHubPort;
 use crate::index::D1Index;
 use crate::ports::{
-    ARTIFACTS_BINDING, ContainerSandbox, ModelPort, NoDecider, R2Artifacts, StaticCrates,
+    ARTIFACTS_BINDING, ContainerSandbox, DeciderPort, ModelPort, R2Artifacts, StaticCrates,
     WorkerClock,
 };
 use crate::storage::SqlStore;
@@ -325,7 +333,7 @@ impl RunObject {
         let model = ModelPort::from_env(&self.env);
         let sandbox = ContainerSandbox::new(&self.state);
         let artifacts = self.artifacts()?;
-        let decider = NoDecider::new();
+        let decider = DeciderPort::from_env(&self.env, settings.decider.as_ref());
         let github = GitHubPort::from_env(&self.env, &settings.github);
         let orchestrator = Orchestrator::new(
             Ports {
@@ -374,7 +382,7 @@ impl RunObject {
         let model = ModelPort::from_env(&self.env);
         let sandbox = ContainerSandbox::new(&self.state);
         let artifacts = self.artifacts()?;
-        let decider = NoDecider::new();
+        let decider = DeciderPort::from_env(&self.env, settings.decider.as_ref());
         let github = GitHubPort::from_env(&self.env, &settings.github);
         let switch = KvSwitch::from_env(&self.env);
         let orchestrator = Orchestrator::new(
@@ -408,14 +416,14 @@ impl RunObject {
         }
     }
 
-    /// The settings of the loop, from their variable.
+    /// The settings of the loop, from their variable, with the compiled rubrics.
     fn settings(&self) -> core::result::Result<Settings, String> {
         let text = self
             .env
             .var(SETTINGS_VAR)
             .map_err(|_| format!("the variable {SETTINGS_VAR} is not set"))?
             .to_string();
-        serde_json::from_str(&text).map_err(|error| format!("{SETTINGS_VAR} is invalid: {error}"))
+        run_settings(&text)
     }
 
     fn artifacts(&self) -> core::result::Result<R2Artifacts, String> {
@@ -424,6 +432,27 @@ impl RunObject {
             .map(R2Artifacts::new)
             .map_err(|error| format!("the R2 binding {ARTIFACTS_BINDING} is missing: {error}"))
     }
+}
+
+/// The settings of the loop in `text`, the JSON of [`SETTINGS_VAR`], with the rubrics that the
+/// build compiled from `rubrics/<gate>.yaml` ([`Rubrics::compiled`], issue #86).
+///
+/// The rubrics of the repository are the only rubrics of a deployed run: settings that carry their
+/// own `rubrics` are refused, not overwritten, so that a hand-written rubric never looks applied.
+fn run_settings(text: &str) -> core::result::Result<Settings, String> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| format!("{SETTINGS_VAR} is invalid: {error}"))?;
+    if value.get("rubrics").is_some() {
+        return Err(format!(
+            "{SETTINGS_VAR} sets `rubrics`: the Worker reads the rubrics of the repository, \
+             compiled from rubrics/<gate>.yaml; remove the key"
+        ));
+    }
+    let mut settings: Settings = serde_json::from_value(value)
+        .map_err(|error| format!("{SETTINGS_VAR} is invalid: {error}"))?;
+    settings.rubrics = Rubrics::compiled()
+        .map_err(|error| format!("the compiled rubrics do not load: {error}"))?;
+    Ok(settings)
 }
 
 /// The log line of a row that the run index did not take: one JSON line at error level.
@@ -934,7 +963,7 @@ mod tests {
     use krixis_core::units::{Cost, Timestamp};
     use krixis_orchestrator::lockfile::{self, LockedCrate, Source};
     use krixis_orchestrator::prefetch::{CRATES_IO_HOST, CrateFetch, FetchOutcome, LOCKFILE};
-    use krixis_orchestrator::{IndexError, IndexRow, Report, Unstored};
+    use krixis_orchestrator::{IndexError, IndexRow, Report, Rubrics, Unstored};
     use krixis_sandbox_client::protocol::{
         Content, JobEnd, JobId, JobState, JobStatus, Output, PROBE_REACHED, PROBE_UNREACHED,
     };
@@ -943,9 +972,11 @@ mod tests {
     use super::{
         CARGO_BUILD, CARGO_TEST, JOB_WAIT_MS, SMOKE_FIXTURE, SMOKE_LOCKFILE, SMOKE_MANIFEST,
         SMOKE_TOOLCHAIN_PROBE, SmokeRust, context_alerts, crate_fetches, egress_blocked,
-        exited_with_zero, index_failure, job_polls, stuck_alert, trail_alerts,
+        exited_with_zero, index_failure, job_polls, run_settings, stuck_alert, trail_alerts,
     };
 
+    /// The configuration of the local runner, whose `settings` are settings of the loop.
+    const LOCAL_CONFIG: &str = include_str!("../../krixis/tests/fixtures/local/config.json");
     /// The image of the sandbox, whose toolchain the Rust probes check.
     const DOCKERFILE: &str = include_str!("../../krixis-sandbox-agent/Dockerfile");
     /// The version of the Rust toolchain of the image (issue #82).
@@ -967,6 +998,48 @@ impl Buffer {
     }
 }
 ";
+
+    /// The settings of the local runner as JSON text, with `decider`, and with its `rubrics` when
+    /// `rubrics` is true.
+    fn settings_text(rubrics: bool) -> String {
+        let mut config: serde_json::Value =
+            serde_json::from_str(LOCAL_CONFIG).expect("the local configuration should be JSON");
+        let settings = config["settings"]
+            .as_object_mut()
+            .expect("the local configuration should have settings");
+        if !rubrics {
+            settings.remove("rubrics");
+        }
+        settings.insert(
+            "decider".to_owned(),
+            serde_json::json!({"model": "claude-opus-5-5", "max_tokens": 16_000, "effort": "low"}),
+        );
+        config["settings"].to_string()
+    }
+
+    #[test]
+    fn the_settings_of_a_run_take_the_compiled_rubrics_and_the_decider() {
+        let settings = run_settings(&settings_text(false)).expect("the settings should load");
+
+        assert_eq!(
+            settings.rubrics,
+            Rubrics::compiled().expect("the compiled rubrics should load")
+        );
+        assert_eq!(
+            settings.decider.map(|decider| decider.model),
+            Some("claude-opus-5-5".to_owned())
+        );
+    }
+
+    #[test]
+    fn settings_that_carry_their_own_rubrics_are_refused() {
+        let error = run_settings(&settings_text(true)).expect_err("the settings should be refused");
+
+        assert!(
+            error.starts_with("KRIXIS_RUN_SETTINGS sets `rubrics`"),
+            "the error should name the key: {error}"
+        );
+    }
 
     fn probe(state: JobState) -> JobStatus {
         JobStatus {

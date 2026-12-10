@@ -24,7 +24,7 @@ futures-util = { version = "0.3.34", default-features = false }
 krixis-agent = { path = "../krixis-agent" }
 # The events and the units that the run's Durable Object receives and stores.
 krixis-core = { path = "../krixis-core" }
-# The decider trait: the Worker has no Decision Model provider yet (issue #50).
+# The decider trait and the fallback decider, whose transport sends through AI Gateway (issue #86).
 krixis-decider = { path = "../krixis-decider" }
 # The run loop, and the GitHub client: the Durable Object only builds its ports and routes the events and the
 # alarm.

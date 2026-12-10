@@ -17,7 +17,10 @@ use krixis_agent::{MessagesRequest, MessagesResponse, ModelClient};
 use krixis_core::decision::ProviderRef;
 use krixis_core::id::RunId;
 use krixis_core::units::Timestamp;
-use krixis_decider::{Context, DecideError, Decider, ModelAnswers, Rubric, TransportError};
+use krixis_decider::{
+    Context, DecideError, Decider, FallbackDecider, ModelAnswers, Rubric, TransportError,
+};
+use krixis_orchestrator::decider::{DeciderSettings, MessagesTransport};
 use krixis_orchestrator::gateway::{
     GatewayClient, GatewayError, GatewayToken, Http, HttpError, HttpReply,
 };
@@ -42,6 +45,8 @@ use worker::{
     Bucket, ByteStream, Date, Delay, Env, Fetch, FixedLengthStream, Headers, Method, Range,
     Request, RequestInit, RequestRedirect, State,
 };
+
+use crate::run::SETTINGS_VAR;
 
 /// The secret binding that holds the AI Gateway token: the only credential of the Worker for
 /// model calls. Set it with `wrangler secret put AI_GATEWAY_TOKEN`, or in `.dev.vars` locally.
@@ -649,50 +654,133 @@ impl ModelClient for ModelPort {
     }
 }
 
-/// The decider of the Worker until a provider adapter exists (issue #50): every call fails, so the
-/// run gets `CommandFailed` and escalates once its retries run out. The mock decider never runs
-/// here: it would pass every gate.
-#[derive(Debug)]
-pub struct NoDecider {
-    provider: ProviderRef,
+/// The Decision Model of the run (issue #86): the fallback decider, which sends each decision
+/// through the AI Gateway of the agents, or the reason it cannot.
+///
+/// A call that fails gives the run `CommandFailed`, and the run escalates once its retries run
+/// out. The mock decider never runs here: it would pass every gate.
+pub enum DeciderPort {
+    /// The fallback decider over [`ModelPort`]: the gateway, the token and the timeout of the
+    /// agents. A gateway that is not configured fails each call with its reason.
+    Fallback(FallbackDecider<MessagesTransport<ModelPort>>),
+    /// The settings of the loop have no `decider`: every call fails with this reason.
+    Missing {
+        /// The provider that the loop reads before a call: no provider.
+        provider: ProviderRef,
+        /// Why the run has no decider.
+        reason: String,
+    },
 }
 
-impl NoDecider {
-    /// The decider that fails every call.
-    pub fn new() -> Self {
-        Self {
-            provider: ProviderRef::new("none", "none", "0"),
+impl DeciderPort {
+    /// The decider of `env`, with the `decider` settings of the loop.
+    pub fn from_env(env: &Env, settings: Option<&DeciderSettings>) -> Self {
+        Self::new(ModelPort::from_env(env), settings)
+    }
+
+    /// The fallback decider over `model`, with `settings`, or the reason it is missing.
+    pub fn new(model: ModelPort, settings: Option<&DeciderSettings>) -> Self {
+        match settings {
+            Some(settings) => Self::Fallback(FallbackDecider::new(
+                settings.provider(),
+                MessagesTransport::new(model, settings),
+            )),
+            None => Self::Missing {
+                provider: ProviderRef::new("none", "none", "0"),
+                reason: format!(
+                    "no Decision Model is configured: set `decider` in the variable {SETTINGS_VAR}"
+                ),
+            },
         }
     }
 }
 
-impl Default for NoDecider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Decider for NoDecider {
+impl Decider for DeciderPort {
     fn provider(&self) -> &ProviderRef {
-        &self.provider
+        match self {
+            Self::Fallback(decider) => decider.provider(),
+            Self::Missing { provider, .. } => provider,
+        }
     }
 
     async fn decide(
         &self,
-        _rubric: &Rubric,
-        _context: &Context,
+        rubric: &Rubric,
+        context: &Context,
     ) -> Result<ModelAnswers, DecideError> {
-        Err(DecideError::Transport(TransportError::new(
-            "no Decision Model provider is configured yet (issue #50)",
-        )))
+        match self {
+            Self::Fallback(decider) => decider.decide(rubric, context).await,
+            Self::Missing { reason, .. } => {
+                Err(DecideError::Transport(TransportError::new(reason.clone())))
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use krixis_agent::messages::Effort;
+    use krixis_core::decision::ProviderRef;
+    use krixis_core::gate::Gate;
     use krixis_core::retention::{ARTIFACTS_BUCKET, DataKind, Retention};
+    use krixis_decider::{Context, Decider as _};
+    use krixis_orchestrator::Rubrics;
+    use krixis_orchestrator::decider::DeciderSettings;
+    use similar_asserts::assert_eq;
 
-    use super::ARTIFACTS_BINDING;
+    use super::{ARTIFACTS_BINDING, DeciderPort, ModelPort};
+
+    fn decider_settings() -> DeciderSettings {
+        DeciderSettings {
+            model: "claude-opus-5-5".to_owned(),
+            max_tokens: 16_000,
+            effort: Some(Effort::Low),
+        }
+    }
+
+    /// The error of one decision of `decider`, on the compiled rubric of the tool watchdog.
+    fn failure(decider: &DeciderPort) -> String {
+        let rubrics = Rubrics::compiled().expect("the compiled rubrics should load");
+        let rubric = rubrics
+            .of(Gate::ToolWatchdog)
+            .expect("the tool watchdog should have a rubric");
+        let context = Context::new().with_section("command", "cargo test");
+        pollster::block_on(decider.decide(rubric, &context))
+            .expect_err("the decision should fail")
+            .to_string()
+    }
+
+    #[test]
+    fn a_worker_with_no_gateway_fails_each_decision_with_the_reason() {
+        let decider = DeciderPort::new(
+            ModelPort::Missing("the variable AI_GATEWAY_ID is not set".to_owned()),
+            Some(&decider_settings()),
+        );
+
+        assert_eq!(
+            decider.provider(),
+            &ProviderRef::new("anthropic", "claude-opus-5-5", "claude-opus-5-5")
+        );
+        assert_eq!(
+            failure(&decider),
+            "the call to the Decision Model failed: AI Gateway is not configured: the variable \
+             AI_GATEWAY_ID is not set"
+        );
+    }
+
+    #[test]
+    fn settings_with_no_decider_fail_each_decision_with_the_reason() {
+        let decider = DeciderPort::new(
+            ModelPort::Missing("the variable AI_GATEWAY_ID is not set".to_owned()),
+            None,
+        );
+
+        assert_eq!(
+            failure(&decider),
+            "the call to the Decision Model failed: no Decision Model is configured: set \
+             `decider` in the variable KRIXIS_RUN_SETTINGS"
+        );
+    }
 
     const WORKER: &str = include_str!("../wrangler.jsonc");
     const INGRESS: &str = include_str!("../../krixis-ingress/wrangler.jsonc");

@@ -10,9 +10,10 @@ use krixis_agent::{ModelSettings, OutputLimit, PriceTable};
 use krixis_core::gate::{Gate, HardGate};
 use krixis_core::units::Cost;
 use krixis_decider::Rubric;
-use krixis_policy::Calibrations;
+use krixis_policy::{Calibrations, CompiledRubricError, compiled_rubric};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::decider::DeciderSettings;
 use crate::github::Repository;
 
 /// The settings of the loop, the same for every event of a run.
@@ -28,6 +29,10 @@ pub struct Settings {
     /// The estimate of one `CallDecider`, checked against the budget before the call. The
     /// deciders report no usage, so the run is charged this estimate.
     pub decider_estimate: Cost,
+    /// The model of the fallback decider, and the size of its reply (issue #86). The Worker builds
+    /// its decider from it. Missing, every call of a decision gate fails with a clear error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decider: Option<DeciderSettings>,
     /// The bytes added to the conversation of an agent before its next request, at most: the task
     /// of a turn or the results of tool calls. The estimate of a model call counts them.
     pub prompt_margin_bytes: u64,
@@ -312,9 +317,9 @@ impl HardGateCommands {
 ///
 /// The host passes them in, with the rest of the settings. The rubrics of the repository are
 /// `rubrics/<gate>.yaml`, which the build validates and compiles to JSON, and
-/// [`krixis_policy::compiled_rubric`] reads (section 7, "Rubrics", issue #21): the host that wires
-/// the first Decision Model provider fills these from it. A gate with no rubric fails its
-/// `CallDecider`.
+/// [`krixis_policy::compiled_rubric`] reads (section 7, "Rubrics", issue #21). The Worker fills
+/// them with [`Rubrics::compiled`], and refuses settings that carry their own (issue #86). The
+/// local runner reads them from its configuration. A gate with no rubric fails its `CallDecider`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rubrics {
     /// The triage gate.
@@ -332,6 +337,22 @@ pub struct Rubrics {
 }
 
 impl Rubrics {
+    /// The rubric of each gate, as the build compiled it from `rubrics/<gate>.yaml`
+    /// ([`krixis_policy::compiled_rubric`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`CompiledRubricError`] of the first rubric that does not load: a gate never
+    /// decides on a rubric that fails its checks.
+    pub fn compiled() -> Result<Self, CompiledRubricError> {
+        Ok(Self {
+            triage: Some(compiled_rubric(Gate::Triage)?),
+            plan: Some(compiled_rubric(Gate::Plan)?),
+            tool_watchdog: Some(compiled_rubric(Gate::ToolWatchdog)?),
+            pr_review: Some(compiled_rubric(Gate::PrReview)?),
+        })
+    }
+
     /// The rubric of `gate`, if any.
     #[must_use]
     pub const fn of(&self, gate: Gate) -> Option<&Rubric> {
@@ -350,12 +371,28 @@ mod tests {
     use serde_json::json;
     use similar_asserts::assert_eq;
 
+    use krixis_core::gate::Gate;
+    use krixis_policy::compiled_rubric;
+
     use super::{
         DEFAULT_ARCHIVE_MAX_BYTES, DEFAULT_DAILY_WRITE_CAP, DEFAULT_OUTPUT_LIMIT,
-        DEFAULT_PREVIEW_LIMIT, GitHubWriteSettings, MAX_PATCH_BYTES, PrefetchSettings,
+        DEFAULT_PREVIEW_LIMIT, GitHubWriteSettings, MAX_PATCH_BYTES, PrefetchSettings, Rubrics,
         SandboxSettings,
     };
     use crate::github::Repository;
+
+    #[test]
+    fn the_compiled_rubrics_fill_every_gate() {
+        let rubrics = Rubrics::compiled().expect("the compiled rubrics should load");
+
+        for gate in [Gate::Triage, Gate::Plan, Gate::ToolWatchdog, Gate::PrReview] {
+            assert_eq!(
+                rubrics.of(gate),
+                Some(&compiled_rubric(gate).expect("the rubric should load")),
+                "the rubric of {gate:?} should be the compiled one"
+            );
+        }
+    }
 
     #[test]
     fn missing_github_settings_deny_every_write() {

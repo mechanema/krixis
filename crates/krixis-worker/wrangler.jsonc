@@ -34,7 +34,9 @@
   //
   // Not set here, see src/run.rs: AI_GATEWAY_ACCOUNT_ID and AI_GATEWAY_ID (variables), KRIXIS_RUN_SETTINGS (the
   // settings of the loop, as JSON text), and AI_GATEWAY_TOKEN, a secret: `wrangler secret put AI_GATEWAY_TOKEN`, or
-  // `.dev.vars` locally. The Anthropic key never appears here: AI Gateway stores it (BYOK).
+  // `.dev.vars` locally. The Anthropic key never appears here: AI Gateway stores it (BYOK). The fallback decider sends
+  // through the same gateway, with the model under `decider` in KRIXIS_RUN_SETTINGS; the rubrics are compiled in, and
+  // KRIXIS_RUN_SETTINGS must not set `rubrics` (issue #86).
   //
   // Not set here either, see src/github.rs and docs/how-to/set-up-github-app-and-fork.md: GITHUB_APP_CLIENT_ID (the
   // client ID of the factory's GitHub App) and KRIXIS_FORK_OWNER (the account that owns its forks), variables of each

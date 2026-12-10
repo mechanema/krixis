@@ -7,6 +7,7 @@
 
 mod context;
 mod crash;
+mod decider;
 mod events;
 mod gateway;
 mod github;
