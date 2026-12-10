@@ -200,8 +200,8 @@ test "$unsafe" -eq 0"#;
 const CARGO_BUILD: [&str; 4] = ["cargo", "build", "--offline", "--locked"];
 /// The tests of the fixture, offline, with the lockfile as it is.
 const CARGO_TEST: [&str; 4] = ["cargo", "test", "--offline", "--locked"];
-/// A format check of the kind the format hard gate runs, whose argv comes from the settings
-/// (issue #24): it needs rustfmt.
+/// A format check of the kind the format hard gate runs, whose argv comes from the gate file of the
+/// repository or from the settings (issue #88): it needs rustfmt.
 const CARGO_FMT: [&str; 5] = ["cargo", "fmt", "--all", "--", "--check"];
 /// Clippy with warnings as errors, offline, of the kind the lint hard gate runs: it needs clippy.
 const CARGO_CLIPPY: [&str; 7] = [

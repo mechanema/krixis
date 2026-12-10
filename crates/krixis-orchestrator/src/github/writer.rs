@@ -19,7 +19,8 @@ use crate::ports::{ArchiveError, ArchiveStream};
 pub const NO_GITHUB: &str = "this host has no GitHub App: it makes no GitHub write";
 
 /// The GitHub calls of a run: one write, at the time of the clock of the run, and the reads that
-/// the writes build on, the base of the run and the tarball of its target commit (issue #7).
+/// the writes build on, the base of the run and the tarball of its target commit (issue #7), and
+/// the gate file of the repository at that commit (issue #88).
 ///
 /// [`GitHubClient`] implements it, with its check point; the Worker wraps one in its own port,
 /// and a host without a GitHub App passes [`NoGitHub`].
@@ -58,6 +59,21 @@ pub trait GitHubWriter {
         now: Timestamp,
     ) -> Result<Self::Archive, GitHubError>;
 
+    /// The gate file of the managed repository of the run at `commit`
+    /// ([`HARD_GATES_PATH`](crate::hard_gates::HARD_GATES_PATH)), or `None` when the commit holds
+    /// no such file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`GitHubError`] when the read is denied, cannot be made, or fails, and when the
+    /// path is not a file of the size that the loop reads, or is a symbolic link.
+    async fn hard_gate_file(
+        &self,
+        request: &ReadRequest<'_>,
+        commit: &str,
+        now: Timestamp,
+    ) -> Result<Option<Vec<u8>>, GitHubError>;
+
     /// Makes `request`, at `now`.
     ///
     /// # Errors
@@ -92,6 +108,15 @@ impl<H: GitHubHttp, K: Signer, G: WriteGuard> GitHubWriter for GitHubClient<H, K
         Self::archive(self, request, commit, now).await
     }
 
+    async fn hard_gate_file(
+        &self,
+        request: &ReadRequest<'_>,
+        commit: &str,
+        now: Timestamp,
+    ) -> Result<Option<Vec<u8>>, GitHubError> {
+        Self::hard_gate_file(self, request, commit, now).await
+    }
+
     async fn write(
         &self,
         request: &WriteRequest<'_>,
@@ -121,6 +146,15 @@ impl<W: GitHubWriter> GitHubWriter for &W {
         now: Timestamp,
     ) -> Result<Self::Archive, GitHubError> {
         (**self).archive(request, commit, now).await
+    }
+
+    async fn hard_gate_file(
+        &self,
+        request: &ReadRequest<'_>,
+        commit: &str,
+        now: Timestamp,
+    ) -> Result<Option<Vec<u8>>, GitHubError> {
+        (**self).hard_gate_file(request, commit, now).await
     }
 
     async fn write(
@@ -167,6 +201,15 @@ impl GitHubWriter for NoGitHub {
         _commit: &str,
         _now: Timestamp,
     ) -> Result<Self::Archive, GitHubError> {
+        Err(GitHubError::NotConfigured(NO_GITHUB.into()))
+    }
+
+    async fn hard_gate_file(
+        &self,
+        _request: &ReadRequest<'_>,
+        _commit: &str,
+        _now: Timestamp,
+    ) -> Result<Option<Vec<u8>>, GitHubError> {
         Err(GitHubError::NotConfigured(NO_GITHUB.into()))
     }
 

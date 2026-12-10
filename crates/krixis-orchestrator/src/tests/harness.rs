@@ -646,15 +646,19 @@ impl ArchiveStream for TestArchive {
 
 /// The GitHub port of the tests: it records each write, and posts a comment once per idempotency
 /// key, as the client does with the marker of the command. The denials queued first answer the
-/// first writes. Its reads resolve the base to `main` at [`BASE_COMMIT`], and its archive is
-/// [`TARBALL`].
+/// first writes. Its reads resolve the base to `main` at [`BASE_COMMIT`], its archive is
+/// [`TARBALL`], and the repository has no gate file unless a test sets one.
 #[derive(Debug, Default)]
 pub(crate) struct TestGitHub {
     calls: RefCell<Vec<GitHubCall>>,
     posted: RefCell<BTreeSet<CommandId>>,
     denials: RefCell<VecDeque<String>>,
-    /// The reads, in order: `resolve <branch> <commit>` and `archive <commit>`.
+    /// The reads, in order: `resolve <branch> <commit>`, `archive <commit>` and
+    /// `hard-gates <commit>`.
     pub(crate) reads: RefCell<Vec<String>>,
+    /// The gate file of the repository at every commit (issue #88): `None`, the default, when the
+    /// repository has none.
+    pub(crate) hard_gate_file: RefCell<Option<Vec<u8>>>,
     /// The pushes, by idempotency key: the patch and the base of each attempt.
     pub(crate) pushes: RefCell<Vec<Pushed>>,
     /// The pull requests, by idempotency key: the base branch, the draft flag, the title and the
@@ -710,6 +714,16 @@ impl GitHubWriter for TestGitHub {
         Ok(TestArchive(
             TARBALL.iter().map(|chunk| chunk.to_vec()).collect(),
         ))
+    }
+
+    async fn hard_gate_file(
+        &self,
+        _request: &GitHubRead<'_>,
+        commit: &str,
+        _now: Timestamp,
+    ) -> Result<Option<Vec<u8>>, GitHubError> {
+        self.reads.borrow_mut().push(format!("hard-gates {commit}"));
+        Ok(self.hard_gate_file.borrow().clone())
     }
 
     async fn write(

@@ -48,7 +48,12 @@ fn the_workspace_is_seeded_from_the_target_commit_before_the_baseline() {
     );
     assert_eq!(
         harness.github.reads.borrow().as_slice(),
-        ["resolve - -".to_owned(), format!("archive {BASE_COMMIT}")]
+        [
+            "resolve - -".to_owned(),
+            format!("archive {BASE_COMMIT}"),
+            format!("hard-gates {BASE_COMMIT}")
+        ],
+        "the gate file is read at the base commit, once its archive is downloaded"
     );
     assert_eq!(
         harness.sandbox.seeded.borrow().as_slice(),
@@ -91,7 +96,8 @@ fn the_base_of_the_intent_is_taken_as_it_is() {
         harness.github.reads.borrow().as_slice(),
         [
             format!("resolve release-1 {commit}"),
-            format!("archive {commit}")
+            format!("archive {commit}"),
+            format!("hard-gates {commit}")
         ]
     );
     assert_eq!(harness.sandbox.seeded.borrow()[0].0, commit);

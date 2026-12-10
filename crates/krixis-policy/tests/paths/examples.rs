@@ -42,7 +42,7 @@ fn denying_intent<'a>(forbidden: &'a ForbiddenPaths, value: &str) -> Option<&'a 
 
 /// One path per entry of the built-in list, and every entry that matches it, in the order of the
 /// list. Matching folds case, so `makefile` and `Makefile` match the same paths.
-const EXAMPLES: [(&str, &[&str]); 22] = [
+const EXAMPLES: [(&str, &[&str]); 23] = [
     (".git/config", &[".git/**"]),
     (".gitmodules", &[".gitmodules"]),
     ("src/a/b/.gitattributes", &["**/.gitattributes"]),
@@ -68,6 +68,7 @@ const EXAMPLES: [(&str, &[&str]); 22] = [
     ("crates/a/b/Cargo.lock", &["**/Cargo.lock"]),
     ("crates/a/.gitleaks.toml", &["**/.gitleaks.toml"]),
     (".gitleaksignore", &["**/.gitleaksignore"]),
+    (".krixis/hard-gates.json", &[".krixis/hard-gates.json"]),
 ];
 
 #[test]

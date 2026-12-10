@@ -3,7 +3,7 @@
 Krixis is an agentic software factory in Rust on Cloudflare that turns an intent into a verified pull request. A
 human reviews every pull request and decides to merge it.
 
-Status: work in progress, last updated on 2026-12-09. The tracking issue is [#25].
+Status: work in progress, last updated on 2026-12-10. The tracking issue is [#25].
 
 ## How to Read This Specification
 
@@ -403,6 +403,8 @@ Proposed in [#7] and [#15], and built in [#7].
    (`GET /repos/{owner}/{repo}/tarball/{commit}`, `contents: read`) and streams it to the sandbox agent, which extracts it
    into the empty workspace (`POST /v1/workspace/seed`). Then the control plane records the baseline, which must come
    from the boot of the agent that seeded the workspace.
+    - **The gate file.** Once the tarball is seeded, the control plane reads the gate file of the repository at the
+      same commit, with a token that has `contents: read` ([Gate File](#gate-file), [#88]).
     - **Through the sandbox agent, not R2.** The sandbox has no credential and no internet access, so it reads neither R2
       nor GitHub: R2 would be one more copy that the control plane streams to the agent anyway. The tarball is not an
       artifact of the run, since the target commit names it.
@@ -758,7 +760,7 @@ comment, the event has its own delivery id, so it also needs the run lookup that
 
 ## 7. Gates
 
-Decided by [ADR-0002]. Proposed in [#9], [#10], [#11], [#12], [#18] and [#24].
+Decided by [ADR-0002]. Proposed in [#9], [#10], [#11], [#12], [#18] and [#88].
 
 Hard gates run first. Decision gates only run on what the hard gates let through ([#9]).
 
@@ -775,12 +777,85 @@ Hard gates run first. Decision gates only run on what the hard gates let through
 - For the MVP, the format, lint and test commands are those of a Rust project, through `cargo` ([#24]). The sandbox
   image holds the toolchain that they run: rustc, cargo and rust-std, and rustfmt and Clippy for `cargo fmt` and
   `cargo clippy` ([#82], [Containers](#containers)).
-- [#24] proposes to make these commands configurable per managed repository. Krixis reads them from the default
-  branch only, never from the branch the agent changed. The secret scan has no command to configure: see below.
+- A managed repository declares these commands in its gate file, `.krixis/hard-gates.json`, and the settings of the
+  loop give them when it has none ([Gate File](#gate-file), [#88]). Krixis reads the file from the default branch
+  only, never from the branch the agent changed. The secret scan has no command to configure: see below.
 - The first four gates run in the sandbox. The patch is taken first: `Coding` ends with the patch of the iteration,
   which the final diff gate checks, then the sandbox gates run. The format, lint and test gates run next to the code
   the Coder wrote. The secret scan reads the stored patch, not the workspace. The final diff gate runs in the control
   plane, on the patch.
+
+#### Gate File
+
+Proposed in [#88].
+
+**Name and format.** The gate file is `.krixis/hard-gates.json`, at the root of the managed repository. The `.krixis`
+directory is named after Krixis, so that no other tool reads it. On 2026-12-10, the GitHub code search
+`gh search code 'path:.krixis'` found no file, while `path:.cargo` found files under `.cargo/`; the 19 files named
+`hard-gates.json` that it found were all outside a `.krixis` directory. The file is JSON: `serde_json` already builds for the Workers, and
+`make wasm-deps` keeps a YAML parser out of them ([Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)).
+
+```json
+{
+  "version": 1,
+  "format": ["cargo", "fmt", "--all", "--", "--check"],
+  "lint": ["cargo", "clippy", "--locked", "--all-targets"],
+  "tests": ["cargo", "test", "--locked"]
+}
+```
+
+- `version` is 1. `format`, `lint` and `tests` are required: each is the argv of its gate, the program then its
+  arguments. No other key is accepted, so the file cannot name the secret scan or the final diff gate
+  ([Secret Scan](#secret-scan)).
+- The file holds at most 16 KiB.
+
+**Where the control plane reads it.** At the commit that the run seeds its workspace from: the target commit of the
+base, on the default branch ([Git Flow](#git-flow), [#7]). The run's Durable Object asks GitHub for it,
+`GET /repos/{owner}/{repo}/contents/.krixis/hard-gates.json` with `ref` set to that commit, with a token of the
+managed repository and `contents: read` ([GitHub: repository contents], [GitHub: permissions for GitHub Apps], API
+version 2026-03-10, checked on 2026-12-10). It reads the file once, after the tarball of the commit was downloaded and seeded, and keeps the commands with the state of
+the run: a retry and every later wake run the same commands. It never reads the workspace, which the agent changes.
+
+- The reply must be a file at that path, of at most 16 KiB, in base64, and its content must have the blob id that the
+  reply gives. For a symbolic link to a file of the repository, GitHub answers the content of the target with the
+  blob id of the link ([GitHub: repository contents]), so the check refuses a link. A probe of
+  `crates/cargo-platform/LICENSE-MIT` in `rust-lang/cargo`, at commit `540b2d80a24353e7ca6096f2a7cf5d963abc8daa`,
+  showed it on 2026-12-10.
+- A directory, a submodule and a file above the cap are refused too. The error never quotes the reply.
+
+**Each command passes the command allowlist.** `krixis-policy` checks each argv against the
+[Command Allowlist](#command-allowlist) when the file is read, and again right before the command runs. Only an
+allowed command passes. A command that the allowlist denies, or that it sends to the tool watchdog for review, makes the
+file invalid: no watchdog runs at a hard gate. So `cargo clippy -- -D warnings` is refused: `cargo clippy` denies `--`,
+since the arguments after it go to the compiler, and `-C linker` names a program. A repository that wants Clippy to fail
+on a lint sets that lint to `deny` in the `[lints]` table of its `Cargo.toml` instead, which Cargo reads since 1.74
+([Cargo manifest: lints], checked on 2026-12-10).
+
+**A missing or an invalid file.**
+
+- No file at the commit: the commands of the settings apply, `hard_gates` in the settings of the loop, as before
+  [#88]. A gate to which the settings give no command fails its command. GitHub answers 404 for a commit that does not
+  exist too, so the control plane reads the file only once the tarball of that commit was downloaded.
+- An invalid file, or a read that fails, fails the command with the reason, such as the gate whose command the
+  allowlist refused. Nothing is stored: the retries of [Limits](#limits) read the file again, then the run escalates.
+  The commands of the settings never replace an invalid file: the repository asked for other commands.
+
+**The commands of the settings.** They are the operator's, as the image is, and do not pass the allowlist: the operator
+can pass `-- -D warnings` to Clippy.
+
+**A forbidden path.** `.krixis/hard-gates.json` is a built-in forbidden path ([Forbidden Paths](#forbidden-paths)). A
+run reads the file at its base commit, so its own patch never changes its own gates. The entry keeps a pull request of
+the factory from changing the gates of the runs that follow once a human merges it. Only a maintainer's override lifts
+it, for one run.
+
+**Local mode.** The local runner seeds its workspace itself and reads nothing from GitHub, so it reads no gate file:
+the commands of its settings apply. It stops before the hard gates anyway ([Local Mode](#local-mode)).
+
+**Open points.**
+
+- `Cargo.toml` is not a forbidden path. A run can lower the levels of its `[lints]` table, and the lint gate of that
+  run checks the changed manifest. The forbidden list is not complete yet ([Forbidden Paths](#forbidden-paths)).
+- Languages other than Rust: the allowlist holds the commands of cargo only ([Command Allowlist](#command-allowlist)).
 
 #### Secret Scan
 
@@ -804,8 +879,8 @@ its patch is compressed, and no scanner reads it. A deleted binary file adds not
 **What protects its configuration.** Nothing that the `sandbox` user can write changes, extends or silences the rules:
 
 - The argv is fixed in the agent, not taken from the request or from the settings. `HardGateCommands` has no secret
-  scan: an argv from the settings or from a managed repository ([#24]) could name another configuration, an ignore
-  file, a baseline or another program.
+  scan, and the gate file accepts no key for it: an argv from the settings or from a managed repository
+  ([Gate File](#gate-file), [#88]) could name another configuration, an ignore file, a baseline or another program.
 - `--config /etc/krixis/gitleaks.toml`, a file of the image owned by root and read-only. It takes the default rules of
   the binary, adds no allowlist and names no other file. The flag wins over the `GITLEAKS_CONFIG` and
   `GITLEAKS_CONFIG_TOML` variables, and over a `.gitleaks.toml` ([gitleaks `cmd/root.go`]).
@@ -926,6 +1001,7 @@ remove an entry. Only an explicit override, set by a maintainer and logged, can 
 | `CODEOWNERS`, `.github/CODEOWNERS`, `docs/CODEOWNERS`                     | Review rules. GitHub reads the file in any of these three places ([GitHub: code owners]).                                                                                                                                                                  |
 | `**/Cargo.lock`                                                           | Lockfiles, nested ones included. A lockfile holds the exact version and source of each dependency that Cargo builds ([Cargo: Cargo.lock]).                                                                                                                 |
 | `**/.gitleaks.toml`, `**/.gitleaksignore`                                 | Secret scan rules. The gitleaks of the repository's own hooks and CI reads its rules from `.gitleaks.toml`, and drops the findings that `.gitleaksignore` lists ([gitleaks `cmd/root.go`]). The secret scan of Krixis reads neither.                       |
+| `.krixis/hard-gates.json`                                                 | Hard gate commands. The control plane reads the format, lint and test commands of the repository from this file, at the base commit of each run ([Gate File](#gate-file)). Krixis alone reads it.                                                          |
 
 The list is a starting point. A manifest can name a build script other than `build.rs` ([Cargo manifest: build]), and
 prek also reads its configuration from a `[tool.prek]` table of `pyproject.toml`, or a `[package.metadata.prek]` or
@@ -991,6 +1067,9 @@ Proposed in [#12].
   name a command, such as a filter driver ([gitattributes]) or `build.rustc-wrapper` ([Cargo configuration]).
 - A review verdict asks the tool watchdog decision gate. It allows the command only on a confident "safe" answer. Any
   other answer blocks it ([#18]).
+- The hard gates check the commands of the gate file of the repository against the same table, when the file is read
+  and before each one runs. Only an allow verdict runs: no watchdog runs at a hard gate, so a review verdict refuses
+  the file. The commands of the settings are not checked ([Gate File](#gate-file), [#88]).
 - Commands that reach GitHub are denied in the sandbox. The control plane does them ([#7]). No rule allows `git`, so
   `git clone`, `git fetch`, `git pull` and `git push` are denied with the rest. The workspace is not a git repository:
   the sandbox agent keeps its Git directory outside it ([#6]). And git runs the external diff helper that a
@@ -2297,7 +2376,7 @@ On 2026-12-10, with the toolchain of [#82], the smoke probes built a Rust librar
 - `cargo build --offline --locked` compiled `itoa` 1.0.19 from the crate directory, then the library.
   `cargo test --offline --locked` ran its test. `cargo fmt --all -- --check` and
   `cargo clippy --offline --locked -- -D warnings` exited with `0` too: rustfmt and Clippy run, for the format and lint
-  hard gates, whose argv comes from the settings ([#24]).
+  hard gates, whose argv comes from the gate file of the repository or from the settings ([#88]).
 - On a new container, the whole route answered in 9.7 seconds under emulation, and in 4.5 seconds on the same
   container, which rebuilt only the library.
 - The HTTP probe that followed the build got no answer: the container stayed offline, and the patch held no file of
@@ -2587,6 +2666,8 @@ Proposed and built in [#23]. The command is described in the [command-line refer
 - The secret scan stays as strict as [Secret Scan](#secret-scan) makes it: the local agent keeps the scanner, its
   configuration, their fixed paths and the check that root owns them. On a machine that does not install them that way,
   a scan gives no verdict and the gate fails closed.
+- No gate file: the runner reads nothing from GitHub, so the hard gate commands are those of its settings
+  ([Gate File](#gate-file), [#88]).
 - No GitHub write. The local configuration must set `github_writes` to `false`: the state machine then sends no
   `WriteGitHub`, and the GitHub port of the runner, `NoGitHub`, would fail one before any request. The runner reads no
   credential and makes no network call; the
@@ -2663,10 +2744,11 @@ Every issue below is open. Its proposal is described in the sections above, and 
 | [#21] | Settled in [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker) and [Rubrics](#rubrics): each artifact body streamed or bounded, with a patch cap of 16 MiB and an answer cap of 24 MiB; a Wasm budget of 3 MiB for `krixis-worker` and 1 MiB for the ingress, checked in CI; no regex engine, YAML parser or full HTTP client in a Wasm crate; the clock rule enforced by Clippy; the rubrics compiled to JSON by `krixis-rubrics`. Still open: filling the rubrics of the settings from the compiled JSON, with the first provider ([#50]); the peak of the push, about 64 MiB, when two runs of one isolate publish at once: a lower cap per file, or blobs streamed to GitHub; the checksums of the tools that `worker-build` downloads; the warning of wasm-bindgen 0.2.130 that `strip = true` in the release profile drops the `target_features` section.                                                                                                                   | [Rust as Wasm in a Worker](#rust-as-wasm-in-a-worker)             |
 | [#22] | Settled in [Agent Context](#agent-context): a threshold of 16 KiB, a preview of 4 KiB, its first and its last bytes; an id derived from the command, read back by range, from the run of the call only; the first 10 errors of a failed hard gate, with the whole log in R2; a failed store leaves the preview and the alert `krixis.context.unstored`. Still open: a summary of the old turns of a conversation, which keeps every turn with each output whole or as its preview; the first 64 KiB of each stream of a hard gate, which the sandbox agent keeps by default, so the stored log can miss its end.                                                                                                                                                                                                                                                                                                                                                                    | [Agent Context](#agent-context)                                   |
 | [#23] | Settled: `krixis-decider` builds natively as it is, and `krixis-sandbox-client` too, with its `container` module and the `worker` crate behind a default feature that the local runner turns off. Open: a Docker container of the sandbox image, whose agent the runner reaches while the container has no network; the hard gates in a local run, which need the toolchain of the repository and gitleaks owned by root; scripted answers of the mock decider; the `limits` of `intent.json`, which the intent of the loop does not hold, so a local run reads them from its configuration.                                                                                                                                                                                                                                                                                                                                                                                        | [Local Mode](#local-mode)                                         |
-| [#24] | The phases and the MVP, written in parallel in `docs/roadmap.md`. Where a managed repository declares its hard gate commands. Where the evaluation harness reads which pull requests a human merged: the run index does not hold it ([Run Index](#run-index)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | [Roadmap and Evaluation](#12-roadmap-and-evaluation)              |
+| [#24] | The phases and the MVP, written in parallel in `docs/roadmap.md`. Where the evaluation harness reads which pull requests a human merged: the run index does not hold it ([Run Index](#run-index)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | [Roadmap and Evaluation](#12-roadmap-and-evaluation)              |
 | [#50] | Which provider comes first, after reading its contract. The fallback model. The labelled set used for calibration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | [Decision Providers](#decision-providers)                         |
 | [#51] | Settled in [Sandbox Egress](#sandbox-egress): the crate prefetch. Between the seed and the baseline, the control plane reads the `Cargo.lock` of the root of the workspace through the agent, with a parser of its own for the versions 3 and 4, fetches each crate of crates.io from `static.crates.io`, and checks its SHA-256 on the way; the agent checks it again and unpacks it outside the workspace, and Cargo reads it offline. A Git source or another registry fails the command. Caps: 4 MiB of lockfile, 16 MiB per crate, 256 MiB per attempt, 2,000 crates. One JSON line per download. Still open: Git dependencies, for which the lockfile holds no checksum; a lockfile outside the root of the workspace; an R2 cache of crates; the path on a deployed container.                                                                                                                                                                                               | [Sandbox Egress](#sandbox-egress)                                 |
 | [#82] | Settled in [Containers](#containers): Rust 1.100.1 in `/usr/local/rust`, the components of the minimal profile of rustup and rustfmt and Clippy, from archives whose SHA-256 the Dockerfile pins; owned by root, which the build of the image checks; no rustup, so a `rust-toolchain.toml` selects nothing; `gcc` and `libc6-dev` for the linker; the `bin` directory of the Cargo home last in `PATH`. Checked under `wrangler dev`: a fixture built, tested, formatted and linted offline and locked against the crate of the prefetch, then the HTTP probe got no answer. Still open: the instance type of a deployed sandbox, since the default `lite` gives 2 GB of disk, the image size limit, and 256 MiB of memory; a `config.toml` that code of the change writes in the Cargo home or the workspace, which changes what a later gate runs, as [#9]; a repository that needs another release, target or component.                                                        | [Containers](#containers)                                         |
+| [#88] | Settled in [Gate File](#gate-file): `.krixis/hard-gates.json` at the root of the managed repository, in JSON, version 1, with the argv of `format`, `lint` and `tests` and no other key, so no secret scan; at most 16 KiB; read through the GitHub API at the commit of the seed, once the tarball is seeded, with the blob id of the reply checked so that a symbolic link is refused; each command allowed by the command allowlist when the file is read and before it runs, so `cargo clippy -- -D warnings` is refused; no file, the commands of the settings; an invalid file fails the command, then the run escalates; a built-in forbidden path. Still open: `Cargo.toml`, whose `[lints]` table a run can change; languages other than Rust.                                                                                                                                                                                                                             | [Hard Gates](#hard-gates)                                         |
 
 ## References
 
@@ -2690,13 +2772,13 @@ Every issue below is open. Its proposal is described in the sections above, and 
   - [GitHub: installation tokens], [GitHub: create a pull request], [GitHub: App JWT], [GitHub: private keys]
   - [GitHub: create a fork], [GitHub: rules], [GitHub: permissions for GitHub Apps], [GitHub: API versions],
     [GitHub: troubleshooting the REST API]
-  - [GitHub: blobs], [GitHub: trees], [GitHub: commits], [GitHub: references]
+  - [GitHub: blobs], [GitHub: trees], [GitHub: commits], [GitHub: references], [GitHub: repository contents]
   - [GitHub: secrets in Actions], [GitHub: pull_request event], [GitHub: about workflows]
   - [GitHub: code owners], [GitHub: required reviews]
   - [GitHub: list installations], [GitHub: issue comments], [GitHub: events]
 - Git, Cargo and rustup: [gitattributes], [gitmodules], [gitrepository-layout], [Git 2.2.1 release notes],
-  [Cargo configuration], [Cargo build scripts], [Cargo manifest: build], [Cargo: Cargo.lock], [Cargo: registry index],
-  [Cargo: source replacement], [rustup overrides]
+  [Cargo configuration], [Cargo build scripts], [Cargo manifest: build], [Cargo manifest: lints], [Cargo: Cargo.lock],
+  [Cargo: registry index], [Cargo: source replacement], [rustup overrides]
 - The Rust toolchain of the sandbox, checked on 2026-12-10 ([#82]): [Rust 1.100.1 manifest], cargo 1.100.1 at commit
   `3acc79c` ([cargo `search_directories`], [cargo `expand_aliases`]), [docker-rust Dockerfile] at commit `767376b`
 - GNU make 4.4.1, pre-commit v4.7.0 and prek v0.6.0: [GNU make: makefile names], [GNU make `read.c`],
@@ -2741,6 +2823,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [#60]: https://github.com/mechanema/krixis/issues/60
 [#74]: https://github.com/mechanema/krixis/issues/74
 [#82]: https://github.com/mechanema/krixis/issues/82
+[#88]: https://github.com/mechanema/krixis/issues/88
 [Durable Objects: alarms]: https://developers.cloudflare.com/durable-objects/api/alarms/
 [Durable Objects: `setAlarm`]: https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#setalarm
 [octokit `issues.unlabeled` schema]: https://github.com/octokit/webhooks/blob/v7.6.1/payload-schemas/api.github.com/issues/unlabeled.schema.json
@@ -2783,6 +2866,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [GitHub: create a fork]: https://docs.github.com/en/rest/repos/forks#create-a-fork
 [GitHub: rules]: https://docs.github.com/en/rest/repos/rules
 [GitHub: permissions for GitHub Apps]: https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps
+[GitHub: repository contents]: https://docs.github.com/en/rest/repos/contents?apiVersion=2026-03-10#get-repository-content
 [GitHub: API versions]: https://docs.github.com/en/rest/about-the-rest-api/api-versions
 [GitHub: troubleshooting the REST API]: https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api
 [how-to: GitHub App]: how-to/set-up-github-app-and-fork.md
@@ -2816,6 +2900,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [Cargo configuration]: https://doc.rust-lang.org/cargo/reference/config.html
 [Cargo build scripts]: https://doc.rust-lang.org/cargo/reference/build-scripts.html
 [Cargo manifest: build]: https://doc.rust-lang.org/cargo/reference/manifest.html#the-build-field
+[Cargo manifest: lints]: https://doc.rust-lang.org/cargo/reference/manifest.html#the-lints-section
 [rustup overrides]: https://rust-lang.github.io/rustup/overrides.html
 [Rust 1.100.1 manifest]: https://static.rust-lang.org/dist/channel-rust-1.100.1.toml
 [cargo `search_directories`]: https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/bin/cargo/main.rs#L344-L367

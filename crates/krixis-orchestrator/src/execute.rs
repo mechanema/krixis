@@ -41,6 +41,7 @@ use crate::final_diff::final_diff;
 use crate::github::{
     GitHubWriter, IssueComment, Push, ReadRequest as GitHubRead, WriteRequest as GitHubRequest,
 };
+use crate::hard_gates::{self, GateCommands, HARD_GATES_PATH};
 use crate::layout;
 use crate::orchestrator::{Orchestrator, Outcome, Report, Staged};
 use crate::policy::RunPolicy;
@@ -158,9 +159,10 @@ where
     ///
     /// A sandbox whose workspace starts empty ([`WorkspaceOrigin::Empty`]) is seeded first, from
     /// the tarball of the target commit, and the baseline must come from the boot that seeded it
-    /// (issue #7). Between the seed and the baseline, the crate prefetch streams the crates of the
-    /// lockfile to the sandbox, up to the time of the wake that `began` (issue #51): its downloads
-    /// go to `report`.
+    /// (issue #7). Once the seed succeeds, the loop reads the gate file of the repository at that
+    /// commit (issue #88). Between the seed and the baseline, the crate prefetch streams the crates
+    /// of the lockfile to the sandbox, up to the time of the wake that `began` (issue #51): its
+    /// downloads go to `report`.
     ///
     /// Returns the outcome of the attempt when the seed or the baseline fails: the attempt fails
     /// without starting, and the retry rule of the state machine decides.
@@ -185,7 +187,14 @@ where
             WorkspaceOrigin::Host => None,
             WorkspaceOrigin::Empty => Some(self.seed_workspace().await?),
         };
-        // The seed may have stored the base of the run: a failure keeps it.
+        // The gate file is read once the archive of the commit was downloaded: GitHub answers 404
+        // for a commit that does not exist, as for a missing file.
+        let gates = match &seed {
+            Some(Ok(_)) => Some(self.read_hard_gates().await?),
+            Some(Err(_)) | None => None,
+        };
+        // The seed may have stored the base of the run, and the gate file where the commands of
+        // the hard gates come from: a failure keeps them.
         let snapshot = &self.ports.store.load()?;
         let seed = match seed {
             Some(Err(message)) => {
@@ -195,6 +204,9 @@ where
             Some(Ok(seed)) => Some(seed),
             None => None,
         };
+        if let Some(Err(message)) = gates {
+            return Ok(Some(self.failed(dispatch, snapshot, None, message)));
+        }
         if let Some(seed) = &seed {
             let prefetch = Prefetch {
                 registry: self.ports.registry,
@@ -304,6 +316,79 @@ where
             .seed(&base.commit, archive)
             .await
             .map_err(|error| error.to_string()))
+    }
+
+    /// Reads the gate file of the managed repository at the commit of the base, once per run, and
+    /// stores where the commands of the format, lint and test hard gates come from (issue #88).
+    ///
+    /// - A file that [`hard_gates::parse`] accepts: its commands.
+    /// - No file at that commit: the commands of the settings.
+    /// - A file that is invalid, or a read that fails: the attempt fails with the reason, and
+    ///   nothing is stored. The retries of the state machine apply, then the run escalates. The
+    ///   commands of the settings never replace an invalid file.
+    ///
+    /// The outer error is the storage; the inner one says why the read failed.
+    async fn read_hard_gates(&self) -> Result<Result<(), String>, LoopError> {
+        let snapshot = self.ports.store.load()?;
+        let Some(mut context) = snapshot.context else {
+            return Ok(Err("the run has no context".to_owned()));
+        };
+        if context.hard_gates.is_some() {
+            return Ok(Ok(()));
+        }
+        let Some(base) = context.base.clone() else {
+            return Ok(Err(
+                "the run has no base to read the gate file at".to_owned()
+            ));
+        };
+        let managed = match context.intent.managed_repository() {
+            Ok(managed) => managed,
+            Err(message) => return Ok(Err(message)),
+        };
+        let request = GitHubRead {
+            run_id: &context.intent.run_id,
+            managed: &managed,
+        };
+        let file = match self
+            .ports
+            .github
+            .hard_gate_file(&request, &base.commit, self.ports.clock.now())
+            .await
+        {
+            Ok(file) => file,
+            Err(error) => {
+                return Ok(Err(format!(
+                    "cannot read {HARD_GATES_PATH} of {managed} at commit {}: {error}",
+                    base.commit
+                )));
+            }
+        };
+        let gates = match file {
+            None => {
+                tracing::info!(
+                    repository = %managed,
+                    commit = %base.commit,
+                    "the repository has no gate file: the commands of the settings apply"
+                );
+                GateCommands::Settings
+            }
+            Some(bytes) => match hard_gates::parse(&bytes) {
+                Ok(commands) => GateCommands::Repository(commands),
+                Err(error) => {
+                    return Ok(Err(format!(
+                        "{HARD_GATES_PATH} of {managed} at commit {} is invalid: {error} (issue \
+                         #88)",
+                        base.commit
+                    )));
+                }
+            },
+        };
+        context.hard_gates = Some(gates);
+        self.ports.store.commit(&Commit {
+            context: Some(context),
+            ..Commit::default()
+        })?;
+        Ok(Ok(()))
     }
 
     /// The job of a sandbox command, if the attempt runs one: a hard gate other than the secret
@@ -795,11 +880,26 @@ where
         started: &Started,
         snapshot: &Snapshot,
     ) -> Outcome {
-        let Some(argv) = self.settings.hard_gates.of(gate) else {
-            let message =
-                format!("no command is configured for the {gate:?} hard gate (issue #24)");
+        let gates = snapshot
+            .context
+            .as_ref()
+            .and_then(|context| context.hard_gates.as_ref())
+            .unwrap_or(&GateCommands::Settings);
+        let Some(argv) = gates.of(&self.settings.hard_gates, gate) else {
+            let message = format!(
+                "no command is configured for the {gate:?} hard gate: the settings name none, and \
+                 no {HARD_GATES_PATH} of the managed repository replaces them (issue #88)"
+            );
             return self.failed(dispatch, snapshot, None, message);
         };
+        // The commands of the repository pass the command allowlist again, right before they run.
+        // The commands of the settings are the operator's, as the image is.
+        if let GateCommands::Repository(_) = gates
+            && let Err(error) = hard_gates::check_gate_command(gate, argv)
+        {
+            let message = format!("{HARD_GATES_PATH}: {error}");
+            return self.failed(dispatch, snapshot, None, message);
+        }
         let Some(job) = started.job.clone() else {
             let message = "the hard gate has no job id".to_owned();
             return self.failed(dispatch, snapshot, None, message);
