@@ -47,7 +47,8 @@ pub struct Settings {
     pub context_limit: OutputLimit,
     /// The limits of the sandbox calls, and the rate that turns their run time into a cost.
     pub sandbox: SandboxSettings,
-    /// The command of each hard gate that runs in the sandbox.
+    /// The command of each hard gate that runs in the sandbox, when the managed repository has no
+    /// gate file (issue #88).
     #[serde(default)]
     pub hard_gates: HardGateCommands,
     /// The rubric of each decision gate.
@@ -271,8 +272,10 @@ impl SandboxSettings {
 
 /// The argv of the format, lint and test hard gates, which run in the sandbox.
 ///
-/// A gate with no command fails its `CallSandbox` with a clear error: no default runs in its place.
-/// Where a managed repository declares its commands is open (issue #24).
+/// A managed repository declares them in its gate file, which the loop reads at the commit of the
+/// base of the run ([`crate::hard_gates`], issue #88). The settings hold them for a repository with
+/// no gate file. A gate with no command fails its `CallSandbox` with a clear error: no default runs
+/// in its place.
 ///
 /// The secret scan has no command here (issue #9). The sandbox agent runs gitleaks with an argv
 /// and a configuration fixed in its image, on the stored patch: an argv from the settings or from

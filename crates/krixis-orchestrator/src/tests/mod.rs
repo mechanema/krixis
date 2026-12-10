@@ -10,6 +10,7 @@ mod crash;
 mod events;
 mod gateway;
 mod github;
+mod hard_gates;
 pub(crate) mod harness;
 mod prefetch;
 mod run;

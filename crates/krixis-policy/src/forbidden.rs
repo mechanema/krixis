@@ -18,7 +18,7 @@ use crate::path::{PathError, RepoPath};
 /// Each entry is a row of the table of section 7, "Forbidden Paths", in its order. An intent adds
 /// patterns with its own `forbidden_paths`, and cannot remove an entry: [`ForbiddenPaths`] always
 /// checks every one. Only an [`Override`] lifts an entry, for one path and one run.
-pub const BUILT_IN_FORBIDDEN_PATHS: [&str; 22] = [
+pub const BUILT_IN_FORBIDDEN_PATHS: [&str; 23] = [
     ".git/**",
     ".gitmodules",
     "**/.gitattributes",
@@ -41,6 +41,7 @@ pub const BUILT_IN_FORBIDDEN_PATHS: [&str; 22] = [
     "**/Cargo.lock",
     "**/.gitleaks.toml",
     "**/.gitleaksignore",
+    ".krixis/hard-gates.json",
 ];
 
 /// How the forbidden lists match: they fold case.

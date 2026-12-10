@@ -212,6 +212,18 @@ impl GitHubWriter for GitHubPort {
         }
     }
 
+    async fn hard_gate_file(
+        &self,
+        request: &ReadRequest<'_>,
+        commit: &str,
+        now: Timestamp,
+    ) -> Result<Option<Vec<u8>>, GitHubError> {
+        match &self.client {
+            Ok(client) => client.hard_gate_file(request, commit, now).await,
+            Err(reason) => Err(GitHubError::NotConfigured(reason.clone())),
+        }
+    }
+
     async fn write(
         &self,
         request: &WriteRequest<'_>,

@@ -11,6 +11,7 @@ use krixis_core::units::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::github::RunBase;
+use crate::hard_gates::GateCommands;
 use crate::intent::Intent;
 
 /// The loop's own data about a run, stored next to the state in the same commits.
@@ -39,6 +40,12 @@ pub struct RunContext {
     /// its branch (issue #7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<RunBase>,
+    /// Where the commands of the format, lint and test hard gates come from: the gate file of the
+    /// managed repository at the commit of the base, read once after the seed, or the settings
+    /// when the repository has none (issue #88). `None` until the seed, and for a host that seeds
+    /// its workspace itself: the settings apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_gates: Option<GateCommands>,
     /// The author and committer date of the commit of the run, fixed before the first attempt of
     /// the push, so that a retry builds the same commit (issue #7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,6 +66,7 @@ impl RunContext {
             findings: Vec::new(),
             baseline: None,
             base: None,
+            hard_gates: None,
             committed_at: None,
             last_error: None,
         }

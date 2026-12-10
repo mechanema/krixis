@@ -218,16 +218,17 @@ tool errors ([strands-factory metrics]). Krixis needs those too, and adds the ou
 
 ## Hard Gates per Repository
 
-Each target repository configures its own hard gates. No issue tracks this yet.
+Each target repository configures its own hard gates, in its gate file `.krixis/hard-gates.json` ([#88],
+[Gate File](specification.md#gate-file)). The work spans phase 1 to phase 3.
 
-- The control plane reads the gate configuration from the target repository's default branch, at the commit it
-  downloads for the run ([#7]). It never reads it from the branch the agent modified, so the agent cannot rewrite its
-  own gates.
-- In phase 1 and phase 2, that commit is the fixture or the snapshot the run starts from.
-- In the MVP, the configuration lists cargo commands, for example format, lint and tests. Other languages come later.
-- Proposal: the configuration file joins the built-in forbidden paths of [#11], so a run cannot change it in a pull
-  request.
-- The file name and its format are not decided.
+- The control plane reads the gate file from the target repository's default branch, at the commit it downloads for
+  the run ([#7]). It never reads it from the branch the agent modified, so the agent cannot rewrite its own gates.
+- In phase 1, the local runner reads no gate file: it stops before the hard gates, and its settings hold the commands.
+- In the MVP, the file lists the cargo commands of the format, lint and test gates, in JSON. Each command must pass the
+  command allowlist of [#12]. Other languages come later.
+- The gate file is a built-in forbidden path of [#11], so a run cannot change it in a pull request.
+- A repository with no gate file gets the commands of the settings, so a deployment can run first with them. An invalid
+  file fails the run with its reason.
 
 ## Dependency Table
 
@@ -268,8 +269,7 @@ implements.
 **Work with no issue yet:**
 
 - the `krixis-ingress` Worker: [#13] closed with [ADR-0003] (phase 2);
-- the deployment of the run's Durable Object, the Container and the storage on Cloudflare (phase 2);
-- the hard gates configured per repository (phase 1 to phase 3).
+- the deployment of the run's Durable Object, the Container and the storage on Cloudflare (phase 2).
 
 ## Risks and Open Points
 
@@ -288,7 +288,10 @@ implements.
 - **Role names on GitHub.** The ingress reads the sender's role, and [ADR-0003] leaves the exact role names to confirm.
   Until they are confirmed, phase 2 can rely on the static allow-list.
 - **Removing the label.** Whether removing `krixis/run` cancels a run is left open by [ADR-0003], [#16] and [#19].
-- **Gate configuration.** Its file name, its format, and whether it joins the built-in forbidden paths ([#11]) are open.
+- **Gate configuration.** Decided in [#88]: `.krixis/hard-gates.json`, in JSON, a built-in forbidden path. The
+  command allowlist refuses `cargo clippy -- -D warnings`, so a strict lint gate needs the `[lints]` table of
+  `Cargo.toml`. `Cargo.toml` is not a forbidden path: a run can lower these levels for its own lint gate
+  ([Gate File](specification.md#gate-file)).
 - **Reference set.** Where it lives (in this repository or in a fixture repository) and who labels the expected
   verdicts are open.
 
@@ -352,3 +355,4 @@ Checked on 2026-12-02:
 [#52]: https://github.com/mechanema/krixis/issues/52
 [#55]: https://github.com/mechanema/krixis/issues/55
 [#82]: https://github.com/mechanema/krixis/issues/82
+[#88]: https://github.com/mechanema/krixis/issues/88

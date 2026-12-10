@@ -124,6 +124,16 @@
 //! seeded the workspace. A host that seeded its workspace itself ([`WorkspaceOrigin::Host`], the
 //! local runner) reads nothing from GitHub.
 //!
+//! # The commands of the hard gates
+//!
+//! Issue #88, section 7 of the specification, "Gate File". Once the workspace is seeded, the loop
+//! reads the gate file of the managed repository, [`hard_gates::HARD_GATES_PATH`], at the commit
+//! of the base, through the GitHub port: never from the workspace, which the agent changes. Each
+//! command must pass the command allowlist of `krixis-policy`, when the file is read and again
+//! right before it runs. A repository with no gate file gets [`Settings::hard_gates`]; an invalid
+//! file fails the command with its reason. The run keeps the result with its context, as
+//! [`hard_gates::GateCommands`]. A host that seeded its workspace itself reads no gate file.
+//!
 //! # What is not built yet
 //!
 //! - A summary of the old turns of a conversation (issue #22): the conversation keeps every turn,
@@ -143,6 +153,7 @@ mod execute;
 pub mod final_diff;
 pub mod gateway;
 pub mod github;
+pub mod hard_gates;
 mod index;
 mod intent;
 pub mod layout;

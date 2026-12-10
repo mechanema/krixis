@@ -51,9 +51,9 @@ Note the **client ID** of the App, not its App ID: it is the `iss` claim of the 
 recommends it ([GitHub: generating a JWT]).
 
 The permissions of an App apply to every installation. The installation on the managed repositories also grants
-"Contents" write, which Krixis never asks for there: it asks there for "Contents" read only, to read the base of a run
-and the tarball of its target commit. Each token names the permissions of its write or its read, and the client refuses
-a token that has more.
+"Contents" write, which Krixis never asks for there: it asks there for "Contents" read only, to read the base of a run,
+the tarball of its target commit, and the gate file `.krixis/hard-gates.json` at that commit. Each token names the
+permissions of its write or its read, and the client refuses a token that has more.
 
 ### 2. Convert the Private Key and Store It
 
