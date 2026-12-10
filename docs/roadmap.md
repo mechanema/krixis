@@ -60,7 +60,7 @@ The MVP ends with phase 4. Nothing widens its scope before phase 4 reports its f
 | Phase                                                         | Ends with                                                                        | Issues                                                                                        |
 | ------------------------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | [1. Walking skeleton](#phase-1-walking-skeleton)              | `krixis run --local` turns a fixture intent into a patch, offline, in CI         | [#19], [#18], [#40], [#55], [#41], [#8], [#9], [#10], [#11], [#12], [#6], [#52], [#33], [#23] |
-| [2. On Cloudflare](#phase-2-on-cloudflare-behind-the-ingress) | A label on an issue of a test repository produces a patch in R2                  | [#13], [#20], [#21], [#22], [#51]                                                             |
+| [2. On Cloudflare](#phase-2-on-cloudflare-behind-the-ingress) | A label on an issue of a test repository produces a patch in R2                  | [#13], [#20], [#21], [#22], [#51], [#82]                                                      |
 | [3. Security](#phase-3-security-and-the-first-pull-request)   | A label on an issue of the managed repository opens a pull request from the fork | [#15], [#7], [#14], [#16], [#17]                                                              |
 | [4. Evaluation](#phase-4-evaluation-harness)                  | One command replays the reference set and reports the metrics                    | [#34], [#50]                                                                                  |
 
@@ -124,6 +124,8 @@ GitHub until phase 3.
 4. Respect the Worker limits in Wasm ([#21]) and offload large tool outputs to R2 ([#22]).
 5. Give the sandbox a controlled path to fetch the dependencies of a build ([#51]): the crate prefetch, decided and
    built in [#51].
+6. Put a Rust toolchain in the sandbox image ([#82]), so that the commands of the Coder and the format, lint and test
+   hard gates build in the sandbox, offline, against the crates of the prefetch.
 
 **Done when:**
 
@@ -254,6 +256,7 @@ implements.
 | [#21] | Worker limits in Wasm                          | None                                                       | Open   | 2     |
 | [#22] | Agent context in R2                            | [#5]                                                       | Open   | 2     |
 | [#51] | Sandbox egress: the crate prefetch             | None                                                       | Open   | 2     |
+| [#82] | Rust toolchain in the sandbox image            | [#51]                                                      | Open   | 2     |
 | [#15] | Fork and GitHub App tokens                     | [#13]                                                      | Open   | 3     |
 | [#7]  | Git credentials out of the sandbox             | [#5], [#15]                                                | Open   | 3     |
 | [#14] | `managed_repositories` and daily write cap     | [#15]                                                      | Open   | 3     |
@@ -272,10 +275,16 @@ implements.
 
 - **Dependencies for cargo with internet off.** The sandbox starts with internet access off ([#6]). The crate prefetch
   of [#51] puts the crates of crates.io that the lockfile lists in the sandbox before any command runs, and the
-  container stays offline ([Sandbox Egress](specification.md#sandbox-egress)). Gaps remain, with no issue yet. The
-  image has no Rust toolchain, so no build runs in the sandbox before it gets one: this can block the end of phase 2.
-  Git dependencies, and a lockfile outside the root of the workspace, are not fetched: such a repository must vendor
-  its dependencies.
+  container stays offline ([Sandbox Egress](specification.md#sandbox-egress)). The image holds a Rust toolchain since
+  [#82], and a build runs in the sandbox against these crates: checked under `wrangler dev`. Gaps remain, with no issue
+  yet. Git dependencies, and a lockfile outside the root of the workspace, are not fetched: such a repository must
+  vendor its dependencies. The toolchain is Rust 1.100.1 only, with no rustup: a repository that needs another release,
+  target or component fails its build.
+- **Size of the sandbox.** The toolchain made the image grow from 208 MiB to 1,023 MiB once unpacked, measured on
+  2026-12-10 ([how-to: sandbox container]). A deployed container gets the instance type
+  `lite` by default, whose 2 GB of disk is also the image size limit, with 256 MiB of memory
+  ([Containers](specification.md#containers)). The deployment of phase 2 must choose an instance type that builds a
+  real repository.
 - **Role names on GitHub.** The ingress reads the sender's role, and [ADR-0003] leaves the exact role names to confirm.
   Until they are confirmed, phase 2 can rely on the static allow-list.
 - **Removing the label.** Whether removing `krixis/run` cancels a run is left open by [ADR-0003], [#16] and [#19].
@@ -342,3 +351,4 @@ Checked on 2026-12-02:
 [#51]: https://github.com/mechanema/krixis/issues/51
 [#52]: https://github.com/mechanema/krixis/issues/52
 [#55]: https://github.com/mechanema/krixis/issues/55
+[#82]: https://github.com/mechanema/krixis/issues/82

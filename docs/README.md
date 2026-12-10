@@ -40,7 +40,8 @@ Task-oriented guides for specific goals.
 - [Shut off the factory](how-to/shut-off-the-factory.md): turn the global kill switch on, wait until every run is
   suspended, cut the credentials of the factory, and turn it back on
 - [Check the sandbox Container under wrangler dev](how-to/check-the-sandbox-container.md): start the sandbox in a
-  local Docker engine, run the smoke probes through the agent, and see that a request to the internet gets no answer
+  local Docker engine, run the smoke probes through the agent, build a Rust fixture offline with the toolchain of the
+  image, and see that a request to the internet gets no answer
 
 ## Reference
 

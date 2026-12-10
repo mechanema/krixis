@@ -59,6 +59,9 @@ worker = { version = "0.9.0", features = ["d1", "queue"] }
 pollster = "1.0.3"
 # Assertions that print a readable diff.
 similar-asserts = "2.0.0"
+# The directory where a test builds the Rust fixture of the smoke probes (issue #82): the version that the other
+# crates of the workspace pin.
+tempfile = "3.27.0"
 
 [lints]
 workspace = true
