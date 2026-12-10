@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.5.0](https://github.com/mechanema/krixis/compare/krixis-v0.4.0...krixis-v0.5.0) (2026-12-10)
+
+
+### 🚀 Features
+
+* add a hash-chained audit trail and a retention per data kind ([#77](https://github.com/mechanema/krixis/issues/77)) ([65ee707](https://github.com/mechanema/krixis/commit/65ee707c46c063c773de60d35622cfb5a40b59fe)), closes [#17](https://github.com/mechanema/krixis/issues/17)
+* compile the rubrics, bound artifact bodies and budget the workers ([#79](https://github.com/mechanema/krixis/issues/79)) ([11a7c54](https://github.com/mechanema/krixis/commit/11a7c547563ecd7d4654f3dbe4bb040c49106aec)), closes [#21](https://github.com/mechanema/krixis/issues/21)
+* index each run in D1 on every state change ([#75](https://github.com/mechanema/krixis/issues/75)) ([8168c2e](https://github.com/mechanema/krixis/commit/8168c2e645dc40c69799b3c103400c72d09cdaa5)), closes [#74](https://github.com/mechanema/krixis/issues/74)
+* offload large tool outputs to R2 and read them back by range ([#78](https://github.com/mechanema/krixis/issues/78)) ([3308cb8](https://github.com/mechanema/krixis/commit/3308cb89aba2cdd4d3de8429b56260aac39e61b9)), closes [#22](https://github.com/mechanema/krixis/issues/22)
+* **sandbox:** add a pinned Rust toolchain to the sandbox image ([#85](https://github.com/mechanema/krixis/issues/85)) ([eb439c7](https://github.com/mechanema/krixis/commit/eb439c79a132d6f17bd5d4b24c0f388ea8b7a46e)), closes [#82](https://github.com/mechanema/krixis/issues/82)
+* **sandbox:** check the sandbox container under wrangler dev ([#80](https://github.com/mechanema/krixis/issues/80)) ([80cd6ab](https://github.com/mechanema/krixis/commit/80cd6ab0a0276972bab3f56f6f0e3b4db8dae5be)), closes [#52](https://github.com/mechanema/krixis/issues/52)
+* **sandbox:** prefetch the crates of the lockfile ([#83](https://github.com/mechanema/krixis/issues/83)) ([05455fc](https://github.com/mechanema/krixis/commit/05455fce8b25c30c93fce073519f7f08d218b5cd)), closes [#51](https://github.com/mechanema/krixis/issues/51)
+
+
+### 🐛 Bug Fixes
+
+* **sandbox:** turn off the colors of the cargo that the crate test runs ([#84](https://github.com/mechanema/krixis/issues/84)) ([c008407](https://github.com/mechanema/krixis/commit/c0084078b4979c98998e1de7cf6830c94dc7e9c5))
+
+
+### 📚 Documentation
+
+* **spec:** compare the sandbox egress options ([#81](https://github.com/mechanema/krixis/issues/81)) ([489552a](https://github.com/mechanema/krixis/commit/489552a52a729fc855b0fb975efae49d962e5fff)), closes [#51](https://github.com/mechanema/krixis/issues/51)
+
 ## [0.4.0](https://github.com/mechanema/krixis/compare/krixis-v0.3.0...krixis-v0.4.0) (2026-12-08)
 
 
