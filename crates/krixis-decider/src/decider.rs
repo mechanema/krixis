@@ -24,8 +24,10 @@ pub enum DecideError {
     /// The cache key could not be computed.
     #[error("cannot compute the decision cache key")]
     CacheKey(#[from] CanonicalJsonError),
-    /// The call to the Decision Model failed or timed out.
-    #[error("the call to the Decision Model failed")]
+    /// The call to the Decision Model failed or timed out. The message of the transport holds no
+    /// credential and no byte of the reply, so the error shows it: the run context and the logs
+    /// then name the reason, such as a gateway that is not configured.
+    #[error("the call to the Decision Model failed: {0}")]
     Transport(#[from] TransportError),
     /// The reply is not a JSON object, for example a reply cut off before its end.
     #[error("the reply of the Decision Model is not a JSON object")]

@@ -227,7 +227,11 @@ fn a_failed_call_is_an_error_not_an_answer() {
     ))])));
 
     match result {
-        Err(DecideError::Transport(error)) => assert_eq!(error.message(), "timed out after 30 s"),
+        Err(error @ DecideError::Transport(_)) => assert_eq!(
+            error.to_string(),
+            "the call to the Decision Model failed: timed out after 30 s",
+            "the error should name the reason of the transport"
+        ),
         other => panic!("a failed call should be a transport error, not {other:?}"),
     }
 }

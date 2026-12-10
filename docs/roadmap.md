@@ -41,7 +41,7 @@ The MVP is the smallest factory that opens a verified pull request a human can m
 - **Pull requests from a fork.** The factory pushes to its own fork with a GitHub App installation token minted for each
   run. A human must approve every pull request ([#15]).
 - **Deciders.** The mock decider for tests, and the fallback decider on a generative model with constrained decoding
-  ([#8]).
+  ([#8]), which the run's Durable Object calls through AI Gateway ([#86]).
 
 **Out of the MVP:**
 
@@ -60,7 +60,7 @@ The MVP ends with phase 4. Nothing widens its scope before phase 4 reports its f
 | Phase                                                         | Ends with                                                                        | Issues                                                                                        |
 | ------------------------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | [1. Walking skeleton](#phase-1-walking-skeleton)              | `krixis run --local` turns a fixture intent into a patch, offline, in CI         | [#19], [#18], [#40], [#55], [#41], [#8], [#9], [#10], [#11], [#12], [#6], [#52], [#33], [#23] |
-| [2. On Cloudflare](#phase-2-on-cloudflare-behind-the-ingress) | A label on an issue of a test repository produces a patch in R2                  | [#13], [#20], [#21], [#22], [#51], [#82]                                                      |
+| [2. On Cloudflare](#phase-2-on-cloudflare-behind-the-ingress) | A label on an issue of a test repository produces a patch in R2                  | [#13], [#20], [#21], [#22], [#51], [#82], [#86]                                               |
 | [3. Security](#phase-3-security-and-the-first-pull-request)   | A label on an issue of the managed repository opens a pull request from the fork | [#15], [#7], [#14], [#16], [#17]                                                              |
 | [4. Evaluation](#phase-4-evaluation-harness)                  | One command replays the reference set and reports the metrics                    | [#34], [#50]                                                                                  |
 
@@ -126,6 +126,8 @@ GitHub until phase 3.
    built in [#51].
 6. Put a Rust toolchain in the sandbox image ([#82]), so that the commands of the Coder and the format, lint and test
    hard gates build in the sandbox, offline, against the crates of the prefetch.
+7. Give the decision gates of the run's Durable Object the fallback decider, through the AI Gateway of the agent loop,
+   with the rubrics compiled from the repository ([#86]).
 
 **Done when:**
 
@@ -258,6 +260,7 @@ implements.
 | [#22] | Agent context in R2                            | [#5]                                                       | Open   | 2     |
 | [#51] | Sandbox egress: the crate prefetch             | None                                                       | Open   | 2     |
 | [#82] | Rust toolchain in the sandbox image            | [#51]                                                      | Open   | 2     |
+| [#86] | Fallback decider through AI Gateway            | None                                                       | Open   | 2     |
 | [#15] | Fork and GitHub App tokens                     | [#13]                                                      | Open   | 3     |
 | [#7]  | Git credentials out of the sandbox             | [#5], [#15]                                                | Open   | 3     |
 | [#14] | `managed_repositories` and daily write cap     | [#15]                                                      | Open   | 3     |
@@ -355,4 +358,5 @@ Checked on 2026-12-02:
 [#52]: https://github.com/mechanema/krixis/issues/52
 [#55]: https://github.com/mechanema/krixis/issues/55
 [#82]: https://github.com/mechanema/krixis/issues/82
+[#86]: https://github.com/mechanema/krixis/issues/86
 [#88]: https://github.com/mechanema/krixis/issues/88

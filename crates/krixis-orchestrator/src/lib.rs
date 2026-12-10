@@ -102,6 +102,14 @@
 //! The repository, the issue and the base of the run come from its intent, which the queue
 //! consumer fills (issue #20): a run without them fails its writes with a clear error.
 //!
+//! # The fallback decider
+//!
+//! [`decider::MessagesTransport`] is the transport of `krixis_decider::FallbackDecider` over a
+//! [`krixis_agent::ModelClient`] (issue #86): one Anthropic Messages request per decision, with the
+//! JSON Schema of the rubric in `output_config.format`. The Worker sends it through
+//! [`gateway::GatewayClient`], with the model of [`Settings::decider`], and fills
+//! [`Settings::rubrics`] with [`Rubrics::compiled`].
+//!
 //! # The context of the agents
 //!
 //! Issue #22, section 11 of the specification, "Agent Context". A tool output above
@@ -148,6 +156,7 @@ extern crate alloc;
 mod agent_context;
 mod comments;
 mod context;
+pub mod decider;
 mod error;
 mod execute;
 pub mod final_diff;

@@ -42,11 +42,13 @@ pub struct MessagesRequest {
     pub max_tokens: u32,
     /// The system prompt.
     pub system: String,
-    /// The tools that the model may call.
+    /// The tools that the model may call. A request with none, such as the request of the fallback
+    /// decider, sends no `tools` field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDefinition>,
     /// The conversation so far. It starts and ends with a user message.
     pub messages: Vec<Message>,
-    /// The effort of the model, when it is set.
+    /// The effort of the model and the format of its reply, when either is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_config: Option<OutputConfig>,
 }
@@ -73,7 +75,8 @@ pub struct Message {
 
 impl Message {
     /// A user message with one text block.
-    pub(crate) fn user_text(text: &str) -> Self {
+    #[must_use]
+    pub fn user_text(text: &str) -> Self {
         Self {
             role: Role::User,
             content: vec![json!({ "type": "text", "text": text })],
@@ -92,10 +95,34 @@ pub enum Role {
 }
 
 /// The `output_config` of a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct OutputConfig {
-    /// How much the model thinks and how many tokens it spends.
-    pub effort: Effort,
+    /// How much the model thinks and how many tokens it spends. `None` keeps the default of the
+    /// model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    /// The format of the reply. `None` lets the model answer in free text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<OutputFormat>,
+}
+
+/// The format of a reply: structured outputs (`output_config.format`).
+///
+/// The model returns one JSON object that follows the schema, in the text block of the reply. The
+/// API compiles the schema into a grammar and constrains the decoding with it. A refusal
+/// (`stop_reason: "refusal"`) or a reply cut at `max_tokens` may not follow the schema.
+///
+/// Reference: <https://platform.claude.com/docs/en/build-with-claude/structured-outputs>, checked
+/// on 2026-12-10. The schema may use `enum` on strings, `required` and `additionalProperties:
+/// false`, which every object must set; it may not use numeric constraints such as `minimum`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OutputFormat {
+    /// `{"type": "json_schema", "schema": ...}`: a JSON object that follows `schema`.
+    JsonSchema {
+        /// The JSON Schema of the reply.
+        schema: Value,
+    },
 }
 
 /// The effort of the model. Which levels a model accepts, and its default, depend on the model.
@@ -285,7 +312,46 @@ mod tests {
     use serde_json::json;
     use similar_asserts::assert_eq;
 
-    use super::{MessagesResponse, StopReason, Usage};
+    use super::{
+        Effort, Message, MessagesRequest, MessagesResponse, OutputConfig, OutputFormat, StopReason,
+        Usage,
+    };
+
+    #[test]
+    fn a_json_schema_format_goes_in_the_output_config_and_no_tools_field_is_sent() {
+        let request = MessagesRequest {
+            model: "claude-opus-5-5".to_owned(),
+            max_tokens: 16_000,
+            system: "Answer.".to_owned(),
+            tools: Vec::new(),
+            messages: vec![Message::user_text("Questions")],
+            output_config: Some(OutputConfig {
+                effort: Some(Effort::Low),
+                format: Some(OutputFormat::JsonSchema {
+                    schema: json!({"type": "object", "additionalProperties": false}),
+                }),
+            }),
+        };
+
+        let body = serde_json::to_value(&request).expect("should write a request");
+
+        assert_eq!(
+            body,
+            json!({
+                "model": "claude-opus-5-5",
+                "max_tokens": 16_000,
+                "system": "Answer.",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Questions"}]}],
+                "output_config": {
+                    "effort": "low",
+                    "format": {
+                        "type": "json_schema",
+                        "schema": {"type": "object", "additionalProperties": false}
+                    }
+                }
+            })
+        );
+    }
 
     #[test]
     fn every_documented_stop_reason_round_trips() {
