@@ -772,7 +772,9 @@ Hard gates run first. Decision gates only run on what the hard gates let through
 | Secret scan | gitleaks, on the added lines. A Decision Model question on secrets may stay, as a second layer only ([#9]).             | Sandbox       |
 | Final diff  | `krixis-policy` checks the paths and file modes of the final diff ([#10]).                                              | Control plane |
 
-- For the MVP, the format, lint and test commands are those of a Rust project, through `cargo` ([#24]).
+- For the MVP, the format, lint and test commands are those of a Rust project, through `cargo` ([#24]). The sandbox
+  image holds the toolchain that they run: rustc, cargo and rust-std, and rustfmt and Clippy for `cargo fmt` and
+  `cargo clippy` ([#82], [Containers](#containers)).
 - [#24] proposes to make these commands configurable per managed repository. Krixis reads them from the default
   branch only, never from the branch the agent changed. The secret scan has no command to configure: see below.
 - The first four gates run in the sandbox. The patch is taken first: `Coding` ends with the patch of the iteration,
@@ -1027,8 +1029,9 @@ egress does ([#51]).
 | `sed`                                     |                                                            | `-i`, `--in-place`, `-f`, `--file`                                                         | Yes    | The script runs commands, reads and writes files: GNU sed has the `e`, `r` and `w` commands, which `--sandbox` turns off. `-f` reads the script from a file, out of the watchdog's sight, and `-i` edits files in place, outside the forbidden paths check of `write_file` ([sed(1)]).          |
 
 The `find`, `rg` and `sed` rows, and the reason to leave out `git`, cite the manual pages of Debian trixie, the base of
-the sandbox image ([#6]). The image installs git and the Debian base tools, not `cargo` or `rg` yet: the table lists
-what the Coder needs.
+the sandbox image ([#6]). The image installs git, the Debian base tools and Rust 1.100.1 ([#82]): `cargo`, and the
+`rustc` and `rustdoc` that it runs, with rustfmt for `cargo fmt` and Clippy for `cargo clippy`. So each `cargo` rule of
+the table runs in the sandbox. The image does not install `rg` yet: the table lists what the Coder needs.
 
 ### Decision Gates
 
@@ -2129,6 +2132,30 @@ Decided by [ADR-0002]. Proposed in [#6].
 - The image sets `HOME` to `/home/sandbox` and `CARGO_HOME` to `/home/sandbox/.cargo`, and the jobs inherit both. Its
   `CMD` passes `--cargo-home /home/sandbox/.cargo` to the agent, which writes the `config.toml` of that Cargo home
   ([Sandbox Egress](#sandbox-egress)).
+- The image holds Rust 1.100.1, the latest stable release on 2026-12-10, in `/usr/local/rust` ([#82]). It installs the
+  components of the minimal profile of rustup for x86_64 Linux, `rustc`, `cargo` and `rust-std`, and two more:
+  `rustfmt` and `clippy`, which the format and lint hard gates run through `cargo fmt` and `cargo clippy`. The minimal
+  profile also lists `rust-mingw`, which only Windows hosts install ([Rust 1.100.1 manifest]).
+- The Dockerfile fetches each component archive from `static.rust-lang.org`, and checks it against a SHA-256 that it
+  pins: the one of the `.sha256` file next to the archive, which the manifest of the release gives too. A changed
+  archive fails the build. Every component installs in the one
+  prefix, so that `cargo-clippy` finds `clippy-driver` next to it, and the drivers find `librustc_driver` in `../lib`.
+- The toolchain belongs to root, and the user `sandbox` can write none of it: code of a change cannot replace the
+  `cargo` or the `rustc` that a later hard gate runs. The build of the image fails on an entry of `/usr/local/rust`
+  that root does not own, or that its group or others can write. The official Rust images are no base for it: they
+  run `chmod -R a+w` on their toolchain ([docker-rust Dockerfile]).
+- The image installs no rustup. A `rust-toolchain.toml` of a repository selects nothing: every build uses 1.100.1,
+  and no build tries to fetch another toolchain with internet access off. A repository that needs another release, a
+  nightly feature or another target fails its build, with the error of rustc.
+- `rustc` links through `cc`, as on the official Rust images: the image installs `gcc` and `libc6-dev` from Debian.
+- `PATH` lists `/usr/local/rust/bin` first and `/home/sandbox/.cargo/bin` last. Cargo looks for an external
+  subcommand, such as `cargo-clippy` or `cargo-fmt`, in the `bin` directory of its Cargo home before `PATH`, unless
+  `PATH` lists that directory ([cargo `search_directories`]). The user `sandbox` can write there: with that directory
+  last, a `cargo-clippy` that code of a change writes there does not replace the one of the toolchain.
+- Code of a change still controls what a later `cargo` command runs: it runs as `sandbox`, which owns the Cargo home and
+  the workspace, so it can write a `config.toml` there. An alias of that file replaces an external subcommand such as
+  `clippy`, with a warning only ([cargo `expand_aliases`]), and `build.rustc-wrapper` names a program that cargo runs
+  ([Cargo configuration]). It is the open point of [#9]: a process of the same user can forge the verdict of a gate.
 
 **Under `wrangler dev`.** Checked in [#52], on 2026-12-09, with wrangler 4.170.0 and Docker 29.5.2 on an arm64 host.
 The steps are in [how-to: sandbox container].
@@ -2151,11 +2178,24 @@ The steps are in [how-to: sandbox container].
   and an outbound intercept was not checked.
 - The container runs as the user `sandbox`, with the capability `SYS_ADMIN` and the device `/dev/fuse`: `wrangler dev`
   adds both for FUSE, and warns about them ([Containers local development]).
+- For [#82], on 2026-12-10, with the same versions: the toolchain job of the smoke probes found `cargo`, `rustc`,
+  `cargo-fmt` and `cargo-clippy` in `/usr/local/rust/bin`, Rust 1.100.1, and `cc` of gcc 14.2.0. It found no entry of
+  `/usr/local/rust` that root does not own or that others can write. A build of the image with no cache took 6 minutes
+  1 second under emulation, 5 minutes 42 seconds of it the build of the agent, next to which the stages of the
+  toolchain ran. The image grew from 208 MiB to 1,023 MiB once unpacked, 623 MiB of it the toolchain, and from 74 MB
+  to 380 MB compressed ([how-to: sandbox container]).
+
+**On a deployed container.** Not checked. `wrangler.jsonc` sets no `instance_type`, so a deployed sandbox gets the
+default, `lite`: 1/16 vCPU, 256 MiB of memory and 2 GB of disk. The image size limit is the disk of the instance type
+([Containers: limits]). The image fits it, 1,023 MiB once unpacked, but whether the image counts against the disk
+of a running container was not checked. A build of a real repository with 256 MiB of memory was not tried, and the crates of
+a boot share that disk: their cap is 2 GiB ([Sandbox Egress](#sandbox-egress)). The deployment of the run's Durable
+Object chooses the instance type ([roadmap]).
 
 ### Sandbox Egress
 
 Decided in [#51]: the crate prefetch, option 2 of the comparison below, which is the reason of the decision. Built in
-[#51]. The Rust toolchain of the image is a separate issue.
+[#51]. The Rust toolchain of the image came with [#82]: a build in the sandbox reads the crates of the prefetch, offline.
 
 The sandbox starts with `enable_internet(false)` ([ADR-0002]). A build or a test of a Rust repository needs the crates
 that its `Cargo.lock` lists. [#51] asks for a path that meets four criteria:
@@ -2249,9 +2289,22 @@ Under `wrangler dev`, on 2026-12-09, the smoke probes ran the step on a fixed lo
 - The HTTP probe that followed still got no answer: the container stayed offline.
 - It was the first request body streamed to a container. The seed streams its tarball through the same transport.
 
+On 2026-12-10, with the toolchain of [#82], the smoke probes built a Rust library against that crate
+([how-to: sandbox container]):
+
+- The probes wrote a library at the root of the workspace, `krixis-smoke`, with one test, a dependency on `itoa`
+  1.0.19, and the lockfile that Cargo 1.100.1 writes for it, before the prefetch and the baseline.
+- `cargo build --offline --locked` compiled `itoa` 1.0.19 from the crate directory, then the library.
+  `cargo test --offline --locked` ran its test. `cargo fmt --all -- --check` and
+  `cargo clippy --offline --locked -- -D warnings` exited with `0` too: rustfmt and Clippy run, for the format and lint
+  hard gates, whose argv comes from the settings ([#24]).
+- On a new container, the whole route answered in 9.7 seconds under emulation, and in 4.5 seconds on the same
+  container, which rebuilt only the library.
+- The HTTP probe that followed the build got no answer: the container stayed offline, and the patch held no file of
+  `target/`, which the `.gitignore` of the library leaves out.
+
 **Follow-ups.** No issue tracks them yet.
 
-- A Rust toolchain in the image. No build runs in the sandbox before it holds `cargo`.
 - Git dependencies. The Worker could fetch the tarball of the locked commit, but the lockfile holds no checksum for
   them.
 
@@ -2295,9 +2348,9 @@ Under `wrangler dev`, on 2026-12-09, the smoke probes ran the step on a fixed lo
   the base commit, the lockfile below, holds every crate that a run may build with.
 - A repository with no lockfile gets one from its first build. The patch follows `.gitignore` ([#6]): a lockfile that is
   not ignored enters the patch, and the final diff gate denies it.
-- The image has no Rust toolchain yet ([Command Allowlist](#command-allowlist)). No option builds in the sandbox before
-  the image holds `cargo`. A toolchain makes the image larger, and its build under emulation longer
-  ([how-to: sandbox container]).
+- The image had no Rust toolchain when the options were compared ([Command Allowlist](#command-allowlist)), and no
+  option builds in the sandbox before the image holds `cargo`. [#82] added it, which made the image larger and its
+  build under emulation longer ([Containers](#containers), [how-to: sandbox container]).
 - A `.cargo/config.toml` of the repository wins over the one of `$CARGO_HOME` ([Cargo configuration]). It can break a
   build. Under options 2 and 4, it opens no egress.
 - A path dependency inside the repository comes with the tarball. One outside it fails the build.
@@ -2355,7 +2408,7 @@ It writes the source replacement and `net.offline` in `$CARGO_HOME/config.toml`.
   that reuses the extraction of the seed, and a native test that builds offline against what the agent wrote. The
   image passes `--cargo-home` to the agent, and sets `CARGO_HOME` for the jobs.
 - Under `wrangler dev`: the whole path, from the fetch to the crate directory in the container, then the HTTP probe,
-  which must still get no answer. A build needs the toolchain above.
+  which must still get no answer. A build needs the toolchain above: [#82] checked one.
 - No lockfile: nothing to fetch, and the step does nothing. A build that needs a crate fails offline, with the error of
   Cargo in its log. Git sources, other registries and any other source: the step fails the command, with the source
   in the reason. Git dependencies are a follow-up: the Worker could fetch the tarball of the locked commit, but the
@@ -2389,7 +2442,7 @@ that points to it. The tarball carries the crates ([Git Flow](#git-flow)). It is
 | No credential in the sandbox | Yes                                    | Yes                                                | Yes, if the Worker holds the mirror's  | Yes                           |
 | Memory                       | Streamed                               | One chunk in flight, under new caps                | As option 1 or 2                       | None                          |
 | Bundle                       | A few KiB                              | 64 KiB, no TOML crate                              | As option 1 or 2                       | None                          |
-| Not checked yet              | The binding, HTTPS or DNS, an eviction | A build in the sandbox, which needs the toolchain  | A store or a server to run             | Nothing                       |
+| Not checked yet              | The binding, HTTPS or DNS, an eviction | A deployed container: [#82] checked a build        | A store or a server to run             | Nothing                       |
 | No lockfile                  | The live index, the newest versions    | Nothing fetched                                    | As option 1 or 2                       | The repository commits one    |
 | Git dependencies             | An intercept for their host            | Refused, a follow-up                               | As option 1 or 2                       | Vendored                      |
 
@@ -2575,8 +2628,8 @@ From [ADR-0002]:
    ([Agent Context](#agent-context)).
 6. Which existing harness, if any, would justify reopening the decision.
 7. How the sandbox fetches dependencies while `enable_internet(false)` is on. Decided in [#51]: the crate prefetch, for
-   the crates of crates.io ([Sandbox Egress](#sandbox-egress)). The Rust toolchain of the image and Git dependencies
-   are follow-ups.
+   the crates of crates.io ([Sandbox Egress](#sandbox-egress)). The Rust toolchain of the image came with [#82]. Git
+   dependencies are a follow-up.
 8. Which crate holds the agent loop. Decided in [#33]: `krixis-agent`, which builds for Wasm and native, so the local
    mode reuses it ([#23]). The loop of the run's Durable Object, which drives `krixis-agent` and the run state machine,
    is in `krixis-orchestrator` ([#60]).
@@ -2612,7 +2665,8 @@ Every issue below is open. Its proposal is described in the sections above, and 
 | [#23] | Settled: `krixis-decider` builds natively as it is, and `krixis-sandbox-client` too, with its `container` module and the `worker` crate behind a default feature that the local runner turns off. Open: a Docker container of the sandbox image, whose agent the runner reaches while the container has no network; the hard gates in a local run, which need the toolchain of the repository and gitleaks owned by root; scripted answers of the mock decider; the `limits` of `intent.json`, which the intent of the loop does not hold, so a local run reads them from its configuration.                                                                                                                                                                                                                                                                                                                                                                                        | [Local Mode](#local-mode)                                         |
 | [#24] | The phases and the MVP, written in parallel in `docs/roadmap.md`. Where a managed repository declares its hard gate commands. Where the evaluation harness reads which pull requests a human merged: the run index does not hold it ([Run Index](#run-index)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | [Roadmap and Evaluation](#12-roadmap-and-evaluation)              |
 | [#50] | Which provider comes first, after reading its contract. The fallback model. The labelled set used for calibration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | [Decision Providers](#decision-providers)                         |
-| [#51] | Settled in [Sandbox Egress](#sandbox-egress): the crate prefetch. Between the seed and the baseline, the control plane reads the `Cargo.lock` of the root of the workspace through the agent, with a parser of its own for the versions 3 and 4, fetches each crate of crates.io from `static.crates.io`, and checks its SHA-256 on the way; the agent checks it again and unpacks it outside the workspace, and Cargo reads it offline. A Git source or another registry fails the command. Caps: 4 MiB of lockfile, 16 MiB per crate, 256 MiB per attempt, 2,000 crates. One JSON line per download. Still open: the Rust toolchain of the image, before any build in the sandbox; Git dependencies, for which the lockfile holds no checksum; a lockfile outside the root of the workspace; an R2 cache of crates; the path on a deployed container.                                                                                                                             | [Sandbox Egress](#sandbox-egress)                                 |
+| [#51] | Settled in [Sandbox Egress](#sandbox-egress): the crate prefetch. Between the seed and the baseline, the control plane reads the `Cargo.lock` of the root of the workspace through the agent, with a parser of its own for the versions 3 and 4, fetches each crate of crates.io from `static.crates.io`, and checks its SHA-256 on the way; the agent checks it again and unpacks it outside the workspace, and Cargo reads it offline. A Git source or another registry fails the command. Caps: 4 MiB of lockfile, 16 MiB per crate, 256 MiB per attempt, 2,000 crates. One JSON line per download. Still open: Git dependencies, for which the lockfile holds no checksum; a lockfile outside the root of the workspace; an R2 cache of crates; the path on a deployed container.                                                                                                                                                                                               | [Sandbox Egress](#sandbox-egress)                                 |
+| [#82] | Settled in [Containers](#containers): Rust 1.100.1 in `/usr/local/rust`, the components of the minimal profile of rustup and rustfmt and Clippy, from archives whose SHA-256 the Dockerfile pins; owned by root, which the build of the image checks; no rustup, so a `rust-toolchain.toml` selects nothing; `gcc` and `libc6-dev` for the linker; the `bin` directory of the Cargo home last in `PATH`. Checked under `wrangler dev`: a fixture built, tested, formatted and linted offline and locked against the crate of the prefetch, then the HTTP probe got no answer. Still open: the instance type of a deployed sandbox, since the default `lite` gives 2 GB of disk, the image size limit, and 256 MiB of memory; a `config.toml` that code of the change writes in the Cargo home or the workspace, which changes what a later gate runs, as [#9]; a repository that needs another release, target or component.                                                        | [Containers](#containers)                                         |
 
 ## References
 
@@ -2624,7 +2678,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
   - [D1: migrations], [D1: type conversion]
   - [Workers KV: how KV works], [Workers KV: read], [Wrangler: KV commands], [Wrangler: automatic provisioning]
   - [R2 bucket locks], [R2: Workers API], [Container snapshots]
-  - [Containers local development], [Containers: start options], [Containers: outbound traffic]
+  - [Containers local development], [Containers: start options], [Containers: outbound traffic], [Containers: limits]
   - [Workers: Worker size], [Workers: size changelog]
   - [Workers OpenTelemetry export], [Workers traces], [Observability datasets], [AI Gateway logging]
 - `workers-rs` v0.9.0: [release](https://github.com/cloudflare/workers-rs/releases/tag/v0.9.0),
@@ -2643,6 +2697,8 @@ Every issue below is open. Its proposal is described in the sections above, and 
 - Git, Cargo and rustup: [gitattributes], [gitmodules], [gitrepository-layout], [Git 2.2.1 release notes],
   [Cargo configuration], [Cargo build scripts], [Cargo manifest: build], [Cargo: Cargo.lock], [Cargo: registry index],
   [Cargo: source replacement], [rustup overrides]
+- The Rust toolchain of the sandbox, checked on 2026-12-10 ([#82]): [Rust 1.100.1 manifest], cargo 1.100.1 at commit
+  `3acc79c` ([cargo `search_directories`], [cargo `expand_aliases`]), [docker-rust Dockerfile] at commit `767376b`
 - GNU make 4.4.1, pre-commit v4.7.0 and prek v0.6.0: [GNU make: makefile names], [GNU make `read.c`],
   [pre-commit `constants.py`], [prek: configuration], [prek: workspace]
 - Rust standard library, at commit `701bd4f`: [Rust std `time/mod.rs`], [Rust std `time/unsupported.rs`]
@@ -2684,6 +2740,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [#52]: https://github.com/mechanema/krixis/issues/52
 [#60]: https://github.com/mechanema/krixis/issues/60
 [#74]: https://github.com/mechanema/krixis/issues/74
+[#82]: https://github.com/mechanema/krixis/issues/82
 [Durable Objects: alarms]: https://developers.cloudflare.com/durable-objects/api/alarms/
 [Durable Objects: `setAlarm`]: https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#setalarm
 [octokit `issues.unlabeled` schema]: https://github.com/octokit/webhooks/blob/v7.6.1/payload-schemas/api.github.com/issues/unlabeled.schema.json
@@ -2704,6 +2761,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [how-to: sandbox container]: how-to/check-the-sandbox-container.md
 [Containers local development]: https://developers.cloudflare.com/containers/guides/local-dev/
 [Containers: start options]: https://developers.cloudflare.com/durable-objects/api/container/
+[Containers: limits]: https://developers.cloudflare.com/containers/platform/limits/
 [Containers: outbound traffic]: https://developers.cloudflare.com/containers/configuration/outbound-traffic/
 [R2 bucket locks]: https://developers.cloudflare.com/r2/buckets/bucket-locks/
 [Workers OpenTelemetry export]: https://developers.cloudflare.com/observability/export/opentelemetry/
@@ -2759,6 +2817,10 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [Cargo build scripts]: https://doc.rust-lang.org/cargo/reference/build-scripts.html
 [Cargo manifest: build]: https://doc.rust-lang.org/cargo/reference/manifest.html#the-build-field
 [rustup overrides]: https://rust-lang.github.io/rustup/overrides.html
+[Rust 1.100.1 manifest]: https://static.rust-lang.org/dist/channel-rust-1.100.1.toml
+[cargo `search_directories`]: https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/bin/cargo/main.rs#L344-L367
+[cargo `expand_aliases`]: https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/bin/cargo/cli.rs#L280-L340
+[docker-rust Dockerfile]: https://github.com/rust-lang/docker-rust/blob/767376be756b6c70b811b0f306ad4bd921cce2fd/stable/debian/13/slim/Dockerfile
 [gitmodules]: https://git-scm.com/docs/gitmodules
 [gitrepository-layout]: https://git-scm.com/docs/gitrepository-layout
 [Git 2.2.1 release notes]: https://github.com/git/git/blob/v2.56.1/Documentation/RelNotes/2.2.1.adoc

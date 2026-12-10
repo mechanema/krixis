@@ -17,7 +17,8 @@ already know the basics from the [tutorial](../tutorials/getting-started.md).
 - [Shut off the factory](shut-off-the-factory.md): turn the global kill switch on, wait until every run is suspended,
   cut the credentials of the factory, and turn it back on
 - [Check the sandbox Container under wrangler dev](check-the-sandbox-container.md): start the sandbox in a local Docker
-  engine, run the smoke probes through the agent, and see that a request to the internet gets no answer
+  engine, run the smoke probes through the agent, build a Rust fixture offline with the toolchain of the image, and see
+  that a request to the internet gets no answer
 
 ## What's a How-to Guide?
 
