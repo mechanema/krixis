@@ -697,7 +697,8 @@ async fn the_endpoint_installs_then_lists_a_crate_with_a_build_version() {
 }
 
 /// Runs Cargo as `cargo test` runs it, isolated from the environment of the developer: its own
-/// Cargo home and target directory, and no flag that the outer build set.
+/// Cargo home and target directory, no flag that the outer build set, and plain output that the
+/// test can match even when the outer build forces colors, as CI does.
 fn cargo(
     directory: &Path,
     cargo_home: &Path,
@@ -710,6 +711,7 @@ fn cargo(
         .current_dir(directory)
         .env("CARGO_HOME", cargo_home)
         .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_TERM_COLOR", "never")
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
