@@ -5,7 +5,8 @@
 //!
 //! The run's Durable Object (ADR-0001) and the local runner (issue #23) share this loop. It holds no
 //! I/O of its own: each side brings the ports of [`Ports`] — storage, model client, sandbox, decider,
-//! artifact store, clock, GitHub and the kill switch — and the crate depends on no `worker` crate.
+//! artifact store, clock, GitHub, the kill switch and the shadow decider — and the crate depends on
+//! no `worker` crate.
 //!
 //! # The loop
 //!
@@ -110,6 +111,15 @@
 //! [`gateway::GatewayClient`], with the model of [`Settings::decider`], and fills
 //! [`Settings::rubrics`] with [`Rubrics::compiled`].
 //!
+//! # The shadow deciders
+//!
+//! Issue #95. [`Settings::deciders`] names, per decision gate, the decider that decides and an
+//! optional shadow decider: a model of the System One API, such as Clef on Workers AI, through the
+//! `shadow` port of [`Ports`]. The shadow call runs in the same `CallDecider`, once the deciding
+//! decider has answered. Its answers go to `runs/<run_id>/shadow/`, out of the audit trail, and
+//! change no band, no verdict and no state of the run: its estimate is charged to the budget of
+//! the run, and [`Report::shadows`] names each call. See [`shadow`].
+//!
 //! # The context of the agents
 //!
 //! Issue #22, section 11 of the specification, "Agent Context". A tool output above
@@ -173,6 +183,7 @@ mod ports;
 pub mod prefetch;
 pub mod redact;
 mod settings;
+pub mod shadow;
 mod store;
 pub mod trail;
 

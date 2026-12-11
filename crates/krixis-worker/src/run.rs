@@ -27,8 +27,10 @@
 //! | `AI_GATEWAY_ACCOUNT_ID` | Variable | The Cloudflare account of the gateway.                        |
 //! | `AI_GATEWAY_ID`         | Variable | The gateway.                                                  |
 //! | `KRIXIS_RUN_SETTINGS`   | Variable | The settings of the loop, as JSON text: model, prices, gates, |
-//! |                         |          | `github`: `managed_repositories` and the daily write cap, and |
-//! |                         |          | `decider`: the model of the fallback decider. No `rubrics`.   |
+//! |                         |          | `github`: `managed_repositories` and the daily write cap,     |
+//! |                         |          | `decider`: the model of the fallback decider, and `deciders`: |
+//! |                         |          | the shadow decider of each gate (issue #95). No `rubrics`.    |
+//! | `AI`                    | AI       | Workers AI: the Clef models of the shadow deciders.           |
 //! | `KILL_SWITCH`           | KV       | The global kill switch, key `state`: only `off` lets runs     |
 //! |                         |          | call. The namespace that `krixis-ingress` binds too.          |
 //! | `ARTIFACTS`             | R2       | The run artifacts, under `runs/<run_id>/`.                    |
@@ -49,6 +51,12 @@
 //! call with `CommandFailed` and the reason. The rubrics of the gates are the rubrics of the
 //! repository, compiled into the Worker ([`Rubrics::compiled`]): settings that set `rubrics` fail
 //! the event.
+//!
+//! A gate whose settings name a shadow decider under `deciders` also asks its questions to Clef or
+//! Clef-flash through the Workers AI binding ([`ShadowPort`], issue #95), once the fallback decider
+//! has answered. The answers go to `runs/<run_id>/shadow/`, and decide nothing. The object logs one
+//! JSON line per shadow call, [`SHADOW_LOG`]: the gate, the `seq`, the model, the outcome and the
+//! charge, never a byte of the context. A shadow call that fails fails nothing.
 //!
 //! The loop reads the kill switch through [`KvSwitch`] (issue #16): with each event, at the start
 //! of each wake, and again just before each model, Decision Model and GitHub call. It fails
@@ -76,6 +84,7 @@ use krixis_core::id::{EventId, RunId};
 use krixis_core::run::{EscalationReason, Event, Phase, Start};
 use krixis_core::units::Timestamp;
 use krixis_orchestrator::prefetch::{CrateFetch, LOCKFILE, Prefetch, Prefetched};
+use krixis_orchestrator::shadow::{SHADOW_LOG, ShadowCall, ShadowOutcome};
 use krixis_orchestrator::{
     CONTEXT_ALERT, IndexError, IndexRow, Intent, LoopError, Orchestrator, Ports, PrefetchSettings,
     Report, Rubrics, RunIndex as _, Settings, TRAIL_ALERT,
@@ -99,6 +108,7 @@ use crate::ports::{
     ARTIFACTS_BINDING, ContainerSandbox, DeciderPort, ModelPort, R2Artifacts, StaticCrates,
     WorkerClock,
 };
+use crate::shadow::ShadowPort;
 use crate::storage::SqlStore;
 use crate::switch::KvSwitch;
 
@@ -334,6 +344,7 @@ impl RunObject {
         let sandbox = ContainerSandbox::new(&self.state);
         let artifacts = self.artifacts()?;
         let decider = DeciderPort::from_env(&self.env, settings.decider.as_ref());
+        let shadow = ShadowPort::from_env(&self.env);
         let github = GitHubPort::from_env(&self.env, &settings.github);
         let orchestrator = Orchestrator::new(
             Ports {
@@ -347,6 +358,7 @@ impl RunObject {
                 switch: &switch,
                 trail: &artifacts,
                 registry: &StaticCrates,
+                shadow: &shadow,
             },
             &settings,
         );
@@ -383,6 +395,7 @@ impl RunObject {
         let sandbox = ContainerSandbox::new(&self.state);
         let artifacts = self.artifacts()?;
         let decider = DeciderPort::from_env(&self.env, settings.decider.as_ref());
+        let shadow = ShadowPort::from_env(&self.env);
         let github = GitHubPort::from_env(&self.env, &settings.github);
         let switch = KvSwitch::from_env(&self.env);
         let orchestrator = Orchestrator::new(
@@ -397,6 +410,7 @@ impl RunObject {
                 switch: &switch,
                 trail: &artifacts,
                 registry: &StaticCrates,
+                shadow: &shadow,
             },
             &settings,
         );
@@ -543,6 +557,41 @@ fn crate_fetches(run: Option<&RunId>, fetches: &[CrateFetch]) -> Vec<serde_json:
         .collect()
 }
 
+/// One JSON line per call of a shadow decider (issue #95): [`SHADOW_LOG`], with the run, the gate,
+/// the `seq` of its decision record, the model, the outcome and the charge. A stored call names its
+/// key and the model version of the reply; a failed one, its reason. Never a byte of the context.
+fn shadow_lines(run: Option<&RunId>, calls: &[ShadowCall]) -> Vec<serde_json::Value> {
+    calls
+        .iter()
+        .map(|call| {
+            let mut line = serde_json::json!({
+                "krixis": SHADOW_LOG,
+                "run": run.map(RunId::as_str),
+                "gate": call.gate,
+                "seq": call.seq,
+                "model": call.model.model_id(),
+                "outcome": call.outcome.name(),
+                "charged": call.charged,
+            });
+            match &call.outcome {
+                ShadowOutcome::Stored { key, model_version } => {
+                    line["key"] = serde_json::json!(key);
+                    line["model_version"] = serde_json::json!(model_version);
+                }
+                ShadowOutcome::Unstored { key, error } => {
+                    line["key"] = serde_json::json!(key);
+                    line["error"] = serde_json::json!(error);
+                }
+                ShadowOutcome::Refused(reason) | ShadowOutcome::Failed(reason) => {
+                    line["error"] = serde_json::json!(reason);
+                }
+                ShadowOutcome::Held => {}
+            }
+            line
+        })
+        .collect()
+}
+
 /// What the answer to a delivery says.
 #[derive(Debug, Serialize)]
 struct Summary {
@@ -577,6 +626,9 @@ fn log(report: &Report) {
         console_error!("{alert}");
     }
     for line in crate_fetches(report.run_id.as_ref(), &report.crate_fetches) {
+        console_log!("{line}");
+    }
+    for line in shadow_lines(report.run_id.as_ref(), &report.shadows) {
         console_log!("{line}");
     }
     for dropped in &report.dropped {
@@ -960,9 +1012,12 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Output as ProcessOutput};
 
+    use krixis_core::gate::Gate;
     use krixis_core::units::{Cost, Timestamp};
+    use krixis_decider::SystemOneModel;
     use krixis_orchestrator::lockfile::{self, LockedCrate, Source};
     use krixis_orchestrator::prefetch::{CRATES_IO_HOST, CrateFetch, FetchOutcome, LOCKFILE};
+    use krixis_orchestrator::shadow::{ShadowCall, ShadowOutcome};
     use krixis_orchestrator::{IndexError, IndexRow, Report, Rubrics, Unstored};
     use krixis_sandbox_client::protocol::{
         Content, JobEnd, JobId, JobState, JobStatus, Output, PROBE_REACHED, PROBE_UNREACHED,
@@ -972,7 +1027,8 @@ mod tests {
     use super::{
         CARGO_BUILD, CARGO_TEST, JOB_WAIT_MS, SMOKE_FIXTURE, SMOKE_LOCKFILE, SMOKE_MANIFEST,
         SMOKE_TOOLCHAIN_PROBE, SmokeRust, context_alerts, crate_fetches, egress_blocked,
-        exited_with_zero, index_failure, job_polls, run_settings, stuck_alert, trail_alerts,
+        exited_with_zero, index_failure, job_polls, run_settings, shadow_lines, stuck_alert,
+        trail_alerts,
     };
 
     /// The configuration of the local runner, whose `settings` are settings of the loop.
@@ -1028,6 +1084,93 @@ impl Buffer {
         assert_eq!(
             settings.decider.map(|decider| decider.model),
             Some("claude-opus-5-5".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_settings_of_a_run_name_the_shadow_decider_of_each_gate() {
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&settings_text(false)).expect("the settings should be JSON");
+        settings["deciders"] = serde_json::json!({
+            "triage": {"shadow": {"model": "clef-flash", "estimate": 1_000}},
+            "pr_review": {"decides": "fallback", "shadow": {"model": "clef", "estimate": 14_000}},
+        });
+
+        let settings = run_settings(&settings.to_string()).expect("the settings should load");
+
+        assert_eq!(
+            [Gate::Triage, Gate::Plan, Gate::ToolWatchdog, Gate::PrReview].map(|gate| settings
+                .deciders
+                .of(gate)
+                .shadow
+                .map(|shadow| shadow.model)),
+            [
+                Some(SystemOneModel::ClefFlash),
+                None,
+                None,
+                Some(SystemOneModel::Clef)
+            ]
+        );
+        assert_eq!(settings.deciders.shadow_estimate(), Cost(14_000));
+    }
+
+    #[test]
+    fn settings_that_let_clef_decide_a_gate_are_refused() {
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&settings_text(false)).expect("the settings should be JSON");
+        settings["deciders"] = serde_json::json!({"plan": {"decides": "clef"}});
+
+        let error =
+            run_settings(&settings.to_string()).expect_err("the settings should be refused");
+
+        assert!(
+            error.contains("Clef stays a candidate until issue #50 calibrates it"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_shadow_line_names_the_call_and_no_byte_of_the_context() {
+        let run = RunId::new("krixis-abc").expect("the run id should be valid");
+        let calls = [
+            ShadowCall {
+                gate: Gate::Triage,
+                seq: 1,
+                model: SystemOneModel::ClefFlash,
+                charged: Cost(1_000),
+                outcome: ShadowOutcome::Stored {
+                    key: "runs/krixis-abc/shadow/1-triage.json".to_owned(),
+                    model_version: "clef-flash".to_owned(),
+                },
+            },
+            ShadowCall {
+                gate: Gate::Plan,
+                seq: 2,
+                model: SystemOneModel::Clef,
+                charged: Cost(14_000),
+                outcome: ShadowOutcome::Failed(
+                    "the Workers AI binding failed with error 3040".to_owned(),
+                ),
+            },
+        ];
+
+        let lines = shadow_lines(Some(&run), &calls);
+
+        assert_eq!(
+            lines,
+            [
+                serde_json::json!({
+                    "krixis": "krixis.decider.shadow", "run": "krixis-abc", "gate": "triage",
+                    "seq": 1, "model": "@cf/cloudflare/clef-flash", "outcome": "stored",
+                    "charged": 1_000, "key": "runs/krixis-abc/shadow/1-triage.json",
+                    "model_version": "clef-flash"
+                }),
+                serde_json::json!({
+                    "krixis": "krixis.decider.shadow", "run": "krixis-abc", "gate": "plan",
+                    "seq": 2, "model": "@cf/cloudflare/clef", "outcome": "failed",
+                    "charged": 14_000, "error": "the Workers AI binding failed with error 3040"
+                }),
+            ]
         );
     }
 

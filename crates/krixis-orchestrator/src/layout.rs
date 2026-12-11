@@ -9,6 +9,7 @@
 //!   intent.json
 //!   plans/<attempt>.json
 //!   questions/<seq>.json          the question of a `clarify` outcome, <seq> of its decision
+//!   shadow/<seq>-<gate>.json      the answers of the shadow decider, <seq> of its decision (#95)
 //!   patches/<iteration>.patch
 //!   context/patch-<iteration>.patch   the patch of each `Coding` iteration
 //!   context/output-<command>.txt      a tool output above the size threshold (#22)
@@ -74,6 +75,14 @@ pub fn question(run: &RunId, seq: u64) -> String {
     format!("runs/{run}/questions/{seq}.json")
 }
 
+/// `runs/<run_id>/shadow/<seq>-<gate>.json`: the answers of the shadow decider of a gate (issue
+/// #95), named by the `seq` of the decision record of the same attempt. Out of `audit/`: the
+/// answers decide nothing, and stay out of the hash chain of the decision records.
+#[must_use]
+pub fn shadow(run: &RunId, seq: u64, gate: Gate) -> String {
+    format!("runs/{run}/shadow/{seq}-{}.json", gate_name(gate))
+}
+
 /// `runs/<run_id>/patches/<iteration>.patch`: the final patch, stored in `Publishing`.
 #[must_use]
 pub fn patch(run: &RunId, iteration: u32) -> String {
@@ -112,7 +121,9 @@ mod tests {
     use krixis_core::id::{CommandId, RunId};
     use similar_asserts::assert_eq;
 
-    use super::{audit, context, decision, gate_name, intent, patch, transition, working_patch};
+    use super::{
+        audit, context, decision, gate_name, intent, patch, shadow, transition, working_patch,
+    };
 
     #[test]
     fn keys_follow_the_layout_of_section_8() {
@@ -125,6 +136,10 @@ mod tests {
             "audit/krixis-abc/decisions/3-tool_watchdog.json"
         );
         assert_eq!(transition(&run, 2), "audit/krixis-abc/transitions/2.json");
+        assert_eq!(
+            shadow(&run, 3, Gate::PrReview),
+            "runs/krixis-abc/shadow/3-pr_review.json"
+        );
         assert_eq!(patch(&run, 2), "runs/krixis-abc/patches/2.patch");
         assert_eq!(
             working_patch(&run, 2),

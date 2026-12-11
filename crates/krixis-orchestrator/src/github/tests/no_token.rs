@@ -212,6 +212,7 @@ fn no_github_credential_reaches_the_sandbox_the_logs_the_artifacts_or_the_state(
             switch: &FixedSwitch(KillSwitch::Off),
             trail: &harness.trail,
             registry: &harness.registry,
+            shadow: &harness.shadow,
         },
         &harness.settings,
     );

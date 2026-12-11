@@ -48,7 +48,8 @@ The MVP is the smallest factory that opens a verified pull request a human can m
 - Schedules and the command-line trigger. How the command-line tool authenticates is out of the scope of [ADR-0003].
 - More than one repository, and languages other than Rust.
 - Decision Model provider adapters and their per-provider calibration ([#50]). They come after phase 4 provides a
-  labelled set.
+  labelled set. Before it, Clef on Workers AI runs as a shadow decider ([#95]): it answers the questions of a gate next
+  to the fallback decider, and decides nothing.
 - An existing coding harness inside the sandbox. [ADR-0002] reopens this option only if an evaluation shows the Coder
   needs it.
 - Merging, pushing to protected branches and approving its own pull requests. These are never in scope.
@@ -62,7 +63,7 @@ The MVP ends with phase 4. Nothing widens its scope before phase 4 reports its f
 | [1. Walking skeleton](#phase-1-walking-skeleton)              | `krixis run --local` turns a fixture intent into a patch, offline, in CI         | [#19], [#18], [#40], [#55], [#41], [#8], [#9], [#10], [#11], [#12], [#6], [#52], [#60], [#33], [#23] |
 | [2. On Cloudflare](#phase-2-on-cloudflare-behind-the-ingress) | A label on an issue of a test repository produces a patch in R2                  | [#13], [#20], [#21], [#22], [#74], [#51], [#82], [#86], [#88], [#87]                                 |
 | [3. Security](#phase-3-security-and-the-first-pull-request)   | A label on an issue of the managed repository opens a pull request from the fork | [#15], [#7], [#14], [#16], [#17]                                                                     |
-| [4. Evaluation](#phase-4-evaluation-harness)                  | One command replays the reference set and reports the metrics                    | [#34], [#50]                                                                                         |
+| [4. Evaluation](#phase-4-evaluation-harness)                  | One command replays the reference set and reports the metrics                    | [#34], [#50], [#95]                                                                                  |
 
 ### Phase 1: Walking Skeleton
 
@@ -217,6 +218,11 @@ executables, submodule changes and secrets ([#9], [#10], [#11]).
 - The report of each run is stored with the provider, model and rubric versions it used.
 - The merged share and the cost per pull request are computed from the D1 run index for the managed repository.
 
+**Clef in shadow.** [#95] lets a gate ask its questions to Clef or Clef-flash on Workers AI next to the fallback
+decider. The shadow answers are stored under `runs/<run_id>/shadow/`, paired by `seq` with the decision records, and
+change no verdict: the harness can compare both deciders on the reference set. Only [#50] can let Clef decide, once it
+calibrates it.
+
 **What it feeds:**
 
 - The labelled set that calibrates the thresholds of each Decision Model provider ([#50]).
@@ -246,7 +252,7 @@ Each target repository configures its own hard gates, in its gate file `.krixis/
 ## Dependency Table
 
 Blockers come from the GitHub issue dependencies, checked on 2026-12-10, and from the issue text when it names one
-([#82]). [#4] is closed and decided by [ADR-0001].
+([#82], [#95]). [#4] is closed and decided by [ADR-0001].
 [#5] is decided by [ADR-0002]. [#39] split the workspace into its crates. [#3] writes the specification that every phase
 implements.
 
@@ -284,6 +290,7 @@ implements.
 | [#17] | Tamper-evident audit trail and retention       | None                                                       | Closed | 3     |
 | [#34] | Evaluation harness                             | [#23]                                                      | Open   | 4     |
 | [#50] | Provider adapters and per-provider calibration | [#34]                                                      | Open   | 4     |
+| [#95] | Clef decider in shadow                         | None                                                       | Open   | 4     |
 
 **Work with no issue yet:** none. The `krixis-ingress` Worker was built with [#20], and [#87] tracks the deployment on
 Cloudflare.
@@ -381,3 +388,4 @@ Checked on 2026-12-02:
 [#86]: https://github.com/mechanema/krixis/issues/86
 [#87]: https://github.com/mechanema/krixis/issues/87
 [#88]: https://github.com/mechanema/krixis/issues/88
+[#95]: https://github.com/mechanema/krixis/issues/95

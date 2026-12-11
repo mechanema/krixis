@@ -18,7 +18,7 @@ use krixis_core::run::{
     Transition, transition,
 };
 use krixis_core::units::{DurationMs, Timestamp};
-use krixis_decider::Decider;
+use krixis_decider::{Decider, SystemOneTransport};
 
 use crate::agent_context::Unstored;
 use crate::context::{CommandError, RunContext};
@@ -30,6 +30,7 @@ use crate::layout;
 use crate::ports::{ArtifactStore, Clock, CrateRegistry, KillSwitchSource, Sandbox};
 use crate::prefetch::CrateFetch;
 use crate::settings::Settings;
+use crate::shadow::ShadowCall;
 use crate::store::{
     Attempt, Commit, Dispatch, Row, RunStore, ScheduleChange, Slot, Snapshot, Started, StoreError,
 };
@@ -37,7 +38,7 @@ use crate::trail::{AuditTrail, Chain};
 
 /// The ports of the loop: everything it reads and calls, brought by the host.
 #[derive(Debug)]
-pub struct Ports<'a, S, M, X, D, A, C, G, K, T, R> {
+pub struct Ports<'a, S, M, X, D, A, C, G, K, T, R, H> {
     /// The storage of the run.
     pub store: &'a S,
     /// The model of the agents: [`GatewayClient`](crate::gateway::GatewayClient) in the Worker,
@@ -66,6 +67,10 @@ pub struct Ports<'a, S, M, X, D, A, C, G, K, T, R> {
     /// the runtime in the Worker. The crate prefetch reads it only for a sandbox that starts
     /// empty: the local runner passes [`NoRegistry`](crate::prefetch::NoRegistry).
     pub registry: &'a R,
+    /// The model of the shadow deciders of the decision gates (issue #95): the Workers AI binding
+    /// in the Worker. A host with no shadow decider passes [`NoShadow`](crate::shadow::NoShadow).
+    /// The loop calls it only for a gate whose settings name a shadow decider.
+    pub shadow: &'a H,
 }
 
 /// What one call of the loop did, for the logs of the host.
@@ -97,6 +102,9 @@ pub struct Report {
     /// The downloads of crates of the crate prefetch (issue #51), whatever their outcome. The
     /// host logs one line for each, with the run: never a byte of a body.
     pub crate_fetches: Vec<CrateFetch>,
+    /// The calls of the shadow deciders (issue #95), whatever their outcome. The host logs
+    /// [`SHADOW_LOG`](crate::shadow::SHADOW_LOG) for each: a failure fails nothing in the run.
+    pub shadows: Vec<ShadowCall>,
 }
 
 /// The alert of a record of the audit trail that could not be appended (issue #17).
@@ -114,8 +122,8 @@ pub const TRAIL_RETRY: DurationMs = DurationMs(60_000);
 /// Durable Object, the alarm handler. [`start`](Self::start) and [`deliver`](Self::deliver) apply an
 /// event and store it, then the host sets the alarm to [`next_alarm`](Self::next_alarm).
 #[derive(Debug)]
-pub struct Orchestrator<'a, S, M, X, D, A, C, G, K, T, R> {
-    pub(crate) ports: Ports<'a, S, M, X, D, A, C, G, K, T, R>,
+pub struct Orchestrator<'a, S, M, X, D, A, C, G, K, T, R, H> {
+    pub(crate) ports: Ports<'a, S, M, X, D, A, C, G, K, T, R, H>,
     pub(crate) settings: &'a Settings,
 }
 
@@ -135,6 +143,9 @@ pub(crate) enum Outcome {
         error: Option<CommandError>,
         /// The tool output or the hard gate log of the attempt that R2 did not take.
         unstored: Option<Unstored>,
+        /// The call of the shadow decider of the attempt, for a `CallDecider` of a gate that has
+        /// one.
+        shadow: Option<ShadowCall>,
     },
     /// A sandbox job still runs: the next wake polls it.
     Running,
@@ -145,6 +156,14 @@ impl Outcome {
     pub(crate) fn with_unstored(mut self, failed: Option<Unstored>) -> Self {
         if let Self::Done { unstored, .. } = &mut self {
             *unstored = failed;
+        }
+        self
+    }
+
+    /// The outcome, with the call of the shadow decider of the attempt.
+    pub(crate) fn with_shadow(mut self, call: Option<ShadowCall>) -> Self {
+        if let Self::Done { shadow, .. } = &mut self {
+            *shadow = call;
         }
         self
     }
@@ -171,7 +190,7 @@ struct Applying {
     fired: Option<Slot>,
 }
 
-impl<'a, S, M, X, D, A, C, G, K, T, R> Orchestrator<'a, S, M, X, D, A, C, G, K, T, R>
+impl<'a, S, M, X, D, A, C, G, K, T, R, H> Orchestrator<'a, S, M, X, D, A, C, G, K, T, R, H>
 where
     S: RunStore,
     M: ModelClient,
@@ -183,11 +202,12 @@ where
     K: KillSwitchSource,
     T: AuditTrail,
     R: CrateRegistry,
+    H: SystemOneTransport,
 {
     /// The loop of the run that `ports.store` holds.
     #[must_use]
     pub const fn new(
-        ports: Ports<'a, S, M, X, D, A, C, G, K, T, R>,
+        ports: Ports<'a, S, M, X, D, A, C, G, K, T, R, H>,
         settings: &'a Settings,
     ) -> Self {
         Self { ports, settings }
@@ -305,20 +325,9 @@ where
         Ok(self.ports.store.load()?.next_alarm())
     }
 
-    /// The kill switch, now. A switch that cannot be read counts as on, and logs
-    /// [`KillSwitch::UNREADABLE_ALERT`].
+    /// The kill switch, now: see [`read_switch`].
     async fn kill_switch(&self) -> KillSwitch {
-        match self.ports.switch.read().await {
-            Ok(kill_switch) => kill_switch,
-            Err(error) => {
-                tracing::error!(
-                    alert = KillSwitch::UNREADABLE_ALERT,
-                    %error,
-                    "the kill switch cannot be read: it counts as on"
-                );
-                KillSwitch::On
-            }
-        }
+        read_switch(self.ports.switch).await
     }
 
     fn finish(&self, mut report: Report) -> Result<Report, LoopError> {
@@ -553,7 +562,12 @@ where
         };
         Estimates {
             model_call: self.settings.prices.cost(&usage),
-            decider_call: self.settings.decider_estimate,
+            // A gate with a shadow decider pays both calls: the bound holds the largest shadow
+            // estimate (issue #95).
+            decider_call: self
+                .settings
+                .decider_estimate
+                .saturating_add(self.settings.deciders.shadow_estimate()),
             sandbox_call: self.settings.sandbox.estimate(),
         }
     }
@@ -776,6 +790,7 @@ where
             staged,
             error,
             unstored,
+            shadow,
         } = outcome
         else {
             return Ok(());
@@ -784,6 +799,7 @@ where
             report.failures.push(error);
         }
         report.unstored.extend(unstored);
+        report.shadows.extend(shadow);
         let applying = Applying {
             id: EventId::new(format!("command-{}", dispatch.attempt)),
             event,
@@ -792,6 +808,22 @@ where
             fired: None,
         };
         self.apply(report, applying, kill_switch)
+    }
+}
+
+/// The kill switch of `switch`, now. A switch that cannot be read counts as on, and logs
+/// [`KillSwitch::UNREADABLE_ALERT`].
+pub(crate) async fn read_switch<K: KillSwitchSource>(switch: &K) -> KillSwitch {
+    match switch.read().await {
+        Ok(kill_switch) => kill_switch,
+        Err(error) => {
+            tracing::error!(
+                alert = KillSwitch::UNREADABLE_ALERT,
+                %error,
+                "the kill switch cannot be read: it counts as on"
+            );
+            KillSwitch::On
+        }
     }
 }
 

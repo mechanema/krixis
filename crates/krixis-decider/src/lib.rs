@@ -13,15 +13,19 @@
 //! types of [`krixis_core::decision`] and [`krixis_core::gate`]: the answers and the stored record
 //! share them.
 //!
-//! Two deciders ship today:
+//! Three deciders ship today:
 //!
 //! - [`MockDecider`] answers from a script, for tests and the local mode.
 //! - [`FallbackDecider`] asks a generative model, with constrained decoding on a JSON Schema whose
 //!   answers are `enum` values. It reaches the model through a [`Transport`], so that tests run on
 //!   recorded replies, with no network.
+//! - [`SystemOneDecider`] asks a model of the System One API, such as Clef on Workers AI, which
+//!   returns the probability of yes for each predicate (issue #95). It reaches the model through a
+//!   [`SystemOneTransport`], for the same reason. It runs in shadow: its answers decide no gate
+//!   until #50 calibrates them.
 //!
-//! Provider adapters, such as Jev, are written only after reading the provider's published API
-//! contract (`docs/specification.md`, section 4, "Decision Providers").
+//! Provider adapters are written only after reading the provider's published API contract
+//! (`docs/specification.md`, section 4, "Decision Providers").
 //!
 //! The answers carry a [`CacheKey`]: the SHA-256 hash of the canonical JSON of the provider, the
 //! model, the model version, the whole rubric and the context.
@@ -42,6 +46,7 @@ mod fallback;
 mod mock;
 mod reading;
 mod rubric;
+mod system_one;
 
 pub use answers::{
     Confidence, ModelAnswers, QuestionRecord, Response, UnreadableReason, ValueError,
@@ -53,3 +58,7 @@ pub use decider::{DecideError, Decider};
 pub use fallback::{FallbackDecider, Generation, GenerationRequest, Transport, TransportError};
 pub use mock::MockDecider;
 pub use rubric::{Question, QuestionId, Rubric, RubricError};
+pub use system_one::{
+    MAX_QUESTIONS, PROVIDER as SYSTEM_ONE_PROVIDER, SystemOneDecider, SystemOneModel,
+    SystemOneRequest, SystemOneTransport, measure as measure_system_one_request,
+};

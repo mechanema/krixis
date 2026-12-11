@@ -33,11 +33,11 @@ pub(crate) const ANSWER: &str = "answer";
 pub(crate) const CONFIDENCE: &str = "confidence";
 
 /// The properties of a JSON object, in their order, duplicates included.
-struct Properties<T>(Vec<(String, T)>);
+pub(crate) struct Properties<T>(Vec<(String, T)>);
 
 impl<T> Properties<T> {
     /// Returns the values of the properties named `name`.
-    fn named<'properties>(
+    pub(crate) fn named<'properties>(
         &'properties self,
         name: &'properties str,
     ) -> impl Iterator<Item = &'properties T> {

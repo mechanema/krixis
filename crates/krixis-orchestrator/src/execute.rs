@@ -15,16 +15,16 @@ use krixis_agent::{
 };
 use krixis_core::decision::{DecisionRecord, Verdict};
 use krixis_core::gate::{
-    CriticOutcome, HardGate, HardGateOutcome, PlanOutcome, PolicyVerdict, PrReviewOutcome, Track,
-    WatchdogOutcome,
+    CriticOutcome, Gate, HardGate, HardGateOutcome, PlanOutcome, PolicyVerdict, PrReviewOutcome,
+    Track, WatchdogOutcome,
 };
 use krixis_core::id::{CommandId, PatchHash, RunId, ToolCallId};
 use krixis_core::run::{
     ActivePhase, Agent, AgentStep, Artifact, Command, DeciderRequest, Event, GitHubWrite,
-    PatchInfo, Phase, SandboxReply, SandboxRequest,
+    KillSwitch, PatchInfo, Phase, SandboxReply, SandboxRequest,
 };
 use krixis_core::units::{Cost, DurationMs, Timestamp};
-use krixis_decider::{Context as Material, Decider};
+use krixis_decider::{Context as Material, Decider, Rubric, SystemOneDecider, SystemOneTransport};
 use krixis_policy::{plan, pr_review, tool_watchdog, triage};
 use krixis_sandbox_agent::protocol::{
     Content, DiffRequest, ExecRequest, JobEnd, JobId, JobState, JobStatus, Output, ReadRequest,
@@ -43,12 +43,14 @@ use crate::github::{
 };
 use crate::hard_gates::{self, GateCommands, HARD_GATES_PATH};
 use crate::layout;
-use crate::orchestrator::{Orchestrator, Outcome, Report, Staged};
+use crate::orchestrator::{Orchestrator, Outcome, Report, Staged, read_switch};
 use crate::policy::RunPolicy;
 use crate::ports::{
-    ArchiveError, ArchiveStream, ArtifactStore, Clock, CrateRegistry, Sandbox, WorkspaceOrigin,
+    ArchiveError, ArchiveStream, ArtifactStore, Clock, CrateRegistry, KillSwitchSource, Sandbox,
+    WorkspaceOrigin,
 };
 use crate::prefetch::Prefetch;
+use crate::shadow::{self, ShadowCall, ShadowOutcome, ShadowRecord};
 use crate::store::{Commit, Dispatch, RunStore, Snapshot, Started, StoreError};
 
 /// Why an attempt that started before the wake is fed back as `CommandFailed`.
@@ -74,7 +76,7 @@ struct QuestionArtifact<'a> {
     question: String,
 }
 
-impl<S, M, X, D, A, C, G, K, T, R> Orchestrator<'_, S, M, X, D, A, C, G, K, T, R>
+impl<S, M, X, D, A, C, G, K, T, R, H> Orchestrator<'_, S, M, X, D, A, C, G, K, T, R, H>
 where
     S: RunStore,
     M: ModelClient,
@@ -83,7 +85,9 @@ where
     A: ArtifactStore,
     C: Clock,
     G: GitHubWriter,
+    K: KillSwitchSource,
     R: CrateRegistry,
+    H: SystemOneTransport,
 {
     /// Settles an attempt that started before this wake.
     pub(crate) async fn resume(&self, dispatch: &Dispatch, snapshot: &Snapshot) -> Outcome {
@@ -441,6 +445,7 @@ where
             },
             error: Some(error),
             unstored: None,
+            shadow: None,
         }
     }
 
@@ -512,6 +517,7 @@ where
             },
             error: None,
             unstored: None,
+            shadow: None,
         }
     }
 
@@ -525,30 +531,43 @@ where
         snapshot: &Snapshot,
     ) -> Outcome {
         let gate = request.gate();
+        // No shadow call yet: the attempt costs the deciding call.
+        let unshadowed = self.decider_cost(Cost::ZERO);
         let (Some(run), Some(context)) = (&snapshot.run, &snapshot.context) else {
-            return self.failed(dispatch, snapshot, None, "the run has no state".to_owned());
+            return self.failed(
+                dispatch,
+                snapshot,
+                unshadowed,
+                "the run has no state".to_owned(),
+            );
         };
         let Some(rubric) = self.settings.rubrics.of(gate) else {
             let message = format!(
                 "no rubric is configured for the {gate:?} gate: the settings of the loop hold none"
             );
-            return self.failed(dispatch, snapshot, None, message);
+            return self.failed(dispatch, snapshot, unshadowed, message);
         };
         let Some(seq) = seq else {
             let message = "the attempt reserved no decision record".to_owned();
-            return self.failed(dispatch, snapshot, None, message);
+            return self.failed(dispatch, snapshot, unshadowed, message);
         };
         let material = match self.material(request, context, snapshot).await {
             Ok(material) => material,
-            Err(message) => return self.failed(dispatch, snapshot, None, message),
+            Err(message) => return self.failed(dispatch, snapshot, unshadowed, message),
         };
         let answers = match self.ports.decider.decide(rubric, &material).await {
             Ok(answers) => answers,
             Err(error) => {
                 let message = format!("the Decision Model failed: {error}");
-                return self.failed(dispatch, snapshot, None, message);
+                return self.failed(dispatch, snapshot, unshadowed, message);
             }
         };
+        // The shadow decider answers the same questions once the deciding one has answered. Its
+        // answers set nothing below: only its cost reaches the run.
+        let shadow = self
+            .shadow_decision(gate, rubric, &material, run.run_id(), seq)
+            .await;
+        let cost = self.decider_cost(shadow.as_ref().map_or(Cost::ZERO, |call| call.charged));
         let thresholds =
             self.settings
                 .calibrations
@@ -607,11 +626,15 @@ where
                 match denied {
                     Some(Ok(denied)) => conversation = Some(denied),
                     Some(Err(error)) => {
-                        return self.failed(dispatch, snapshot, None, error.to_string());
+                        return self
+                            .failed(dispatch, snapshot, cost, error.to_string())
+                            .with_shadow(shadow);
                     }
                     None => {
                         let message = format!("no conversation waits for tool call {call}");
-                        return self.failed(dispatch, snapshot, None, message);
+                        return self
+                            .failed(dispatch, snapshot, cost, message)
+                            .with_shadow(shadow);
                     }
                 }
             }
@@ -620,7 +643,7 @@ where
         Outcome::Done {
             event: Event::DecisionMade {
                 command: dispatch.attempt.command,
-                cost: None,
+                cost,
                 record: Box::new(record),
             },
             staged: Staged {
@@ -629,7 +652,101 @@ where
             },
             error: None,
             unstored: None,
+            shadow,
         }
+    }
+
+    /// The cost of a `CallDecider`: the estimate of the deciding call, plus `shadow`, the charge of
+    /// its shadow call.
+    ///
+    /// `None` when no gate has a shadow decider: the state machine then charges the estimate of
+    /// the attempt, which is the estimate of the deciding call, as before issue #95. With a shadow
+    /// decider on any gate, the estimate of every attempt holds the largest shadow estimate, so the
+    /// cost is given: a gate pays its own shadow call, and no more.
+    fn decider_cost(&self, shadow: Cost) -> Option<Cost> {
+        self.settings
+            .deciders
+            .shadows()
+            .next()
+            .map(|_| self.settings.decider_estimate.saturating_add(shadow))
+    }
+
+    /// Asks the shadow decider of `gate`, if it has one, the questions of `rubric` about
+    /// `material`, and stores its answers under `runs/<run_id>/shadow/<seq>-<gate>.json`.
+    ///
+    /// Nothing that happens here fails the attempt or reaches the run: the call is returned, for
+    /// the [`Report`] and its cost.
+    async fn shadow_decision(
+        &self,
+        gate: Gate,
+        rubric: &Rubric,
+        material: &Material,
+        run_id: &RunId,
+        seq: u64,
+    ) -> Option<ShadowCall> {
+        let settings = self.settings.deciders.of(gate).shadow?;
+        // A second Decision Model call: the kill switch is read again just before it, as before
+        // each call, since the deciding call may have run for minutes.
+        if read_switch(self.ports.switch).await == KillSwitch::On {
+            tracing::warn!(?gate, seq, "the kill switch holds the shadow call");
+            return Some(ShadowCall {
+                gate,
+                seq,
+                model: settings.model,
+                charged: Cost::ZERO,
+                outcome: ShadowOutcome::Held,
+            });
+        }
+        let decider = SystemOneDecider::new(settings.model, self.ports.shadow);
+        let outcome = match decider.decide(rubric, material).await {
+            Ok(answers) => {
+                let key = layout::shadow(run_id, seq, gate);
+                let record = ShadowRecord {
+                    run_id,
+                    seq,
+                    answered_at: self.ports.clock.now(),
+                    answers: &answers,
+                };
+                let stored = match record.to_json() {
+                    Ok(body) => self
+                        .ports
+                        .artifacts
+                        .put(&key, body)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error),
+                };
+                match stored {
+                    Ok(_) => ShadowOutcome::Stored {
+                        key,
+                        model_version: shadow::model_version(&answers),
+                    },
+                    Err(error) => ShadowOutcome::Unstored { key, error },
+                }
+            }
+            Err(error) => shadow::failed(&error),
+        };
+        if !matches!(outcome, ShadowOutcome::Stored { .. }) {
+            tracing::warn!(
+                ?gate,
+                seq,
+                model = %settings.model,
+                outcome = outcome.name(),
+                "a shadow decider gave no stored answers"
+            );
+        }
+        let charged = if matches!(outcome, ShadowOutcome::Refused(_)) {
+            Cost::ZERO
+        } else {
+            settings.estimate
+        };
+        Some(ShadowCall {
+            gate,
+            seq,
+            model: settings.model,
+            charged,
+            outcome,
+        })
     }
 
     /// The material that a decision gate asks its questions about. Every section is untrusted
@@ -870,6 +987,7 @@ where
             },
             error: None,
             unstored: None,
+            shadow: None,
         }
     }
 
@@ -971,6 +1089,7 @@ where
             },
             error: None,
             unstored: None,
+            shadow: None,
         }
     }
 
@@ -1076,6 +1195,7 @@ where
                     },
                     error: None,
                     unstored,
+                    shadow: None,
                 }
             }
             _ => self.failed(
@@ -1142,6 +1262,7 @@ where
             },
             error: None,
             unstored: None,
+            shadow: None,
         }
     }
 
@@ -1269,6 +1390,7 @@ where
                     staged: Staged::default(),
                     error: None,
                     unstored: None,
+                    shadow: None,
                 }
             }
             // The push may have stored the date of its commit: the failure keeps it.
@@ -1609,6 +1731,7 @@ fn write_done(dispatch: &Dispatch) -> Outcome {
         staged: Staged::default(),
         error: None,
         unstored: None,
+        shadow: None,
     }
 }
 
