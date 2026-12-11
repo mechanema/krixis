@@ -784,6 +784,12 @@ mod tests {
 
     const WORKER: &str = include_str!("../wrangler.jsonc");
     const INGRESS: &str = include_str!("../../krixis-ingress/wrangler.jsonc");
+    const GITIGNORE: &str = include_str!("../../../.gitignore");
+    const DOCKERIGNORE: &str = include_str!("../../../.dockerignore");
+    /// The instance type of the sandbox Container once deployed, which `wrangler.jsonc` sets:
+    /// `basic`, 1/4 vCPU, 1 GiB of memory and 4 GB of disk (issue #87). The default type, `lite`,
+    /// has 256 MiB of memory, and rustc ran out of it in the sandbox image.
+    const SANDBOX_INSTANCE_TYPE: &str = "basic";
 
     #[test]
     fn the_bucket_of_wrangler_is_the_bucket_of_the_retention_rules() {
@@ -806,6 +812,37 @@ mod tests {
                 "{name} should turn Workers traces off explicitly"
             );
         }
+    }
+
+    #[test]
+    fn the_sandbox_sets_its_instance_type() {
+        let setting = format!("\"instance_type\": \"{SANDBOX_INSTANCE_TYPE}\"");
+
+        assert_eq!(
+            WORKER.matches("\"instance_type\"").count(),
+            1,
+            "the one container of krixis-worker should set one instance type"
+        );
+        assert!(
+            WORKER.contains(&setting),
+            "the container of krixis-worker should set {setting}: without it, a deployed sandbox \
+             gets `lite` and its 256 MiB of memory"
+        );
+    }
+
+    #[test]
+    fn the_deployment_copies_stay_out_of_git_and_of_the_image() {
+        let copies = "crates/*/wrangler.deploy.jsonc";
+
+        assert!(
+            GITIGNORE.lines().any(|line| line == copies),
+            ".gitignore should ignore {copies}: they hold the ids and variables of one account"
+        );
+        assert!(
+            DOCKERIGNORE.lines().any(|line| line == copies),
+            ".dockerignore should leave {copies} out of the context of the sandbox image: a change \
+             to one would rebuild the agent"
+        );
     }
 
     #[test]

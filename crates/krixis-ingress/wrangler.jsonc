@@ -3,8 +3,9 @@
 //
 // Local development only: run `npx wrangler@4.170.0 dev` in this directory. Checked against the configuration schema
 // of wrangler 4.170.0, the version that website/package.json pins, and against "Configure Queues" and "Environment
-// variables" on 2026-12-04. Do not deploy from it: the deployment checklist is
-// docs/how-to/set-up-the-ingress-and-the-intake-queue.md.
+// variables" on 2026-12-04. Do not deploy from it: a deployment copies it to wrangler.deploy.jsonc, in
+// this directory, which Git and the image build ignore (docs/how-to/deploy-the-factory.md). The
+// deployment checklist of the ingress is docs/how-to/set-up-the-ingress-and-the-intake-queue.md.
 {
   "name": "krixis-ingress",
   // worker-build writes the JavaScript shim and the Wasm module to ./build.

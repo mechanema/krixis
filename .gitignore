@@ -31,6 +31,10 @@ node_modules/
 .astro/
 .wrangler/
 
+# The deployment copies of the wrangler.jsonc files: the ids and variables of one Cloudflare
+# account (docs/how-to/deploy-the-factory.md).
+crates/*/wrangler.deploy.jsonc
+
 # Test coverage reports
 coverage/
 *.profraw

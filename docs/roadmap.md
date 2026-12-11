@@ -120,7 +120,8 @@ GitHub until phase 3.
    with the queue of [#20].
 2. Put a Queue between the ingress and the orchestrator, with a deterministic `run_id` and a dead-letter queue ([#20]).
 3. Deploy the run's Durable Object ([ADR-0001]) with the agent loop calling a real LLM through AI Gateway ([ADR-0002],
-   [#33]), and the sandbox in a Container ([#6]). [#87] tracks the deployment and the run that ends this phase.
+   [#33]), and the sandbox in a Container ([#6]). [#87] tracks the deployment and the run that ends this phase, in the
+   order of [how-to: deploy].
 4. Respect the Worker limits in Wasm ([#21]) and offload large tool outputs to R2 ([#22]).
 5. Give the sandbox a controlled path to fetch the dependencies of a build ([#51]): the crate prefetch, decided and
    built in [#51].
@@ -136,18 +137,28 @@ GitHub until phase 3.
 - A label from a sender who is not authorized enqueues nothing ([#13]).
 - A redelivered webhook reaches the same run and starts nothing new ([#20]).
 - A message that keeps failing lands in the dead-letter queue ([#20]). Cloudflare Queues sends it there after
-  `max_retries` retries, 3 by default ([Dead Letter Queues]).
+  `max_retries` retries, 3 by default ([Dead Letter Queues]). `krixis-worker` sets 8, from 15 seconds to 15 minutes
+  apart: about 46 minutes in all.
+- The crate prefetch and a cargo build run in the deployed sandbox, and a request to the internet gets no answer there
+  ([#51], [#82]).
+
+**Status on 2026-12-10:** no criterion is checked. The deployment stopped at its first step: the Cloudflare account is
+not on the Workers Paid plan, and Containers need it. The exact error, and what was checked without the account, are in
+the results of [how-to: deploy].
 
 **Notes:**
 
 - **Why [#13] is here.** [ADR-0003] makes the checked label the only trigger of the MVP, and [#15] and [#20] are
   blocked by [#13]. The ingress therefore comes before the rest of the security work.
-- **Repository content.** Downloading the repository from GitHub belongs to [#7], which is blocked by [#15]. Until
-  phase 3, the run reads a snapshot of the test repository that the operator uploads to R2.
+- **Repository content.** Decided in [#87]: the run downloads the tarball of its target commit from GitHub, through
+  the GitHub App, as [#7] built it ([Git Flow](specification.md#git-flow)). [#7] and [#15] were done before this phase
+  ended, so no snapshot path to R2 was built: the sandbox reads neither R2 nor GitHub, and an upload to R2 would be one
+  more copy for the control plane to stream. In this phase, the App is installed on the test repository with
+  `contents: read`, and `github_writes` is `false`: the run reads GitHub, and writes nothing to it.
 - **Clarifications.** Asking the requester a question is a GitHub write. In this phase, a run that needs a
   clarification ends and stores its question in R2.
-- **Stopping.** The kill switch arrives with [#16] in phase 3. Until then, disabling the webhook on the test repository
-  stops new runs.
+- **Stopping.** The global kill switch came with [#16]: [how-to: shut off] turns it on, and every run holds its calls.
+  Disabling the webhook on the test repository also stops new runs.
 - **Plan.** Containers are billed on the Workers Paid plan only ([Workers pricing]).
 
 ### Phase 3: Security and the First Pull Request
@@ -287,10 +298,12 @@ Cloudflare.
   vendor its dependencies. The toolchain is Rust 1.100.1 only, with no rustup: a repository that needs another release,
   target or component fails its build.
 - **Size of the sandbox.** The toolchain made the image grow from 208 MiB to 1,023 MiB once unpacked, measured on
-  2026-12-10 ([how-to: sandbox container]). A deployed container gets the instance type
-  `lite` by default, whose 2 GB of disk is also the image size limit, with 256 MiB of memory
-  ([Containers](specification.md#containers)). The deployment of phase 2 must choose an instance type that builds a
-  real repository.
+  2026-12-10 ([how-to: sandbox container]). [#87] chose the instance type `basic`: 1/4 vCPU, 1 GiB of memory and 4 GB of
+  disk. With 256 MiB, the memory of the default `lite`, rustc was killed on a library with `serde` and `serde_json`;
+  with 1 GiB the build passed and peaked at 729 MiB ([Containers](specification.md#containers)). A larger repository may
+  need more memory than that. On the disk, the crates of the prefetch take up to 2 GiB and the seed up to 2 GiB once
+  decompressed: at their caps they fill the 4 GB of `basic` before the build output, and before the image, if it counts
+  against that disk, which was not checked.
 - **Role names on GitHub.** The ingress reads the sender's role, and [ADR-0003] leaves the exact role names to confirm.
   Until they are confirmed, phase 2 can rely on the static allow-list.
 - **Removing the label.** Whether removing `krixis/run` cancels a run is left open by [ADR-0003], [#16] and [#19].
@@ -323,7 +336,9 @@ Checked on 2026-12-02:
 [ADR-0002]: adr/0002-agent-loop-in-control-plane.md
 [ADR-0003]: adr/0003-authorize-triggers-at-ingress.md
 [Containers local development]: https://developers.cloudflare.com/containers/guides/local-dev/
+[how-to: deploy]: how-to/deploy-the-factory.md
 [how-to: sandbox container]: how-to/check-the-sandbox-container.md
+[how-to: shut off]: how-to/shut-off-the-factory.md
 [Workers local development]: https://developers.cloudflare.com/workers/local-development/
 [Workers pricing]: https://developers.cloudflare.com/workers/platform/pricing/#containers
 [Dead Letter Queues]: https://developers.cloudflare.com/queues/configuration/dead-letter-queues/

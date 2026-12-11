@@ -42,6 +42,8 @@ Task-oriented guides for specific goals.
 - [Check the sandbox Container under wrangler dev](how-to/check-the-sandbox-container.md): start the sandbox in a
   local Docker engine, run the smoke probes through the agent, build a Rust fixture offline with the toolchain of the
   image, and see that a request to the internet gets no answer
+- [Deploy the factory](how-to/deploy-the-factory.md): the order of the deployment on one Cloudflare account, from the
+  plan to the label on a test repository, the checks of phase 2, and the results of the run of issue #87
 
 ## Reference
 

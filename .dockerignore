@@ -14,3 +14,4 @@
 crates/*/.wrangler/
 crates/*/build/
 crates/*/target/
+crates/*/wrangler.deploy.jsonc
