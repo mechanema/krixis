@@ -3,8 +3,9 @@
 //
 // Local development only: run `npx wrangler@4.170.0 dev` in this directory, with a running
 // Docker-compatible engine. Checked against the configuration schema of wrangler 4.170.0, the
-// version that website/package.json pins, except `r2_buckets` and `secrets`: they were checked
-// against the schema of wrangler 4.163.0, the newest one at hand. Do not deploy from it.
+// version that website/package.json pins, on 2026-12-10. Do not deploy from it: a deployment copies
+// it to wrangler.deploy.jsonc, in this directory, which Git and the image build ignore, and sets
+// its own ids and variables there (docs/how-to/deploy-the-factory.md).
 {
   "name": "krixis-worker",
   // worker-build writes the JavaScript shim and the Wasm module to ./build.
@@ -117,11 +118,18 @@
   ],
   // The default scheduling policy: workers-rs v0.9.0 cannot pass an image to start(), which the
   // durable_object policy needs. The image builds from the root of the repository.
+  //
+  // `instance_type` applies to a deployed container only: `basic`, 1/4 vCPU, 1 GiB of memory and
+  // 4 GB of disk, which is also the largest image it runs ("Limits and Instance Types", checked on
+  // 2026-12-10). The default, `lite`, gives 256 MiB: rustc was killed for lack of memory there, in
+  // the sandbox image, on a library with serde and serde_json, and the same build peaked at 729 MiB
+  // under a cap of 1 GiB (issue #87). A test of src/ports.rs checks it: change both together.
   "containers": [
     {
       "class_name": "RunObject",
       "image": "../krixis-sandbox-agent/Dockerfile",
       "image_build_context": "../..",
+      "instance_type": "basic",
       "max_instances": 10
     }
   ],

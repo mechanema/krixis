@@ -448,7 +448,8 @@ Proposed in [#7] and [#15], and built in [#7].
       same commit, with a token that has `contents: read` ([Gate File](#gate-file), [#88]).
     - **Through the sandbox agent, not R2.** The sandbox has no credential and no internet access, so it reads neither R2
       nor GitHub: R2 would be one more copy that the control plane streams to the agent anyway. The tarball is not an
-      artifact of the run, since the target commit names it.
+      artifact of the run, since the target commit names it. The deployment of phase 2 reads its test repository the same
+      way, with `github_writes` off: no snapshot of a repository is ever uploaded to R2 ([#87]).
     - **Streamed, never held whole.** The Worker reads the response one chunk at a time and writes each chunk to the
       request to the container ([Workers: streams](https://developers.cloudflare.com/workers/runtime-apis/streams/)), so
       the 128 MB of an isolate bound one chunk, not the tarball. The control plane stops the download at 256 MiB by
@@ -2308,12 +2309,24 @@ The steps are in [how-to: sandbox container].
   toolchain ran. The image grew from 208 MiB to 1,023 MiB once unpacked, 623 MiB of it the toolchain, and from 74 MB
   to 380 MB compressed ([how-to: sandbox container]).
 
-**On a deployed container.** Not checked. `wrangler.jsonc` sets no `instance_type`, so a deployed sandbox gets the
-default, `lite`: 1/16 vCPU, 256 MiB of memory and 2 GB of disk. The image size limit is the disk of the instance type
-([Containers: limits]). The image fits it, 1,023 MiB once unpacked, but whether the image counts against the disk
-of a running container was not checked. A build of a real repository with 256 MiB of memory was not tried, and the crates of
-a boot share that disk: their cap is 2 GiB ([Sandbox Egress](#sandbox-egress)). The deployment of the run's Durable
-Object chooses the instance type ([roadmap]).
+**On a deployed container.** Not checked on Cloudflare: on 2026-12-10, the deployment of [#87] stopped before it
+created anything, because the account was not on the Workers Paid plan ([how-to: deploy]). The instance type was chosen
+from a measurement under Docker instead.
+
+- `wrangler.jsonc` sets `instance_type` to `basic`: 1/4 vCPU, 1 GiB of memory and 4 GB of disk. The default, `lite`,
+  has 1/16 vCPU, 256 MiB of memory and 2 GB of disk. The image size limit is the disk of the instance type
+  ([Containers: limits], last updated on 2026-11-12, checked on 2026-12-10). `instance_type` applies to the default
+  scheduling policy, which the sandbox keeps. A test of `krixis-worker` checks that `wrangler.jsonc` sets it, once.
+- The measurement, on 2026-12-10: the image of the sandbox under Docker, emulated for `linux/amd64` on an arm64 host,
+  built a library that depends on `serde` 1.0.228 and `serde_json` 1.0.145, offline, against vendored crates, then
+  ran its test. With the memory of the container capped at 256 MiB, the kernel killed rustc, with 2 jobs and with 1, and
+  the build failed. With 1 GiB, the build and the test passed, and the memory peaked at 729 MiB, page cache included.
+  The times under emulation say nothing of a deployed container.
+- The next types are `standard-1`, 1/2 vCPU and 4 GiB, and `standard-2`, 1 vCPU and 6 GiB ([Containers: limits]).
+  `basic` is the smallest type that built the library; a repository with heavier crates may need one of them.
+- Whether the image counts against the disk of a running container was not checked. The crates of a boot take up to 2
+  GiB of that disk ([Sandbox Egress](#sandbox-egress)), and the seed up to 2 GiB once decompressed
+  ([Git Flow](#git-flow)): at both caps they fill the 4 GB of `basic`.
 
 ### Sandbox Egress
 
@@ -2425,6 +2438,12 @@ On 2026-12-10, with the toolchain of [#82], the smoke probes built a Rust librar
   container, which rebuilt only the library.
 - The HTTP probe that followed the build got no answer: the container stayed offline, and the patch held no file of
   `target/`, which the `.gitignore` of the library leaves out.
+
+On a deployed container, the prefetch, a build and the egress were not checked: on 2026-12-10, the deployment of [#87]
+stopped before it created anything, because the account was not on the Workers Paid plan ([how-to: deploy]). The dev
+routes are off once deployed, so the check goes through a run: an egress test of the test repository, the same request
+as `probe-http`, runs in the sandbox through the `tests` hard gate, and the run's Durable Object logs its `crate_fetch`
+lines.
 
 **Follow-ups.** No issue tracks them yet.
 
@@ -2805,6 +2824,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
   - [Workers KV: how KV works], [Workers KV: read], [Wrangler: KV commands], [Wrangler: automatic provisioning]
   - [R2 bucket locks], [R2: Workers API], [Container snapshots]
   - [Containers local development], [Containers: start options], [Containers: outbound traffic], [Containers: limits]
+  - [how-to: deploy]: the deployment of phase 2, and the results of its run ([#87])
   - [Workers: Worker size], [Workers: size changelog]
   - [Workers OpenTelemetry export], [Workers traces], [Observability datasets], [AI Gateway logging]
 - `workers-rs` v0.9.0: [release](https://github.com/cloudflare/workers-rs/releases/tag/v0.9.0),
@@ -2887,6 +2907,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [GitHub: events]: https://docs.github.com/en/rest/activity/events
 [how-to: audit trail]: how-to/lock-the-audit-trail.md
 [how-to: shut off the factory]: how-to/shut-off-the-factory.md
+[how-to: deploy]: how-to/deploy-the-factory.md
 [how-to: sandbox container]: how-to/check-the-sandbox-container.md
 [Containers local development]: https://developers.cloudflare.com/containers/guides/local-dev/
 [Containers: start options]: https://developers.cloudflare.com/durable-objects/api/container/
