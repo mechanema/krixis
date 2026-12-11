@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# The repository of the reference set of the tests: a crate with no dependency, so that any cargo command in the
+# sandbox works offline.
+[package]
+name = "greet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own: the fixture is not a member of the Krixis workspace.
+[workspace]

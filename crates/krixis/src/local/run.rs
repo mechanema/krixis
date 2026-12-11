@@ -135,6 +135,10 @@ pub struct Outcome {
     /// What the verifier found in the audit trail of the run, against the head of the chain that
     /// the run storage holds (issue #17).
     pub trail: Verification,
+    /// How many recorded responses [`ReplayClient`] served: the model calls of the run, in order.
+    /// A call that found no response left is not counted. The evaluation harness (issue #34)
+    /// reads the usage of these responses.
+    pub model_calls: usize,
 }
 
 impl Outcome {
@@ -282,6 +286,7 @@ impl<X: Sandbox> Local<'_, X> {
                     stop,
                     failures,
                     trail,
+                    model_calls: self.model.requests().len(),
                 });
             }
             if wakes == MAX_WAKES {

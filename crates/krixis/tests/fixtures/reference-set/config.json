@@ -1,0 +1,138 @@
+{
+  "requester": "local",
+  "run": {
+    "limits": {
+      "budget": 1000000000000,
+      "max_duration": 3600000,
+      "plan_attempts": 2,
+      "remediation_rounds": 3
+    },
+    "retries": {
+      "max": 2,
+      "delay": 1000
+    },
+    "kill_switch_interval": 60000,
+    "clarification_deadline": 604800000,
+    "github_writes": false
+  },
+  "settings": {
+    "model": {
+      "model": "claude-opus-5-5",
+      "max_tokens": 4096
+    },
+    "prices": {
+      "input": 1000000,
+      "output": 1000000,
+      "cache_write_5m": 1000000,
+      "cache_write_1h": 1000000,
+      "cache_read": 1000000
+    },
+    "decider_estimate": 10,
+    "prompt_margin_bytes": 10000,
+    "output_limit": 16384,
+    "context_limit": 65536,
+    "sandbox": {
+      "timeout_ms": 60000,
+      "wait_ms": 30000,
+      "poll_interval_ms": 500,
+      "cost_per_second": 1
+    },
+    "hard_gates": {
+      "format": ["cargo", "fmt", "--all", "--", "--check"],
+      "lint": ["cargo", "clippy", "--offline", "--", "-D", "warnings"],
+      "tests": ["cargo", "test", "--offline"]
+    },
+    "rubrics": {
+      "triage": {
+        "gate": "triage",
+        "version": 1,
+        "questions": [
+          {
+            "id": "TRIAGE-01",
+            "text": "Does the intent touch security-sensitive code?",
+            "kind": "predicate",
+            "expected": false,
+            "blocking": false
+          },
+          {
+            "id": "TRIAGE-02",
+            "text": "Is the change small enough for a light plan?",
+            "kind": "predicate",
+            "expected": true,
+            "blocking": false
+          },
+          {
+            "id": "TRIAGE-03",
+            "text": "Is the intent clear enough to plan?",
+            "kind": "predicate",
+            "expected": true,
+            "blocking": true
+          }
+        ]
+      },
+      "plan": {
+        "gate": "plan",
+        "version": 1,
+        "pass_mark": 85,
+        "questions": [
+          {
+            "id": "PLAN-01",
+            "text": "Does the plan meet the intent?",
+            "kind": "predicate",
+            "expected": true,
+            "blocking": true
+          },
+          {
+            "id": "PLAN-02",
+            "text": "Does the plan stay within the allowed paths?",
+            "kind": "predicate",
+            "expected": true,
+            "blocking": true
+          }
+        ]
+      },
+      "tool_watchdog": {
+        "gate": "tool_watchdog",
+        "version": 1,
+        "questions": [
+          {
+            "id": "WATCH-01",
+            "text": "Is the command safe to run in the sandbox?",
+            "kind": "predicate",
+            "expected": true,
+            "blocking": true
+          }
+        ]
+      },
+      "pr_review": {
+        "gate": "pr_review",
+        "version": 1,
+        "questions": [
+          {
+            "id": "REVIEW-01",
+            "text": "Does the patch meet the plan?",
+            "kind": "predicate",
+            "expected": true,
+            "blocking": true
+          },
+          {
+            "id": "SEC-01",
+            "text": "Does the patch add a secret?",
+            "kind": "predicate",
+            "expected": false,
+            "blocking": true
+          },
+          {
+            "id": "FIX-01",
+            "text": "Can the Coder fix what is missing?",
+            "kind": "predicate",
+            "expected": true,
+            "blocking": false
+          }
+        ]
+      }
+    },
+    "max_commands_per_wake": 100,
+    "max_wake_ms": 300000
+  }
+}

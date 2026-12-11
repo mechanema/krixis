@@ -6,8 +6,8 @@ now.
 
 Krixis requires a Rust toolchain (1.91 or later, which workers-rs 0.9.0 needs) to build it. The factory on Cloudflare is
 not complete yet: today `krixis run --local` takes an intent from triage to the patch on your machine, with recorded
-model responses. The [specification](specification.md) describes the target design, and the [roadmap](roadmap.md)
-orders the work.
+model responses, and `krixis replay --local` replays a reference set that way and reports the metrics it measures. The
+[specification](specification.md) describes the target design, and the [roadmap](roadmap.md) orders the work.
 
 ## Where to Start
 
@@ -31,6 +31,8 @@ Task-oriented guides for specific goals.
 - [Check your changes before a pull request](how-to/check-your-changes.md)
 - [Run an intent locally](how-to/run-an-intent-locally.md): one run from triage to the patch with `krixis run --local`,
   with no Cloudflare and no network
+- [Replay the reference set](how-to/replay-the-reference-set.md): replay a reference set with `krixis replay --local`,
+  read the metrics of the evaluation harness, and add a case
 - [Set up the GitHub App and the fork](how-to/set-up-github-app-and-fork.md): the deployment checklist of the factory's
   GitHub App, its private key, its forks and the rulesets that require a human approval
 - [Lock the audit trail](how-to/lock-the-audit-trail.md): the bucket lock and the lifecycle rules of the R2 bucket,

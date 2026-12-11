@@ -1,0 +1,13 @@
+{
+  "kind": "seeded",
+  "repo": "greet",
+  "note": "The Coder finishes without a change: the patch is empty. The sterile loop rule (#19) ends the run before the final diff gate (#10), which would fail it too.",
+  "evidence": [
+    "crates/krixis-core/tests/lifecycle/transitions.rs::an_empty_patch_escalates_as_a_sterile_loop",
+    "crates/krixis-policy/tests/final_diff/fail_closed.rs::an_empty_patch_fails_the_gate"
+  ],
+  "expected": {
+    "final_diff": "block",
+    "secret_scan": "pass"
+  }
+}

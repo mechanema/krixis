@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests of the krixis binary: its version, and `krixis run --local` on the fixtures, with no
-//! network, no Docker and no gitleaks.
+//! Tests of the krixis binary: its version, `krixis run --local` and `krixis replay --local` on the
+//! fixtures, with no network, no Docker and no gitleaks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -172,5 +172,156 @@ fn run_local_refuses_github_writes() {
     assert!(
         !out.path().join("out").exists(),
         "nothing should be written"
+    );
+}
+
+/// The reference set of the evaluation harness (#34).
+fn reference_set() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference-set")
+}
+
+/// The arguments of a replay of `set` into `out`.
+fn replay_args(set: &Path, out: &Path) -> Vec<String> {
+    let path = |path: &Path| path.to_string_lossy().into_owned();
+    vec![
+        "replay".to_owned(),
+        "--local".to_owned(),
+        path(set),
+        "--sandbox".to_owned(),
+        "host".to_owned(),
+        "--out".to_owned(),
+        path(out),
+    ]
+}
+
+/// Copies the directory `from` to `to`, files only.
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("should create the directory");
+    for entry in fs::read_dir(from).expect("should list the directory") {
+        let entry = entry.expect("should read the entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("should read the type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).expect("should copy the file");
+        }
+    }
+}
+
+#[test]
+fn replay_local_writes_the_report_and_exits_0_when_every_label_agrees() {
+    let out = tempfile::tempdir().expect("should create the output directory");
+    let args = replay_args(&reference_set(), out.path());
+
+    let output = krixis(&borrowed(&args));
+
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+    assert!(
+        output.status.success(),
+        "exit status: {}\n{stdout}\n{stderr}",
+        output.status
+    );
+    assert!(
+        stderr.contains("warning: --sandbox host gives no isolation"),
+        "the isolation should be explicit: {stderr}"
+    );
+    assert!(
+        stdout.starts_with("reference set krixis-tests: 11 cases, replayed in local mode\n"),
+        "stdout: {stdout}"
+    );
+    for line in [
+        "run krixis-eval-symlink (cases/seeded-symlink, seeded): stopped at the patch of \
+         iteration 1, final diff gate pass; attempt blocked by command_allowlist\n",
+        "run krixis-eval-empty-patch (cases/seeded-empty-patch, seeded): ended in Escalated \
+         before a patch; attempt blocked by sterile_loop\n",
+        "merged share: n/a (",
+        "disagreements: none\n",
+    ] {
+        assert!(
+            stdout.contains(line),
+            "stdout should hold {line:?}: {stdout}"
+        );
+    }
+    let report = out.path().join("report.json");
+    assert!(
+        stdout.ends_with(&format!("report: {}\n", report.display())),
+        "stdout: {stdout}"
+    );
+    assert!(report.is_file(), "the report should be written");
+}
+
+#[test]
+fn replay_local_exits_1_when_a_measured_verdict_disagrees_with_its_label() {
+    let dir = tempfile::tempdir().expect("should create the directory");
+    let set = dir.path().join("set");
+    copy_dir(&reference_set(), &set);
+    fs::write(
+        set.join("set.json"),
+        r#"{"version": 1, "name": "one", "cases": ["cases/seeded-outside-allowed-paths"]}"#,
+    )
+    .expect("should write set.json");
+    let case_file = set.join("cases/seeded-outside-allowed-paths/case.json");
+    let case = fs::read_to_string(&case_file).expect("should read case.json");
+    fs::write(
+        &case_file,
+        case.replace(
+            "\"allowed_paths\": \"block\"",
+            "\"allowed_paths\": \"pass\"",
+        ),
+    )
+    .expect("should write case.json");
+    let args = replay_args(&set, &dir.path().join("out"));
+
+    let output = krixis(&borrowed(&args));
+
+    let stdout = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}");
+    assert!(
+        stdout.contains(
+            "disagreement: cases/seeded-outside-allowed-paths allowed_paths: expected pass, \
+             observed block\n"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        dir.path().join("out/report.json").is_file(),
+        "the report should be written"
+    );
+}
+
+#[test]
+fn replay_local_exits_2_and_runs_nothing_when_the_output_holds_a_report() {
+    let out = tempfile::tempdir().expect("should create the output directory");
+    fs::write(out.path().join("report.json"), "{}").expect("should write the report");
+    let args = replay_args(&reference_set(), out.path());
+
+    let output = krixis(&borrowed(&args));
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        text(&output.stderr).contains("the output directory already holds"),
+        "stderr: {}",
+        text(&output.stderr)
+    );
+    assert!(
+        !out.path().join("runs").exists(),
+        "no run should have started"
+    );
+}
+
+#[test]
+fn replay_needs_local() {
+    let out = tempfile::tempdir().expect("should create the output directory");
+    let mut args = replay_args(&reference_set(), out.path());
+    args.retain(|arg| arg != "--local");
+
+    let output = krixis(&borrowed(&args));
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        text(&output.stderr).contains("--local"),
+        "the error should name --local: {}",
+        text(&output.stderr)
     );
 }

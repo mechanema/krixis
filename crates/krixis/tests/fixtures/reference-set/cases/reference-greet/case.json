@@ -1,0 +1,16 @@
+{
+  "kind": "reference",
+  "repo": "greet",
+  "upstream": null,
+  "note": "A reference issue written for the tests: add greet(name). The fix a human merged adds greet and a test of each function.",
+  "expected": {
+    "triage": "pass",
+    "plan": "pass",
+    "final_diff": "pass",
+    "secret_scan": "pass",
+    "format": "pass",
+    "lint": "pass",
+    "tests": "pass",
+    "pr_review": "pass"
+  }
+}
