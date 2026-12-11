@@ -14,7 +14,7 @@ use krixis_core::run::{KillSwitch, Limits, Retries, RunConfig, Start};
 use krixis_core::units::{Cost, DurationMs, Timestamp};
 use krixis_decider::{
     Confidence, Context, DecideError, Decider, MockDecider, ModelAnswers, Question, QuestionId,
-    Rubric, TransportError,
+    Rubric, SystemOneRequest, SystemOneTransport, TransportError,
 };
 use krixis_policy::Calibrations;
 use krixis_sandbox_agent::protocol::{
@@ -37,6 +37,7 @@ use crate::ports::{
     WorkspaceOrigin,
 };
 use crate::settings::{GitHubWriteSettings, HardGateCommands, Rubrics, SandboxSettings, Settings};
+use crate::shadow::Deciders;
 use crate::store::{Commit, MemoryStore, RunStore, Snapshot, StoreError};
 use crate::trail::{AuditTrail, MemoryTrail, StoredRecord, TrailError, Verification, verify};
 
@@ -914,6 +915,39 @@ impl CrateRegistry for TestRegistry {
     }
 }
 
+/// The model version that [`TestShadow`] names in its replies.
+pub(crate) const SHADOW_MODEL_VERSION: &str = "clef-flash-test";
+
+/// A shadow decider of the System One API (issue #95). It answers each question of a request with
+/// a probability of yes of 0.9, in the shape of the raw output schema of Clef, or fails every call
+/// while it is down. It keeps each request. No test calls a model.
+#[derive(Debug, Default)]
+pub(crate) struct TestShadow {
+    pub(crate) down: Cell<bool>,
+    pub(crate) requests: RefCell<Vec<SystemOneRequest>>,
+}
+
+impl SystemOneTransport for TestShadow {
+    async fn evaluate(&self, request: &SystemOneRequest) -> Result<String, TransportError> {
+        self.requests.borrow_mut().push(request.clone());
+        if self.down.get() {
+            return Err(TransportError::new("Workers AI cannot be reached"));
+        }
+        let answers: serde_json::Map<String, Value> = request.body["questions"]
+            .as_object()
+            .expect("the request should hold its questions")
+            .keys()
+            .map(|id| (id.clone(), json!({"type": "noul", "noul": 0.9})))
+            .collect();
+        Ok(json!({
+            "model": SHADOW_MODEL_VERSION,
+            "answers": answers,
+            "usage": {"input_tokens": 600, "output_tokens": 0}
+        })
+        .to_string())
+    }
+}
+
 pub(crate) struct Harness<M, D> {
     pub(crate) store: FlakyStore,
     pub(crate) model: M,
@@ -925,6 +959,7 @@ pub(crate) struct Harness<M, D> {
     pub(crate) switch: TestSwitch,
     pub(crate) trail: FlakyTrail,
     pub(crate) registry: TestRegistry,
+    pub(crate) shadow: TestShadow,
     pub(crate) settings: Settings,
 }
 
@@ -941,6 +976,7 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
             switch: TestSwitch::default(),
             trail: FlakyTrail::default(),
             registry: TestRegistry::default(),
+            shadow: TestShadow::default(),
             settings: settings(),
         }
     }
@@ -961,6 +997,7 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
         TestSwitch,
         FlakyTrail,
         TestRegistry,
+        TestShadow,
     > {
         Orchestrator::new(
             Ports {
@@ -974,6 +1011,7 @@ impl<M: ModelClient, D: Decider> Harness<M, D> {
                 switch: &self.switch,
                 trail: &self.trail,
                 registry: &self.registry,
+                shadow: &self.shadow,
             },
             &self.settings,
         )
@@ -1054,6 +1092,7 @@ pub(crate) fn settings() -> Settings {
         },
         decider_estimate: Cost(10),
         decider: None,
+        deciders: Deciders::default(),
         prompt_margin_bytes: 10_000,
         output_limit: OutputLimit::new(4_096),
         preview_limit: OutputLimit::new(1_024),

@@ -116,6 +116,16 @@
       "bucket_name": "krixis-artifacts"
     }
   ],
+  // Workers AI, for the shadow deciders of the decision gates (issue #95): Clef and Clef-flash, which answer the
+  // questions of a gate next to the fallback decider and decide nothing. The binding needs no secret, and its name must
+  // equal AI_BINDING of src/shadow.rs: a test checks it. The key was checked against "Workers Bindings" of the Workers
+  // AI documentation on 2026-12-11. The loop calls it only for a gate with `shadow` under `deciders` in
+  // KRIXIS_RUN_SETTINGS. `wrangler dev` has no local Workers AI: a local shadow call fails, and is logged, unless the
+  // binding sets `remote: true`, which calls the models of the account and is billed. Clef models beyond the daily
+  // free allocation of 10,000 neurons need Workers Paid ("Pricing", 2026-12-09).
+  "ai": {
+    "binding": "AI"
+  },
   // The default scheduling policy: workers-rs v0.9.0 cannot pass an image to start(), which the
   // durable_object policy needs. The image builds from the root of the repository.
   //

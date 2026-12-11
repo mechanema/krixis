@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::decider::DeciderSettings;
 use crate::github::Repository;
+use crate::shadow::Deciders;
 
 /// The settings of the loop, the same for every event of a run.
 ///
@@ -33,6 +34,11 @@ pub struct Settings {
     /// its decider from it. Missing, every call of a decision gate fails with a clear error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decider: Option<DeciderSettings>,
+    /// The deciders of each decision gate (issue #95): the one that decides, and an optional shadow
+    /// decider that answers the same questions and decides nothing. Missing, no gate has a shadow
+    /// decider, and the run behaves as before.
+    #[serde(default)]
+    pub deciders: Deciders,
     /// The bytes added to the conversation of an agent before its next request, at most: the task
     /// of a turn or the results of tool calls. The estimate of a model call counts them.
     pub prompt_margin_bytes: u64,
@@ -69,6 +75,8 @@ pub struct Settings {
     /// No command starts once the wake has run this long, in milliseconds. An alarm handler has 15
     /// minutes of wall time: this bound plus the longest command, such as a model call up to its
     /// gateway timeout, must stay below it. A wake cut by the limit costs a retry of its command.
+    /// A `CallDecider` of a gate with a shadow decider waits for both calls: its longest run is the
+    /// timeout of the deciding call plus the timeout of the shadow call.
     pub max_wake_ms: u64,
     /// Where the GitHub writes may go, and how many a day (issue #14). Missing, every write is
     /// denied.

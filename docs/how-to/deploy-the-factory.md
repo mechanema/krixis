@@ -237,6 +237,13 @@ of `<owner>/<test-repository>`. Where the values come from:
 - **`max_wake_ms`** plus the longest command must stay below the 15 minutes of wall time of an alarm. The longest is a
   model call, which AI Gateway may hold for 10 minutes, `MODEL_TIMEOUT_MS` in `krixis-worker`: 4 + 10 = 14 minutes. A
   sandbox command does not count, since a wake waits `wait_ms` at most for it, then polls it on the next wake.
+- **`deciders`** is absent: no gate has a shadow decider, and the run behaves as before issue #95. To run Clef in shadow
+  on a gate, add for example `"deciders": {"triage": {"shadow": {"model": "clef-flash", "estimate": 934}}}`. The
+  estimate bounds the input tokens of a call by the context window of the model, at its input price, rounded up:
+  24,576 × $0.038 per million is 934 micro-dollars for `clef-flash`, and 65,536 × $0.24 per million is 15,729 for `clef`
+  ([Decision Providers](../specification.md#decision-providers), prices checked on 2026-12-11). A shadow call adds up to
+  30 seconds to a decision: 4 + 10 + 0.5 = 14.5 minutes, still below the 15 minutes of an alarm. `wrangler.jsonc` binds
+  Workers AI as `AI`; beyond 10,000 neurons a day, Workers AI needs Workers Paid.
 
 ### 7. Set the Variables of `krixis-ingress`
 

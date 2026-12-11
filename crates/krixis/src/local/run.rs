@@ -16,6 +16,7 @@ use krixis_orchestrator::final_diff::{FinalDiff, final_diff};
 use krixis_orchestrator::github::NoGitHub;
 use krixis_orchestrator::layout;
 use krixis_orchestrator::prefetch::NoRegistry;
+use krixis_orchestrator::shadow::NoShadow;
 use krixis_orchestrator::{
     ArtifactStore as _, AuditTrail as _, Clock as _, CommandError, FixedSwitch, Orchestrator,
     Ports, Report, RunIndex as _, RunStore as _, Sandbox, Verification, verify,
@@ -236,6 +237,9 @@ impl<X: Sandbox> Local<'_, X> {
                 trail: self.artifacts,
                 // The host seeds the workspace: the loop runs no crate prefetch.
                 registry: &NoRegistry,
+                // The local runner has no Workers AI binding: a gate that names a shadow decider logs
+                // a failed shadow call, and decides as before.
+                shadow: &NoShadow,
             },
             &settings,
         );

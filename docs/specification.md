@@ -3,7 +3,7 @@
 Krixis is an agentic software factory in Rust on Cloudflare that turns an intent into a verified pull request. A
 human reviews every pull request and decides to merge it.
 
-Status: work in progress, last updated on 2026-12-10. The tracking issue is [#25].
+Status: work in progress, last updated on 2026-12-11. The tracking issue is [#25].
 
 ## How to Read This Specification
 
@@ -314,7 +314,8 @@ harness reads the merges is open ([#24]).
 ### Decision Providers
 
 Proposed in [#8]. [#47] built the trait, the mock decider, the fallback decider and the cache key. [#86] made the
-fallback decider the decider of the run's Durable Object. [#50] tracks the provider adapters and their calibration.
+fallback decider the decider of the run's Durable Object. [#95] added Clef on Workers AI as a shadow decider. [#50]
+tracks the provider adapters and their calibration.
 
 - `krixis-decider` defines a `Decider` trait. It takes a rubric and a context, and returns a decision record.
 - A mock decider serves tests and the local mode ([#23]).
@@ -326,7 +327,9 @@ fallback decider the decider of the run's Durable Object. [#50] tracks the provi
     ([Jev on AI/ML API]);
   - the OpenAI API reference has a "Create a decision" page (`POST /v1/decisions`), where only `gpt-6-luna` is
     supported ([OpenAI API: decisions]);
-  - [#8] found no published source for `gemini-decision-1`. This specification did not check it again.
+  - [#8] found no published source for `gemini-decision-1`. This specification did not check it again;
+  - on 2026-12-11, Workers AI hosts Clef and Clef-flash, Decision Models that "follow the System One API"
+    ([Workers AI: Clef launch]). Clef stays a candidate until [#50] calibrates it: it runs as a shadow decider only.
 - Thresholds are set per provider, model and rubric version, and calibrated against a labelled set. Calibration scores,
   such as the Brier score, are stored in D1.
 - The decision cache key hashes canonical JSON, and includes the provider, the model version and the rubric version.
@@ -371,6 +374,80 @@ fallback decider the decider of the run's Durable Object. [#50] tracks the provi
 - Structured outputs do not guarantee the case of an `enum` value, typically for the first letter of a word after a
   space ([Anthropic: structured outputs]). The values of the schema are `yes`, `no` and `1` to `5`, with no space. An
   answer in another case is of the wrong kind: it is unreadable, and fails closed.
+
+**Clef in shadow.** Built in [#95]. The facts below were checked on 2026-12-11, on the model pages of Clef and
+Clef-flash and their raw API schemas ([Workers AI: Clef], [Workers AI: Clef-flash]), unless another source is named.
+
+| Model        | Model id                    | Parameters | Context window | Price per million input tokens |
+| ------------ | --------------------------- | ---------- | -------------- | ------------------------------ |
+| `clef`       | `@cf/cloudflare/clef`       | 27B        | 65,536 tokens  | $0.24                          |
+| `clef-flash` | `@cf/cloudflare/clef-flash` | 9B         | 24,576 tokens  | $0.038                         |
+
+- Output tokens are free. Beyond the free allocation of 10,000 neurons a day, Workers AI needs Workers Paid
+  ([Workers AI: pricing], updated 2026-12-09). The launch post gives both models a context of 64K tokens
+  ([Workers AI: Clef launch], 2026-10-01): it contradicts the 24,576 tokens of the page of Clef-flash. Krixis keeps the
+  smaller one.
+- The request holds `model` (`clef` or `clef-flash`), `state` (the material, a string) and `questions`: 1 to 64 typed
+  questions keyed by an id of letters, digits, `_`, `.` and `-`, 100 characters at most.
+- A `noul` question has its `instructions`, and its answer is `{"type": "noul", "noul": p}`: `p` is the probability
+  that the answer is yes, from 0 to 1. A `noul` answer has no `confidence` field: only `choice` and `score` answers have
+  one ([Workers AI: decision models], updated 2026-11-30).
+- A `score` question needs `criteria`: 2 to 10 level descriptions, lowest first, indexed from 0.
+- The reply holds `model`, "the model that performed the evaluation", `answers`, keyed by question id, and `usage`.
+  The pages show no example of a reply, and no version of a model.
+- "Long text state is truncated to fit the model's token limit." The truncation is silent.
+- The errors page lists codes such as 3040, out of capacity, and 3006, request too large. It documents no JSON shape of
+  a failed reply, and the shape of an error of the binding only for a call through a gateway:
+  `AiGatewayError: <CODE>: <MESSAGE>` ([Workers AI: errors], updated 2026-11-06).
+
+What the System One decider of `krixis-decider` does:
+
+- It sends each predicate of the rubric as a `noul` question, with the text of the question as `instructions`. The
+  `state` is the JSON text of the sections of the context, as the fallback decider sends it.
+- It reads a `noul` answer as the answer `p >= 0.5`, with the confidence `max(p, 1 - p)`. A `confidence` field in the
+  reply is not read. The rules of the unreadable answers ([Answers](#answers)) apply: a missing entry or `noul` is
+  `missing`, two entries or two `noul` fields are `duplicated`, another `type` or a `noul` that is not a number is
+  `wrong_kind`, and a `noul` outside 0 to 1 is `invalid_confidence`.
+- It refuses a rubric with a score question, with the reason, before any call: a rubric holds no description per
+  level, and its scores run from 1 to 5, not from 0.
+- It refuses a request that may not fit the context window, before any call, instead of letting the model cut the
+  state. The bound is seven eighths of the window, read as bytes: 57,344 bytes for Clef, 21,504 bytes for Clef-flash.
+  A token covers one byte of text or more, the rule of the estimate of a model call. The decider measures the compact
+  JSON of the whole request, with each character outside ASCII counted as its `\u` escape, 6 or 12 bytes. The last
+  eighth is left to the prompt template of the model, which Cloudflare does not document. The `usage.input_tokens` of
+  the first replies of a deployed run check the bound ([#87]).
+- The model id names no version. The model version of the answers is the `model` field of the reply: a reply without
+  one fails the call. The pin is only as strong as what the field holds: the first shadow answer of a deployed run
+  shows its value ([#87]). The cache key hashes the provider `workers-ai`, the model id and that version.
+
+How a run uses it:
+
+- `deciders` in the settings names, per gate, the decider that decides, `fallback` by default, and an optional
+  `shadow` with its `model` and its `estimate`. Settings that let `clef` or `clef-flash` decide a gate are refused:
+  Clef stays a candidate until [#50] calibrates it. With no `shadow`, a run behaves as before.
+- The Worker calls Clef through the Workers AI binding, `env.AI.run()`, not through the REST API and AI Gateway. The
+  binding needs no secret; the REST API needs a token with "Workers AI - Read" and "Workers AI - Edit"
+  ([Workers AI: REST API], updated 2026-12-08). `worker` 0.9.0 has `Ai::run(model, input)`, with no gateway option, so
+  a shadow call leaves no gateway log. The URL of a Workers AI model behind AI Gateway, and whether the gateway wraps its
+  reply, are not on the page of the Workers AI provider ([AI Gateway: Workers AI], updated 2026-09-17). Under
+  `wrangler dev`, the binding fails unless it sets `remote: true` ([Workers AI: bindings], updated 2026-12-08).
+- The shadow call runs in the same attempt of `CallDecider`, once the deciding decider has answered, and the attempt
+  waits for it, 30 seconds at most. A failed deciding call is retried: a shadow call before it would be paid again for
+  each retry. The kill switch is read again just before the shadow call, as before each call: a switch that is on, or
+  that cannot be read, holds it, and nothing is sent.
+- Its answers go to `runs/<run_id>/shadow/<seq>-<gate>.json` ([R2 Layout](#r2-layout)), with the run, the `seq` of the
+  decision record of the attempt, the gate, the rubric version, the provider, the model, its version, the cache key
+  and the answers. They change no band, no verdict and no state of the run, and stay out of `audit/`: out of the hash
+  chain of the decision records and out of the bucket lock.
+- A shadow call that fails, or whose answers R2 does not take, fails nothing and never reaches the context of the run.
+  The Worker logs one JSON line per shadow call, `krixis.decider.shadow`: the gate, the `seq`, the model, the outcome
+  and the charge, never a byte of the context. An error of the binding keeps only its code of four digits: the rest of
+  its text could echo the state.
+- The run is charged the `estimate` of each shadow call, failed or not, unless the kill switch held it or the decider
+  refused it before it was sent ([Limits](#limits)). This is the one effect of a shadow decider on a run: it spends budget, so the run can escalate on
+  its budget sooner.
+- A crash during the shadow call cuts the attempt, and its retry asks the deciding decider again. A shadow record may
+  then stay with no decision record of its `seq`.
 
 ### Workspace
 
@@ -735,6 +812,9 @@ The budget, the maximum duration, the plan attempts and the remediation rounds c
 - After the call, the Durable Object charges the usage that the call reports. A price table in the configuration turns
   usage into cost. A sandbox call is charged for the time the command ran, at a rate set in the configuration.
 - A call that reports no usage is charged its estimate.
+- A gate with a shadow decider adds the largest `estimate` of the shadow deciders to the estimate of each
+  `CallDecider`. Each attempt is charged the estimate of the deciding call plus the `estimate` of its own shadow call,
+  unless that call was held or refused before it was sent ([#95]).
 - The cost spent is part of the run state, so it is stored with the state ([Run Orchestrator](#run-orchestrator)).
 - Where the loop reads the usage of each model call depends on the provider, and is open ([#33]).
 
@@ -1603,6 +1683,7 @@ runs/<run_id>/
   intent.json
   plans/<attempt>.json
   questions/<seq>.json          the question of a clarify outcome, while GitHub writes are off (#60)
+  shadow/<seq>-<gate>.json      the answers of the shadow decider of a gate (#95)
   patches/<iteration>.patch
   context/patch-<iteration>.patch  the patch of each iteration (#60)
   context/output-<command>.txt     a tool output above the size threshold (#22)
@@ -1613,6 +1694,8 @@ audit/<run_id>/
 ```
 
 - A question is named by the `seq` of the triage decision record that asked it.
+- The answers of a shadow decider are named by the `seq` of the decision record of the same attempt. They decide
+  nothing, so they are run artifacts, out of `audit/` ([Decision Providers](#decision-providers), [#95]).
 - Each attempt of a decision gate reserves its `seq` before it calls the Decision Model. An attempt that a crash cuts
   leaves no record: its `seq` stays a gap, and the retry takes the next one, so no key is written twice ([#60], [#17]).
 - The patch of each `Coding` iteration is kept under `context/` for the Critic and the pull request review gate.
@@ -2889,6 +2972,7 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [#82]: https://github.com/mechanema/krixis/issues/82
 [#86]: https://github.com/mechanema/krixis/issues/86
 [#87]: https://github.com/mechanema/krixis/issues/87
+[#95]: https://github.com/mechanema/krixis/issues/95
 [#88]: https://github.com/mechanema/krixis/issues/88
 [Durable Objects: alarms]: https://developers.cloudflare.com/durable-objects/api/alarms/
 [Durable Objects: `setAlarm`]: https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#setalarm
@@ -2922,6 +3006,15 @@ Every issue below is open. Its proposal is described in the sections above, and 
 [AI Gateway: provider native]: https://developers.cloudflare.com/ai-gateway/usage/providers/
 [AI Gateway: Anthropic]: https://developers.cloudflare.com/ai-gateway/usage/providers/anthropic/
 [Anthropic: structured outputs]: https://platform.claude.com/docs/en/build-with-claude/structured-outputs
+[AI Gateway: Workers AI]: https://developers.cloudflare.com/ai-gateway/usage/providers/workersai/
+[Workers AI: Clef]: https://developers.cloudflare.com/workers-ai/models/clef/
+[Workers AI: Clef-flash]: https://developers.cloudflare.com/workers-ai/models/clef-flash/
+[Workers AI: Clef launch]: https://developers.cloudflare.com/changelog/post/2026-10-01-clef-workers-ai/
+[Workers AI: decision models]: https://developers.cloudflare.com/workers-ai/concepts/decision-models/
+[Workers AI: pricing]: https://developers.cloudflare.com/workers-ai/platform/pricing/
+[Workers AI: errors]: https://developers.cloudflare.com/workers-ai/platform/errors/
+[Workers AI: bindings]: https://developers.cloudflare.com/workers-ai/configuration/bindings/
+[Workers AI: REST API]: https://developers.cloudflare.com/workers-ai/get-started/rest-api/
 [Anthropic: define tools]: https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools
 [Anthropic: models overview]: https://platform.claude.com/docs/en/about-claude/models/overview
 [workers-rs `worker-macros`]: https://github.com/cloudflare/workers-rs/blob/v0.9.0/worker-macros/src/lib.rs

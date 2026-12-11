@@ -17,5 +17,6 @@ mod prefetch;
 mod run;
 mod secret_scan;
 mod seed;
+mod shadow;
 mod tools;
 mod trail;
