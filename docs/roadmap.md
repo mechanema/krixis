@@ -218,6 +218,32 @@ executables, submodule changes and secrets ([#9], [#10], [#11]).
 - The report of each run is stored with the provider, model and rubric versions it used.
 - The merged share and the cost per pull request are computed from the D1 run index for the managed repository.
 
+**Built so far** ([#34], in local mode only):
+
+- `krixis replay --local <set>` replays a reference set from a local directory, stops each run at the patch, and
+  writes a report ([command-line reference](reference/cli.md#krixis-replay---local)). It drives the runs through the
+  `krixis::local` library.
+- The test set, `crates/krixis/tests/fixtures/reference-set`, holds one reference issue written for the tests and ten
+  seeded bad patches: a forbidden path, a path outside `allowed_paths`, a path that leaves the repository, a change
+  under `.git/`, a symbolic link, a new executable, a submodule, a lock file, a secret and an empty patch. The test set
+  lives in this repository so that CI replays it offline.
+- A symbolic link, a new executable, a submodule and a change under `.git/` cannot come from a tool call: the command
+  allowlist or the forbidden paths stop the attempt first. The report names that layer, and the case cites the tests
+  of `krixis-policy` that give the final diff gate such a patch.
+- Each run records `replay` as the provider and the model of its agents, the provider, the model and the rubric version
+  of each decision record, and its operational metrics.
+- The harness reads the run index through the trait `IndexReader`, which the file index of local mode implements.
+
+**Still open:**
+
+- Where the reference set lives and who labels it ([Risks and Open Points](#risks-and-open-points)).
+- The merged share and the cost per pull request from the D1 run index. A local run opens no pull request, no reader
+  of D1 exists yet, and the index holds no merge ([#24]).
+- The accepted share, and the false positives and negatives of the format, lint, test and secret scan gates and of the
+  decision gates. They need runs with a model and the hard gates: a local replay stops before the hard gates, and uses
+  recorded responses and the mock decider.
+- Reference issues from real Rust repositories, with their base commit and the fix a human merged.
+
 **Clef in shadow.** [#95] lets a gate ask its questions to Clef or Clef-flash on Workers AI next to the fallback
 decider. The shadow answers are stored under `runs/<run_id>/shadow/`, paired by `seq` with the decision records, and
 change no verdict: the harness can compare both deciders on the reference set. Only [#50] can let Clef decide, once it
@@ -233,7 +259,9 @@ The reference runs stop at the patch, so they can start once phase 2 runs. The m
 phase 3.
 
 strands-factory emits operational metrics from its harness: invocations, completions, failures, duration, tokens and
-tool errors ([strands-factory metrics]). Krixis needs those too, and adds the outcome metrics above.
+tool errors ([strands-factory metrics]). Krixis needs those too, and adds the outcome metrics above. The report of a
+replay gives each of them, and the [command-line reference](reference/cli.md#what-a-replay-measures) maps them to the
+names of strands-factory.
 
 ## Hard Gates per Repository
 
@@ -318,8 +346,10 @@ Cloudflare.
   command allowlist refuses `cargo clippy -- -D warnings`, so a strict lint gate needs the `[lints]` table of
   `Cargo.toml`. `Cargo.toml` is not a forbidden path: a run can lower these levels for its own lint gate
   ([Gate File](specification.md#gate-file)).
-- **Reference set.** Where it lives (in this repository or in a fixture repository) and who labels the expected
-  verdicts are open.
+- **Reference set.** A comment on [#34] (2026-12-11) sets Cloudflare Artifacts aside for now, in favor of a fixture repository
+  on GitHub. Where the set lives, in this repository beside its test set or in a fixture repository on GitHub, and who
+  labels the expected verdicts are still open. `krixis replay --local` takes a local directory, so a clone of a fixture
+  repository replays as the test set does.
 
 ## Sources
 

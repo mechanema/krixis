@@ -8,6 +8,8 @@ already know the basics from the [tutorial](../tutorials/getting-started.md).
 - [Check your changes before a pull request](check-your-changes.md)
 - [Run an intent locally](run-an-intent-locally.md): one run from triage to the patch with `krixis run --local`, with
   no Cloudflare and no network
+- [Replay the reference set](replay-the-reference-set.md): replay a reference set with `krixis replay --local`, read the
+  metrics of the evaluation harness, and add a case
 - [Set up the GitHub App and the fork](set-up-github-app-and-fork.md): the deployment checklist of the factory's GitHub
   App, its private key, its forks and the rulesets that require a human approval
 - [Set up the ingress and the intake queue](set-up-the-ingress-and-the-intake-queue.md): the deployment checklist of

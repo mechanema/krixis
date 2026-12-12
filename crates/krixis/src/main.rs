@@ -7,11 +7,16 @@
 //! krixis                      prints the name and the version
 //! krixis run --local <intent.json> --repo <dir> --config <config.json>
 //!            --responses <responses.json> --sandbox host --out <dir>
+//! krixis replay --local <set-dir> --sandbox host --out <dir>
 //! ```
 //!
 //! Exit status of `krixis run`: 0 when the run stops at a patch that passes the final diff gate,
 //! 1 when it stops otherwise (escalated, closed, or a patch that fails the gate), 2 when it cannot
 //! run (command line, inputs, files).
+//!
+//! Exit status of `krixis replay`: 0 when every measured verdict agrees with its label and every
+//! audit trail verifies, 1 otherwise, 2 when the replay cannot run (command line, reference set,
+//! output directory, a case that cannot run).
 
 use core::error::Error;
 use std::io::{self, Write as _};
@@ -19,6 +24,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use krixis::eval::{EvalError, REPORT_FILE, ReferenceSet, Report, replay};
 use krixis::local::{HostSandbox, Inputs, LocalError, Outcome, OutputDir, Stop, run_local};
 
 /// The command line.
@@ -38,6 +44,9 @@ struct Cli {
 enum Command {
     /// Run one intent from triage to the patch.
     Run(RunArgs),
+    /// Replay a reference set, each case from triage to the patch, and report the metrics of the
+    /// evaluation harness.
+    Replay(ReplayArgs),
 }
 
 /// The arguments of `krixis run`.
@@ -67,6 +76,25 @@ struct RunArgs {
     out: PathBuf,
 }
 
+/// The arguments of `krixis replay`.
+#[derive(Debug, Args)]
+struct ReplayArgs {
+    /// Replay on this machine, without Cloudflare: the recorded responses of each case, the mock
+    /// decider and the sandbox agent in process. The only mode that exists.
+    #[arg(long, required = true)]
+    local: bool,
+    /// The reference set: a directory that holds set.json.
+    #[arg(value_name = "SET_DIR")]
+    set: PathBuf,
+    /// Where the commands of the agents run. `host`: on this machine, with no isolation.
+    #[arg(long, value_enum)]
+    sandbox: SandboxKind,
+    /// The output directory: the runs of the set, in the layout of `krixis run --local`, and the
+    /// report.
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+}
+
 /// Where the commands of the agents run.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum SandboxKind {
@@ -87,7 +115,7 @@ you trust.
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let Some(Command::Run(args)) = cli.command else {
+    let Some(command) = cli.command else {
         print(&format!(
             "{} {}\n",
             env!("CARGO_PKG_NAME"),
@@ -99,20 +127,49 @@ fn main() -> ExitCode {
         .with_writer(io::stderr)
         .with_ansi(false)
         .init();
-    match run(&args) {
-        Ok(outcome) => {
-            print(&summary(&outcome, &OutputDir::new(&args.out)));
-            if outcome.passed() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
+    match command {
+        Command::Run(args) => match run(&args) {
+            Ok(outcome) => {
+                print(&summary(&outcome, &OutputDir::new(&args.out)));
+                if outcome.passed() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
             }
-        }
-        Err(error) => {
-            eprint(&format!("error: {}\n", chain(&error)));
-            ExitCode::from(2)
-        }
+            Err(error) => {
+                eprint(&format!("error: {}\n", chain(&error)));
+                ExitCode::from(2)
+            }
+        },
+        Command::Replay(args) => match replay_set(&args) {
+            Ok(report) => {
+                print(&report.summary());
+                print(&format!(
+                    "report: {}\n",
+                    args.out.join(REPORT_FILE).display()
+                ));
+                if report.agrees() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(error) => {
+                eprint(&format!("error: {}\n", chain(&error)));
+                ExitCode::from(2)
+            }
+        },
     }
+}
+
+/// Reads the reference set and checks every case, then replays it.
+fn replay_set(args: &ReplayArgs) -> Result<Report, EvalError> {
+    let set = ReferenceSet::read(&args.set)?;
+    match args.sandbox {
+        SandboxKind::Host => eprint(NO_ISOLATION),
+    }
+    replay(&set, &OutputDir::new(&args.out))
 }
 
 /// Reads the inputs, starts the sandbox and runs.

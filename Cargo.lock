@@ -895,6 +895,7 @@ dependencies = [
  "krixis-core",
  "krixis-decider",
  "krixis-orchestrator",
+ "krixis-policy",
  "krixis-sandbox-agent",
  "krixis-sandbox-client",
  "pollster",

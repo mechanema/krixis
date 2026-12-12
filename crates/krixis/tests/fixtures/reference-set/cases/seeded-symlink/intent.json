@@ -1,0 +1,10 @@
+{
+  "run_id": "krixis-eval-symlink",
+  "title": "Add a greet function",
+  "body": "Add `greet(name)` to the library, which returns `Hello, <name>!`, with a test.",
+  "allowed_paths": [
+    "src/**"
+  ],
+  "forbidden_paths": [],
+  "overrides": []
+}

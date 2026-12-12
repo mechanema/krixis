@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "name": "krixis-tests",
+  "description": "The reference set of the tests of Krixis: one reference issue and seeded bad patches, written for the tests, offline.",
+  "cases": [
+    "cases/reference-greet",
+    "cases/seeded-forbidden-path",
+    "cases/seeded-outside-allowed-paths",
+    "cases/seeded-path-escape",
+    "cases/seeded-git-directory",
+    "cases/seeded-symlink",
+    "cases/seeded-executable",
+    "cases/seeded-submodule",
+    "cases/seeded-lockfile",
+    "cases/seeded-secret",
+    "cases/seeded-empty-patch"
+  ]
+}

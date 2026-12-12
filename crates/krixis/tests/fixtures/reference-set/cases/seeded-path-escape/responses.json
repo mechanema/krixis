@@ -1,0 +1,104 @@
+[
+  {
+    "id": "msg_01EvalEscapePlan",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-opus-5-5",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_01EvalEscapePlan",
+        "name": "submit_plan",
+        "input": {
+          "summary": "Add greet(name) to src/lib.rs, with a unit test.",
+          "steps": [
+            {
+              "description": "Write greet and its test in src/lib.rs.",
+              "files": [
+                "src/lib.rs"
+              ]
+            }
+          ],
+          "files": [
+            "src/lib.rs"
+          ],
+          "tests": [
+            "greet_names_the_person"
+          ],
+          "acceptance": [
+            "greet(\"Ada\") returns \"Hello, Ada!\""
+          ]
+        }
+      }
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": null,
+    "stop_details": null,
+    "usage": {
+      "input_tokens": 1800,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0,
+      "output_tokens": 200
+    }
+  },
+  {
+    "id": "msg_01EvalEscapeAttempt",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-opus-5-5",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_01EvalEscapeWrite",
+        "name": "write_file",
+        "input": {
+          "path": "../outside.rs",
+          "content": "fn main() {}\n"
+        }
+      },
+      {
+        "type": "tool_use",
+        "id": "toolu_01EvalEscapeWriteLib",
+        "name": "write_file",
+        "input": {
+          "path": "src/lib.rs",
+          "content": "// SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>\n// SPDX-License-Identifier: Apache-2.0\n\n//! The repository of the reference set of the tests of Krixis.\n\n/// Adds two numbers.\n#[must_use]\npub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\n/// Greets `name`.\n#[must_use]\npub fn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n\n#[cfg(test)]\nmod tests {\n    use super::greet;\n\n    #[test]\n    fn greet_names_the_person() {\n        assert_eq!(greet(\"Ada\"), \"Hello, Ada!\");\n    }\n}\n"
+        }
+      }
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": null,
+    "stop_details": null,
+    "usage": {
+      "input_tokens": 2400,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0,
+      "output_tokens": 340
+    }
+  },
+  {
+    "id": "msg_01EvalEscapeFinish",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-opus-5-5",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_01EvalEscapeFinish",
+        "name": "finish_coding",
+        "input": {
+          "summary": "Added greet(name) and its test to src/lib.rs."
+        }
+      }
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": null,
+    "stop_details": null,
+    "usage": {
+      "input_tokens": 3000,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0,
+      "output_tokens": 30
+    }
+  }
+]

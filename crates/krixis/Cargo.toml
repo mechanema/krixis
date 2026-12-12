@@ -42,6 +42,9 @@ krixis-core = { path = "../krixis-core" }
 krixis-decider = { path = "../krixis-decider" }
 # The loop of the run, its ports, its settings and the final diff gate.
 krixis-orchestrator = { path = "../krixis-orchestrator" }
+# The evaluation harness (#34) names the check that denied a tool call: the repository path, the forbidden paths
+# (#11) or the command allowlist (#12), with the functions of the policy checks themselves.
+krixis-policy = { path = "../krixis-policy" }
 # The sandbox agent, run in process on a temporary workspace: its server feature (the default) brings the router.
 krixis-sandbox-agent = { path = "../krixis-sandbox-agent" }
 # The typed client of the agent protocol, without the `container` feature: no `worker` crate in a native binary.
