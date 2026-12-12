@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.6.0](https://github.com/mechanema/krixis/compare/krixis-v0.5.0...krixis-v0.6.0) (2026-12-12)
+
+
+### 🚀 Features
+
+* **decider:** add the Clef decider in shadow next to the fallback decider ([#96](https://github.com/mechanema/krixis/issues/96)) ([397f9a3](https://github.com/mechanema/krixis/commit/397f9a33683e0de6409cbffefb9c1ab0ca3f15e0)), closes [#95](https://github.com/mechanema/krixis/issues/95)
+* **eval:** replay a reference set and report the factory metrics ([#97](https://github.com/mechanema/krixis/issues/97)) ([b904851](https://github.com/mechanema/krixis/commit/b904851c1c0c1a833e27e4c8f2e8b8d74313f5e1)), closes [#34](https://github.com/mechanema/krixis/issues/34)
+* **orchestrator:** read the hard gate commands from a gate file ([#89](https://github.com/mechanema/krixis/issues/89)) ([a51f22b](https://github.com/mechanema/krixis/commit/a51f22b31fa05291d0bd356c870b56a4c4e33747)), closes [#88](https://github.com/mechanema/krixis/issues/88)
+* **worker:** set the sandbox instance type and document the deployment ([#93](https://github.com/mechanema/krixis/issues/93)) ([33f5b0f](https://github.com/mechanema/krixis/commit/33f5b0f2e0766ab27c8dfc57617936a9cc086f9a)), closes [#87](https://github.com/mechanema/krixis/issues/87)
+* **worker:** wire the fallback decider through AI Gateway ([#90](https://github.com/mechanema/krixis/issues/90)) ([6f51847](https://github.com/mechanema/krixis/commit/6f518474d112e64944e652d93282a16e9e26d764)), closes [#86](https://github.com/mechanema/krixis/issues/86)
+
+
+### 📚 Documentation
+
+* **roadmap:** refresh the dependency table and the phase 2 issues ([#92](https://github.com/mechanema/krixis/issues/92)) ([4615bdd](https://github.com/mechanema/krixis/commit/4615bdd47a1fa455cda41397ef6c625e1acc6366)), closes [#25](https://github.com/mechanema/krixis/issues/25)
+
 ## [0.5.0](https://github.com/mechanema/krixis/compare/krixis-v0.4.0...krixis-v0.5.0) (2026-12-10)
 
 
