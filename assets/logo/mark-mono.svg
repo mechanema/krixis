@@ -1,3 +1,3 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512" role="img" aria-label="krixis">
-  <path d="M50 11.6L80.31 28L50 44.4L19.69 28ZM18.39 37.25L47.75 55.3L48.7 89.75L19.34 71.7ZM52.25 55.3L81.61 37.25L80.66 71.7L51.3 89.75Z" fill="currentColor"/>
+  <path d="M57 11A7 7 0 1 1 43 11A7 7 0 1 1 57 11ZM15 22H85V34H15ZM20 34H33V84H20ZM67 34H80V84H67ZM6 84H94V92H6Z" fill="currentColor"/>
 </svg>

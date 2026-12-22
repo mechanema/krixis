@@ -29,7 +29,8 @@ no public hostname yet.
 <header class="site">
   <div class="wrap">
     <a class="brand" href="/">
-      <svg class="mark" viewBox="0 0 100 100" aria-hidden="true">{% include "cube.html" %}</svg>
+      {#- The gate of assets/logo/mark.svg, drawn with classes so that it takes the colors of the theme. -#}
+      <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><circle class="mark-lamp" cx="50" cy="11" r="7"></circle><path class="mark-gate" d="M15 22H85V34H15ZM20 34H33V84H20ZM67 34H80V84H67Z"></path><path class="mark-belt" d="M6 84H94V92H6Z"></path></svg>
       <span>Krixis</span>
     </a>
     <nav aria-label="Main">

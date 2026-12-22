@@ -2,8 +2,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 /*
- * The design direction "The line": a concrete floor, the graphite and slate of the logo, and its amber lid as the one
- * accent. The run is drawn as a production line: gates are arches, agents are the cube of the logo.
+ * The design direction "The line": a concrete floor, the graphite and slate of the logo, and the amber of its lamp as
+ * the one accent. The run is drawn as a production line: gates are arches, as in the logo, and agents are cubes.
  *
  * Archivo is the one family: wide (font-stretch 125%) and heavy for display, normal width for text. The font file
  * keeps the width axis from 100 to 125 and the weight axis from 400 to 800 (fonts/README.md), so the @font-face rule
@@ -162,6 +162,19 @@ header.site .wrap {
   display: block;
   width: 36px;
   height: 36px;
+}
+
+/* The gate takes the color of the text, so that it reads in both themes, as the lockups of assets/logo do. */
+.mark-gate {
+  fill: var(--ink);
+}
+
+.mark-belt {
+  fill: var(--belt);
+}
+
+.mark-lamp {
+  fill: var(--amber);
 }
 
 header.site ul,

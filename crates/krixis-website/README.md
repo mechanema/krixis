@@ -10,7 +10,7 @@ same axum router runs in a Cloudflare Worker, compiled to WebAssembly, and in a 
 | `/`             | The line of a run, how a run works, the principles, the architecture, the MVP and the roadmap |
 | any other path  | The 404 page, with status 404 and `Cache-Control: no-store`                                   |
 | `/style.css`    | The style sheet of every page                                                                 |
-| `/favicon.svg`  | The colored mark of `assets/logo/favicon.svg`                                                 |
+| `/favicon.svg`  | The mark on a dark tile, `assets/logo/favicon.svg`                                            |
 | `/fonts/{file}` | The font of the site, `archivo-2.001-latin.woff2`                                             |
 
 ## Content
@@ -29,11 +29,13 @@ update `templates/index.html` in the same pull request.
 ## Design
 
 The design direction is "The line": the run is drawn as a production line on a concrete floor. Gates are arches, which
-pass the work or stop it; agents are the cube of the logo, where a model writes. The last cube closes its lid once on
-load, and stays still with `prefers-reduced-motion`.
+pass the work or stop it, and the logo is one of them; agents are cubes, where a model writes. The last cube closes its
+lid once on load, and stays still with `prefers-reduced-motion`.
 
-- **Colors.** The logo colors: the amber lid `#FFB547`, the slate `#5B6270` and the graphite `#2B2F38` of its faces,
-  on a concrete ground `#E4E6E9`. `static/style.css` holds them as custom properties.
+- **Colors.** The logo colors: the graphite `#2B2F38` of the gate, the slate `#5B6270` of the belt and the amber
+  `#FFB547` of the lamp, on a concrete ground `#E4E6E9`. `static/style.css` holds them as custom properties.
+- **Logo.** The header draws the gate of `assets/logo/mark.svg` with classes: the gate takes the text color, so it
+  reads in both themes.
 - **Dark theme.** It follows `prefers-color-scheme`. The site has no script, so there is no theme switch.
 - **Type.** Archivo alone: width 125 and weight 800 for display, width 100 for text. Code uses the system monospace
   font. The font is self-hosted: see [fonts/README.md](fonts/README.md).
