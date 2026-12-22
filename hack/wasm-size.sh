@@ -15,13 +15,13 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly root
-readonly workers=(krixis-worker krixis-ingress krixis-website)
+readonly workers=(krixis-runs krixis-ingress krixis-website)
 
 # The budget of the Wasm module of a Worker, in bytes, as the specification sets it.
 budget() {
   case "$1" in
   # 3 MiB.
-  krixis-worker) echo 3145728 ;;
+  krixis-runs) echo 3145728 ;;
   # 1 MiB.
   krixis-ingress) echo 1048576 ;;
   # 1 MiB.

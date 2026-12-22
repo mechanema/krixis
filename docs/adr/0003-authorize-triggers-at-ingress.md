@@ -247,7 +247,7 @@ Amended on 2026-12-02: the trigger label is `krixis/run`, and every factory labe
 
 ### Negative
 
-- ❌ A second Worker to build and deploy. The workspace table of #3 puts the ingress in `krixis-worker`; #3 must split
+- ❌ A second Worker to build and deploy. The workspace table of #3 puts the ingress in `krixis-runs`; #3 must split
   it out as `krixis-ingress`.
 - ❌ Each trigger costs one GitHub API call. When GitHub fails, new runs are denied.
 - ❌ The ingress holds a GitHub credential and a store, which need rotation and backups.

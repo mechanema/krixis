@@ -806,7 +806,7 @@ mod tests {
 
     #[test]
     fn both_workers_keep_traces_off() {
-        for (name, wrangler) in [("krixis-worker", WORKER), ("krixis-ingress", INGRESS)] {
+        for (name, wrangler) in [("krixis-runs", WORKER), ("krixis-ingress", INGRESS)] {
             assert!(
                 wrangler.contains("\"traces\": {\n      \"enabled\": false\n    }"),
                 "{name} should turn Workers traces off explicitly"
@@ -821,11 +821,11 @@ mod tests {
         assert_eq!(
             WORKER.matches("\"instance_type\"").count(),
             1,
-            "the one container of krixis-worker should set one instance type"
+            "the one container of krixis-runs should set one instance type"
         );
         assert!(
             WORKER.contains(&setting),
-            "the container of krixis-worker should set {setting}: without it, a deployed sandbox \
+            "the container of krixis-runs should set {setting}: without it, a deployed sandbox \
              gets `lite` and its 256 MiB of memory"
         );
     }
@@ -850,7 +850,7 @@ mod tests {
         // Snapshots need the `durable_object` scheduling policy; the default policy takes none.
         assert!(
             !WORKER.contains("\"scheduling_policy\""),
-            "the container of krixis-worker should keep the default scheduling policy"
+            "the container of krixis-runs should keep the default scheduling policy"
         );
         assert_eq!(DataKind::SandboxSnapshots.retention(), Retention::NotKept);
     }

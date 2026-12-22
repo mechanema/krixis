@@ -26,7 +26,7 @@ this guide and fail when a value differs from the code.
 
 - Wrangler 4.170.0, the version that the Makefile pins (`WRANGLER_VERSION`), logged in to the Cloudflare account of the bucket,
   with the permission to edit the configuration of an R2 bucket ([R2 bucket locks]).
-- The bucket `krixis-artifacts`, which `crates/krixis-worker/wrangler.jsonc` binds as `ARTIFACTS`.
+- The bucket `krixis-artifacts`, which `crates/krixis-runs/wrangler.jsonc` binds as `ARTIFACTS`.
 
 ## Steps
 
@@ -81,12 +81,12 @@ Nothing to apply: check that each of these still holds.
   turn on **Automatic Log Deletion**, which deletes the oldest logs only when the gateway reaches its storage limit.
 - **Traces.** Off. Workers traces would keep 7 days for traces ([Workers traces]), but both `wrangler.jsonc` files
   set `"traces": {"enabled": false}`: `observability.enabled` turns on logs only for now, and Cloudflare plans to turn
-  on traces with it on a later compatibility date. A test of `krixis-worker` checks the setting.
+  on traces with it on a later compatibility date. A test of `krixis-runs` checks the setting.
 - **OpenTelemetry export.** No destination is set. If you add one in the dashboard for the logs of the Workers
   ([Workers OpenTelemetry export]), set the retention of the destination to 7 days at most: its retention is the
   destination's, not Cloudflare's.
 - **Sandbox snapshots.** Not taken. Only a Container application with the `durable_object` scheduling policy can take
-  a snapshot ([Container snapshots]). `crates/krixis-worker/wrangler.jsonc` keeps the default policy, and a test checks
+  a snapshot ([Container snapshots]). `crates/krixis-runs/wrangler.jsonc` keeps the default policy, and a test checks
   it.
 
 ## Verify It Works

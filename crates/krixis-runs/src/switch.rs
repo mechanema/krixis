@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn both_workers_bind_the_kill_switch_namespace_and_set_no_variable_for_it() {
         let configs = [
-            ("krixis-worker", include_str!("../wrangler.jsonc")),
+            ("krixis-runs", include_str!("../wrangler.jsonc")),
             (
                 "krixis-ingress",
                 include_str!("../../krixis-ingress/wrangler.jsonc"),
@@ -128,7 +128,7 @@ mod tests {
             configs[0]
                 .1
                 .contains("\"observability\": {\n    \"enabled\": true,\n"),
-            "krixis-worker should keep Workers Logs on: its alerts are log lines"
+            "krixis-runs should keep Workers Logs on: its alerts are log lines"
         );
         for (name, wrangler) in configs {
             assert!(

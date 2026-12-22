@@ -37,14 +37,14 @@ sha2 = { version = "0.11.3", default-features = false }
 thiserror = "2.0.21"
 # The Web Crypto API that signs the JWT of the role lookup App: `crypto.subtle` on the global scope, its key import and
 # its RSASSA-PKCS1-v1_5 signature. The version that workers-rs v0.9.0 requires, with the features it leaves out, as
-# krixis-worker does.
+# krixis-runs does.
 web-sys = { version = "0.3.107", features = [
   "Crypto",
   "CryptoKey",
   "SubtleCrypto",
   "WorkerGlobalScope",
 ] }
-# workers-rs v0.9.0, the version of krixis-worker. `queue`: the producer binding of the intake queue (`Env::queue`).
+# workers-rs v0.9.0, the version of krixis-runs. `queue`: the producer binding of the intake queue (`Env::queue`).
 worker = { version = "0.9.0", features = ["queue"] }
 
 [dev-dependencies]

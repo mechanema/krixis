@@ -3,7 +3,7 @@
 
 //! The Messages API request through Cloudflare AI Gateway, as data.
 //!
-//! `krixis-worker` sends it: this crate does no I/O. Model calls go through AI Gateway, to the
+//! `krixis-runs` sends it: this crate does no I/O. Model calls go through AI Gateway, to the
 //! Anthropic Messages API, with the Anthropic key stored in the gateway (issue #33):
 //!
 //! - the Worker authenticates to the gateway with the gateway token, in the
@@ -18,7 +18,7 @@
 //!
 //! The Cloudflare examples send `anthropic-version: 2023-06-01`. Krixis sends the latest version,
 //! [`ANTHROPIC_VERSION`]. No Cloudflare page checked on 2026-12-02 says that the gateway forwards
-//! a newer value unchanged: check it when `krixis-worker` sends the first request.
+//! a newer value unchanged: check it when `krixis-runs` sends the first request.
 //!
 //! References, checked on 2026-12-02:
 //! <https://developers.cloudflare.com/ai-gateway/usage/providers/anthropic/>,

@@ -25,7 +25,7 @@ cap.
 - The owner or admin role on each managed repository, to install the App and create a ruleset.
 - OpenSSL, to convert the private key.
 - Wrangler 4.170.0, the version that the Makefile pins (`WRANGLER_VERSION`), logged in to the Cloudflare account of the
-  `krixis-worker` Worker.
+  `krixis-runs` Worker.
 
 ## Steps
 
@@ -66,7 +66,7 @@ permissions of its write or its read, and the client refuses a token that has mo
     openssl rsa -in app.private-key.pem -pubout -outform DER | openssl sha256 -binary | openssl base64
     ```
 
-3. From `crates/krixis-worker`, convert the key to unencrypted PKCS#8 and store it as a Worker secret, in one pipe, so
+3. From `crates/krixis-runs`, convert the key to unencrypted PKCS#8 and store it as a Worker secret, in one pipe, so
     that no converted copy lands on disk:
 
     ```shell
@@ -90,7 +90,7 @@ secrets, is in beta, and has one store per account ([Secrets Store: manage secre
 
 ### 3. Set the Variables
 
-Set two variables on the deployed `krixis-worker` Worker ([Workers: environment variables]):
+Set two variables on the deployed `krixis-runs` Worker ([Workers: environment variables]):
 
 | Variable               | Value                                                      |
 | ---------------------- | ---------------------------------------------------------- |
@@ -171,7 +171,7 @@ runs in the context of the default branch of the base repository, with the secre
 
 ### 8. Set the Managed Repositories and the Daily Write Cap
 
-The settings of the loop, the `KRIXIS_RUN_SETTINGS` variable of `krixis-worker`, hold them under `github`:
+The settings of the loop, the `KRIXIS_RUN_SETTINGS` variable of `krixis-runs`, hold them under `github`:
 
 ```json
 {
@@ -196,7 +196,7 @@ field to be notified by email, webhook or PagerDuty ([Workers Logs]).
 
 ## Verify It Works
 
-- `npx wrangler@4.170.0 secret list`, from `crates/krixis-worker`, lists `GITHUB_APP_PRIVATE_KEY`, without its value.
+- `npx wrangler@4.170.0 secret list`, from `crates/krixis-runs`, lists `GITHUB_APP_PRIVATE_KEY`, without its value.
 - The page of each fork says that it is forked from its managed repository, and its Actions are disabled.
 - In the settings of each account, the installation of the App lists only the selected repositories.
 - On each managed repository, the ruleset is Active, its bypass list holds no App, and it requires at least one approval.
@@ -251,7 +251,7 @@ file.
 
 **Problem**: A write fails with "cannot reach the daily write cap".
 **Solution**: The `WRITE_CAP` binding or its class is missing from the deployed Worker. Deploy the `wrangler.jsonc` of
-`crates/krixis-worker`, which declares both.
+`crates/krixis-runs`, which declares both.
 
 ## Related
 

@@ -10,7 +10,7 @@
   "name": "krixis-ingress",
   // worker-build writes the JavaScript shim and the Wasm module to ./build.
   "main": "build/index.js",
-  // The latest date that the workerd runtime of the pinned wrangler supports (1.20261129.1), as krixis-worker.
+  // The latest date that the workerd runtime of the pinned wrangler supports (1.20261129.1), as krixis-runs.
   "compatibility_date": "2026-11-29",
   "build": {
     "command": "cargo install --quiet --locked worker-build@0.9.0 && worker-build --release"
@@ -28,9 +28,9 @@
       "enabled": false
     }
   },
-  // KRIXIS_INGRESS_SETTINGS: the lists, as JSON text, as krixis-worker reads KRIXIS_RUN_SETTINGS (see
+  // KRIXIS_INGRESS_SETTINGS: the lists, as JSON text, as krixis-runs reads KRIXIS_RUN_SETTINGS (see
   // src/settings.rs). Locally, no repository is managed, so every trigger is dropped: `managed_repositories` must
-  // equal the list of krixis-worker. A variable holds 5 KB at most.
+  // equal the list of krixis-runs. A variable holds 5 KB at most.
   //
   // Not set here: ROLE_LOOKUP_APP_CLIENT_ID, the client ID of the role lookup App, a variable of each deployment.
   "vars": {
@@ -42,7 +42,7 @@
   "secrets": {
     "required": ["GITHUB_WEBHOOK_SECRET", "ROLE_LOOKUP_APP_PRIVATE_KEY"]
   },
-  // The global kill switch (issue #16): the key `state` of the namespace that krixis-worker binds too. Only the value
+  // The global kill switch (issue #16): the key `state` of the namespace that krixis-runs binds too. Only the value
   // `off` lets triggers in; a missing key or any other value drops every delivery, and a failed read fails it with
   // 503 (src/handler.rs). No `id` here: `wrangler dev` simulates the namespace, empty, so put the key once with
   // `npx wrangler@4.170.0 kv key put state off --binding KILL_SWITCH --local`. A deployment sets the `id` of the one
@@ -52,7 +52,7 @@
       "binding": "KILL_SWITCH"
     }
   ],
-  // The producer side of the intake queue: only the ingress writes to it. krixis-worker consumes it.
+  // The producer side of the intake queue: only the ingress writes to it. krixis-runs consumes it.
   "queues": {
     "producers": [
       {

@@ -8,7 +8,7 @@
 //! kill switch, the event ([`event`]), the managed repository and the factory ([`settings`]), the
 //! sender ([`authorize`], through the role lookup App of [`github`]), then the normalized intent
 //! ([`intake`], named by the run id of [`run_id`]), enqueued on the intake queue. It answers GitHub
-//! at once: the queue consumer of `krixis-worker` starts the run.
+//! at once: the queue consumer of `krixis-runs` starts the run.
 //!
 //! An error at any step denies, and nothing is enqueued. Every module but `host` is pure, behind
 //! small ports, and tested natively; `host` binds them to the Workers runtime.

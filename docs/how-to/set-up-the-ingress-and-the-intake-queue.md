@@ -5,7 +5,7 @@
 Use this guide to let a label start a run. GitHub sends each `issues` and `issue_comment` event of a managed repository
 to the `krixis-ingress` Worker. The ingress checks the signature, the kill switch, the event, the repository and the
 sender, then puts the intent on the `krixis-intake` queue and answers GitHub at once. The queue consumer of
-`krixis-worker` starts the run in its Durable Object.
+`krixis-runs` starts the run in its Durable Object.
 
 This guide is the deployment checklist of issue [#20]. The design is in the specification, sections
 [Ingress Worker and Queue](../specification.md#ingress-worker-and-queue) and
@@ -18,7 +18,7 @@ Decision Model key.
 ## Prerequisites
 
 - The factory's GitHub App and its forks, set up with [Set up the GitHub App and the fork][how-to: GitHub App], and the
-  `krixis-worker` Worker deployed with its `KRIXIS_RUN_SETTINGS`.
+  `krixis-runs` Worker deployed with its `KRIXIS_RUN_SETTINGS`.
 - The owner or admin role on each account that owns managed repositories, to install the role lookup App and to add a
   webhook.
 - OpenSSL, to convert the private key.
@@ -95,12 +95,12 @@ The kill switch is not a variable: step 8 creates it.
 }
 ```
 
-| Field                  | Value                                                                                                                                       |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `managed_repositories` | Each managed repository, as `owner/name`, compared without case. It must equal the list of `krixis-worker`. Missing or empty, nothing runs. |
-| `allow_list`           | Logins that may start a run whatever their role, bots included. Empty, it grants nothing.                                                   |
-| `maintainers`          | Logins that count as maintainers for a resume, whatever their role.                                                                         |
-| `factory_logins`       | The bot of the factory's GitHub App, `<slug>[bot]`, and any account the factory acts as. Required: the ingress denies their events.         |
+| Field                  | Value                                                                                                                                     |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `managed_repositories` | Each managed repository, as `owner/name`, compared without case. It must equal the list of `krixis-runs`. Missing or empty, nothing runs. |
+| `allow_list`           | Logins that may start a run whatever their role, bots included. Empty, it grants nothing.                                                 |
+| `maintainers`          | Logins that count as maintainers for a resume, whatever their role.                                                                       |
+| `factory_logins`       | The bot of the factory's GitHub App, `<slug>[bot]`, and any account the factory acts as. Required: the ingress denies their events.       |
 
 The ingress refuses settings with an unknown field, so a misspelt list is an error, not an empty list. A variable holds
 5 KB at most ([Workers: limits]).
@@ -114,12 +114,12 @@ npx wrangler@4.170.0 queues create krixis-intake
 npx wrangler@4.170.0 queues create krixis-intake-dlq
 ```
 
-The `wrangler.jsonc` of `krixis-ingress` binds the producer side, `INTAKE`, and the one of `krixis-worker` the consumer,
+The `wrangler.jsonc` of `krixis-ingress` binds the producer side, `INTAKE`, and the one of `krixis-runs` the consumer,
 with its retries: 8 retries, from 15 seconds up to 15 minutes, then `krixis-intake-dlq`
 ([Configure Queues], [Dead letter queues]). Each deployment keeps these bindings, and sets its own variables: the local
 files hold only values for `wrangler dev`.
 
-Set `KRIXIS_INTAKE_SETTINGS` on the `krixis-worker` Worker, as JSON text. It gives each run its limits and the scope
+Set `KRIXIS_INTAKE_SETTINGS` on the `krixis-runs` Worker, as JSON text. It gives each run its limits and the scope
 of its change:
 
 ```json
@@ -155,7 +155,7 @@ of the specification, since Workers KV shows a change only after 60 seconds or m
 
 GitHub must reach `POST /github/webhook` of `krixis-ingress`, its only route. The local `wrangler.jsonc` keeps
 `workers_dev` off: on the deployed Worker, add a Custom Domain ([Workers: custom domains]), or turn on its workers.dev
-URL. Only the ingress is public: `krixis-worker` keeps neither.
+URL. Only the ingress is public: `krixis-runs` keeps neither.
 
 ### 7. Add the Webhook
 
@@ -189,7 +189,7 @@ Set the `id` of the new namespace on the `KILL_SWITCH` binding of the `wrangler.
 deployment, then deploy them. Both must name the same namespace: without an `id`, Wrangler provisions one namespace per Worker,
 and each Worker reads a switch of its own ([Wrangler: automatic provisioning]).
 
-Then, from `crates/krixis-ingress` or `crates/krixis-worker`, turn the switch off:
+Then, from `crates/krixis-ingress` or `crates/krixis-runs`, turn the switch off:
 
 ```shell
 npx wrangler@4.170.0 kv key put state off --binding KILL_SWITCH --remote
@@ -201,18 +201,18 @@ command with `--local` writes the local one. To turn the switch on again, follow
 
 ### 9. Create the Run Index
 
-The run index is one D1 database, `krixis-run-index`, that only `krixis-worker` binds, as `RUN_INDEX` (issue [#74]).
+The run index is one D1 database, `krixis-run-index`, that only `krixis-runs` binds, as `RUN_INDEX` (issue [#74]).
 The run's Durable Object writes the row of each run to it on each state change, and the stuck-run detector reads it.
-Its table comes from the SQL migrations under `crates/krixis-worker/migrations`.
+Its table comes from the SQL migrations under `crates/krixis-runs/migrations`.
 
-From `crates/krixis-worker`, create the database once ([Wrangler: D1 commands]):
+From `crates/krixis-runs`, create the database once ([Wrangler: D1 commands]):
 
 ```shell
 npx wrangler@4.170.0 d1 create krixis-run-index
 ```
 
-Set the `database_id` that it prints on the `RUN_INDEX` binding of the `wrangler.jsonc` of `krixis-worker`, in your
-deployment. If an earlier deployment of `krixis-worker` already created a database of that name
+Set the `database_id` that it prints on the `RUN_INDEX` binding of the `wrangler.jsonc` of `krixis-runs`, in your
+deployment. If an earlier deployment of `krixis-runs` already created a database of that name
 ([Wrangler: automatic provisioning]), take its id from `npx wrangler@4.170.0 d1 list` instead.
 
 Then create its table:
@@ -223,7 +223,7 @@ npx wrangler@4.170.0 d1 migrations apply krixis-run-index --remote
 
 Pass `--remote`: without it, Wrangler applies the migrations to the local simulation of the database. Wrangler records
 each migration that it applied, so the same command applies only the new ones ([D1: migrations]). Then deploy
-`krixis-worker`. For `wrangler dev`, the same command with `--local` creates the table of the local database.
+`krixis-runs`. For `wrangler dev`, the same command with `--local` creates the table of the local database.
 
 ## Verify It Works
 
@@ -233,12 +233,12 @@ each migration that it applied, so the same command applies only the new ones ([
   `enqueued krixis-<32 hexadecimal digits>`.
 - **Redeliver** that delivery: it gets `202` with the same run id, and the run starts once.
 - In Workers Logs of `krixis-ingress`, each delivery logs one JSON line, `"krixis": "ingress"`, with its outcome, its
-  status and its reason ([Workers Logs]). In those of `krixis-worker`, each message logs `"krixis": "intake"` with
+  status and its reason ([Workers Logs]). In those of `krixis-runs`, each message logs `"krixis": "intake"` with
   `"outcome": "delivered"`.
 - Apply the label as an account with the Read role only: the delivery gets `200`, with the body `denied`, and nothing
   is posted on the issue.
 - After a run starts, its row is in the run index, in the state that the last log line of the run names. Read it from
-  `crates/krixis-worker` with the command below.
+  `crates/krixis-runs` with the command below.
 
 ```shell
 npx wrangler@4.170.0 d1 execute krixis-run-index --remote --command "SELECT run_id, state, revision FROM run_index"
@@ -267,23 +267,23 @@ did not keep the deliveries that it dropped.
 (step 8). Fix it, then redeliver.
 
 **Problem**: A delivery gets `200` with `dropped`, and the log says "is not in managed_repositories".
-**Solution**: Add the repository to `managed_repositories` (step 4), and to the list of `krixis-worker`.
+**Solution**: Add the repository to `managed_repositories` (step 4), and to the list of `krixis-runs`.
 
 **Problem**: A delivery gets `413`.
 **Solution**: The issue is too long for one queue message: the ingress sends 63,000 bytes at most. Shorten the issue,
 or move the detail to a linked document, then apply the label again.
 
-**Problem**: A log line of `krixis-worker` has `"krixis": "run_index"`, and its `error` names
+**Problem**: A log line of `krixis-runs` has `"krixis": "run_index"`, and its `error` names
 `no such table: run_index`.
 **Solution**: The migrations of the run index are not applied. Apply them (step 9). The run goes on: the next state
 change of each run writes its row again.
 
 **Problem**: Each tick of the stuck-run detector logs "the run index cannot be read".
-**Solution**: The `RUN_INDEX` binding of `krixis-worker` is missing, or names no database. Set its `database_id`
-(step 9), then deploy `krixis-worker`.
+**Solution**: The `RUN_INDEX` binding of `krixis-runs` is missing, or names no database. Set its `database_id`
+(step 9), then deploy `krixis-runs`.
 
 **Problem**: Messages land in `krixis-intake-dlq`.
-**Solution**: Look for the log lines of `krixis-worker` with `"dead_letter": true`: the reason says what failed, such
+**Solution**: Look for the log lines of `krixis-runs` with `"dead_letter": true`: the reason says what failed, such
 as a repository with no entry in `KRIXIS_INTAKE_SETTINGS`. Fix it, then redeliver the webhook delivery from GitHub
 rather than the message: it names the same run, and a run that already started drops it. A dead-letter queue with no
 consumer keeps a message 4 days ([Dead letter queues]).

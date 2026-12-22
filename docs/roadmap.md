@@ -138,7 +138,7 @@ GitHub until phase 3.
 - A label from a sender who is not authorized enqueues nothing ([#13]).
 - A redelivered webhook reaches the same run and starts nothing new ([#20]).
 - A message that keeps failing lands in the dead-letter queue ([#20]). Cloudflare Queues sends it there after
-  `max_retries` retries, 3 by default ([Dead Letter Queues]). `krixis-worker` sets 8, from 15 seconds to 15 minutes
+  `max_retries` retries, 3 by default ([Dead Letter Queues]). `krixis-runs` sets 8, from 15 seconds to 15 minutes
   apart: about 46 minutes in all.
 - The crate prefetch and a cargo build run in the deployed sandbox, and a request to the internet gets no answer there
   ([#51], [#82]).

@@ -9,7 +9,7 @@
   "name": "krixis-website",
   // worker-build writes the JavaScript shim and the Wasm module to ./build.
   "main": "build/index.js",
-  // The latest date that the workerd runtime of the pinned wrangler supports (1.20261129.1), as krixis-worker.
+  // The latest date that the workerd runtime of the pinned wrangler supports (1.20261129.1), as krixis-runs.
   "compatibility_date": "2026-11-29",
   // The image of Workers Builds has no Rust toolchain: the script installs one when `cargo` is missing, then runs
   // worker-build in this crate. Its trigger needs this directory, crates/krixis-website, as its root directory,

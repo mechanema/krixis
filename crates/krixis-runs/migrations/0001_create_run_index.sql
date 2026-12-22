@@ -5,7 +5,7 @@
 --
 -- The run index (issue #74): one row per run, which the run's Durable Object writes on each state change. It is a
 -- derived view: when it disagrees with the storage of the run, the storage wins (ADR-0001). The columns are the
--- fields of IndexRow in krixis-orchestrator (src/index.rs); src/index.rs of krixis-worker writes and reads them, and
+-- fields of IndexRow in krixis-orchestrator (src/index.rs); src/index.rs of krixis-runs writes and reads them, and
 -- a test keeps both in step. A change of the schema is a new migration, never an edit of this one.
 --
 -- STRICT, as the D1 documentation recommends: the Worker binds each number as a JavaScript number, which D1 writes

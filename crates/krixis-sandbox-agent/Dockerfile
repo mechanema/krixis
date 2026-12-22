@@ -5,7 +5,7 @@
 # secret scan, the Rust toolchain of the jobs and of the hard gates, and tini as process 1, so that
 # SIGTERM reaches the agent and orphaned processes are reaped.
 #
-# The build context is the root of the repository, as crates/krixis-worker/wrangler.jsonc sets it,
+# The build context is the root of the repository, as crates/krixis-runs/wrangler.jsonc sets it,
 # and its ignore file is the .dockerignore at the root. Cloudflare Containers run linux/amd64
 # images:
 #

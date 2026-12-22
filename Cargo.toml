@@ -14,9 +14,9 @@ members = [
   "crates/krixis-orchestrator",
   "crates/krixis-policy",
   "crates/krixis-rubrics",
+  "crates/krixis-runs",
   "crates/krixis-sandbox-agent",
   "crates/krixis-sandbox-client",
-  "crates/krixis-worker",
   "crates/krixis-website",
 ]
 

@@ -8,7 +8,7 @@ is the deployment of phase 2 of the [roadmap][roadmap: phase 2], tracked by issu
 
 The guide orders the steps. Each step links the checklist that holds its detail instead of repeating it:
 
-- [Set up the GitHub App and the fork][how-to: GitHub App], for the App of `krixis-worker`.
+- [Set up the GitHub App and the fork][how-to: GitHub App], for the App of `krixis-runs`.
 - [Set up the ingress and the intake queue][how-to: ingress], for `krixis-ingress`, the queues, the kill switch and the
   run index.
 - [Lock the audit trail][how-to: audit trail], for the R2 bucket.
@@ -30,7 +30,7 @@ R2, in the state `Delivered`. It still reads GitHub: the tarball of the target c
   to the registry of the account. On an arm64 host the build runs under emulation, about 5 minutes with no cache
   ([how-to: sandbox container]).
 - A Rust toolchain on the host, with the target `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`),
-  for the build of the Worker by `worker-build` 0.9.0, which the `build` command of `crates/krixis-worker/wrangler.jsonc`
+  for the build of the Worker by `worker-build` 0.9.0, which the `build` command of `crates/krixis-runs/wrangler.jsonc`
   installs.
 - A test repository on GitHub, with:
   - a Rust workspace with its `Cargo.lock` at the root, and dependencies from crates.io only: the crate prefetch reads
@@ -83,22 +83,22 @@ The `wrangler.jsonc` of each Worker is the configuration of `wrangler dev`. A de
 `wrangler.deploy.jsonc`, in the same directory, and sets its own ids and variables there:
 
 ```shell
-cp crates/krixis-worker/wrangler.jsonc crates/krixis-worker/wrangler.deploy.jsonc
+cp crates/krixis-runs/wrangler.jsonc crates/krixis-runs/wrangler.deploy.jsonc
 cp crates/krixis-ingress/wrangler.jsonc crates/krixis-ingress/wrangler.deploy.jsonc
 ```
 
 - Keep each copy next to its `wrangler.jsonc`. Wrangler reads `main`, `image`, `image_build_context` and
   `migrations_dir` relative to the configuration file ([Wrangler: configuration]).
 - `.gitignore` and `.dockerignore` leave out `crates/*/wrangler.deploy.jsonc`: the ids of one account stay out of Git,
-  and a change to a copy does not rebuild the image of the sandbox. A test of `krixis-worker` checks both entries.
+  and a change to a copy does not rebuild the image of the sandbox. A test of `krixis-runs` checks both entries.
 - Pass `--config wrangler.deploy.jsonc` to every command below that reads the configuration: `deploy`, `secret put`,
   `d1 migrations apply`, `kv key put`. Without it, Wrangler reads `wrangler.jsonc`, which has no id.
-- In the copy of `krixis-worker`, remove `KRIXIS_DEV_ROUTES` from `vars`. The routes under `/dev/` start sandboxes
+- In the copy of `krixis-runs`, remove `KRIXIS_DEV_ROUTES` from `vars`. The routes under `/dev/` start sandboxes
   outside any run: the Worker serves them only when the variable is `enabled`.
 - `wrangler deploy` replaces the variables of the Worker with those of the configuration, unless it gets `--keep-vars`
   ([Wrangler: deploy]). Set every variable in the copy, not in the dashboard.
 
-The copy of `krixis-worker` keeps the container of `wrangler.jsonc`: `instance_type` `basic`, 1/4 vCPU, 1 GiB of memory
+The copy of `krixis-runs` keeps the container of `wrangler.jsonc`: `instance_type` `basic`, 1/4 vCPU, 1 GiB of memory
 and 4 GB of disk ([Containers: limits], checked on 2026-12-10). The default, `lite`, gives 256 MiB of memory: rustc was
 killed for lack of memory there, in the sandbox image (see [Containers](../specification.md#containers)). Do not change it
 in the copy: a test checks that `wrangler.jsonc` sets it.
@@ -122,7 +122,7 @@ two `queues create` commands. The bindings name the queues, with no id.
 `KILL_SWITCH` binding of both copies: both Workers must read the same namespace. Do not turn the switch off yet.
 
 **The run index**: the same guide, step 9. Write the `database_id` that `d1 create` prints on the `RUN_INDEX` binding of
-the copy of `krixis-worker`, then create its table, from `crates/krixis-worker`:
+the copy of `krixis-runs`, then create its table, from `crates/krixis-runs`:
 
 ```shell
 npx wrangler@4.170.0 d1 migrations apply krixis-run-index --remote --config wrangler.deploy.jsonc
@@ -140,14 +140,14 @@ Anthropic key stays in the gateway ([Agents and LLM Access](../specification.md#
 3. In the settings of the gateway, create an authentication token with the `Run` permission. The token is
    account-scoped: it can send requests through every gateway of the account, and use their stored keys
    ([AI Gateway: authentication]). Keep it for step 9.
-4. In the copy of `krixis-worker`, set the variables `AI_GATEWAY_ACCOUNT_ID`, the id of the account, and
+4. In the copy of `krixis-runs`, set the variables `AI_GATEWAY_ACCOUNT_ID`, the id of the account, and
    `AI_GATEWAY_ID`, the name of the gateway.
 
 ### 5. Set Up the GitHub Apps
 
 Two GitHub Apps, each with a key of its own:
 
-- The App of `krixis-worker`: [Set up the GitHub App and the fork][how-to: GitHub App], steps 1, 2, 3, 5 and 8. Install
+- The App of `krixis-runs`: [Set up the GitHub App and the fork][how-to: GitHub App], steps 1, 2, 3, 5 and 8. Install
   it on the test repository. Steps 4, 6 and 7, the fork, the ruleset and the workflows of the fork, matter once
   `github_writes` is `true`: in this phase the run pushes nothing and opens no pull request. Set `KRIXIS_FORK_OWNER`
   all the same: the GitHub client needs it to start. Step 2 stores the key with `secret put`: run it in step 9, with
@@ -156,9 +156,9 @@ Two GitHub Apps, each with a key of its own:
   Its key is a required secret of the ingress, so the ingress does not deploy without it, even when the test repository
   belongs to a personal account, where only the allow-list grants a run and no role is read.
 
-### 6. Set the Variables of `krixis-worker`
+### 6. Set the Variables of `krixis-runs`
 
-In the copy of `krixis-worker`, set these variables. Each holds JSON text in a string, as `wrangler.jsonc` sets the
+In the copy of `krixis-runs`, set these variables. Each holds JSON text in a string, as `wrangler.jsonc` sets the
 others.
 
 **`GITHUB_APP_CLIENT_ID` and `KRIXIS_FORK_OWNER`**, from step 5.
@@ -235,7 +235,7 @@ of `<owner>/<test-repository>`. Where the values come from:
   These commands do not pass the allowlist, which a gate file of the repository would.
 - **`timeout_ms`** gives a command 10 minutes: a sandbox of 1/4 vCPU builds slowly.
 - **`max_wake_ms`** plus the longest command must stay below the 15 minutes of wall time of an alarm. The longest is a
-  model call, which AI Gateway may hold for 10 minutes, `MODEL_TIMEOUT_MS` in `krixis-worker`: 4 + 10 = 14 minutes. A
+  model call, which AI Gateway may hold for 10 minutes, `MODEL_TIMEOUT_MS` in `krixis-runs`: 4 + 10 = 14 minutes. A
   sandbox command does not count, since a wake waits `wait_ms` at most for it, then polls it on the next wake.
 - **`deciders`** is absent: no gate has a shadow decider, and the run behaves as before issue #95. To run Clef in shadow
   on a gate, add for example `"deciders": {"triage": {"shadow": {"model": "clef-flash", "estimate": 934}}}`. The
@@ -265,7 +265,7 @@ that a sender who is not authorized enqueues nothing.
 This step is optional: the egress test of step 11 checks the network of the deployed sandbox without it. SSH lets you
 run the probe of the agent in a running sandbox as well.
 
-In the copy of `krixis-worker`, on the container, add your `ssh-ed25519` public key, never a private key:
+In the copy of `krixis-runs`, on the container, add your `ssh-ed25519` public key, never a private key:
 
 ```jsonc
 "ssh": { "enabled": true },
@@ -291,7 +291,7 @@ replaces.
 Type each value at the prompt of `secret put` in your own terminal, or pipe it from the command that produces it, as
 the GitHub how-tos do for the keys. Never write a value in a file of the repository or in a command line.
 
-From `crates/krixis-worker`:
+From `crates/krixis-runs`:
 
 ```shell
 npx wrangler@4.170.0 secret put AI_GATEWAY_TOKEN --config wrangler.deploy.jsonc
@@ -301,9 +301,9 @@ openssl pkcs8 -topk8 -nocrypt -in <the key of the App>.pem | npx wrangler@4.170.
 From `crates/krixis-ingress`: `GITHUB_WEBHOOK_SECRET` and `ROLE_LOOKUP_APP_PRIVATE_KEY`, as [how-to: ingress], steps 2
 and 3 store them, with `--config wrangler.deploy.jsonc`.
 
-### 10. Deploy `krixis-worker`, Then `krixis-ingress`
+### 10. Deploy `krixis-runs`, Then `krixis-ingress`
 
-Deploy the consumer of the queue before the ingress that fills it. From `crates/krixis-worker`:
+Deploy the consumer of the queue before the ingress that fills it. From `crates/krixis-runs`:
 
 ```shell
 npx wrangler@4.170.0 deploy --config wrangler.deploy.jsonc
@@ -359,7 +359,7 @@ access off, and only the answer to a request tells ([Containers](../specificatio
 internet access, the test fails: run it there once to see that it can. For the same reason, keep it out of any CI
 workflow of the test repository that runs `cargo test` with internet access.
 
-With SSH (step 8), list the containers, then the instances of the one of `krixis-worker`, and run the probe of the
+With SSH (step 8), list the containers, then the instances of the one of `krixis-runs`, and run the probe of the
 agent in a running instance:
 
 ```shell
@@ -384,16 +384,16 @@ issue. On a repository of a personal account, this checks the allow-list only: t
 `krixis-ingress` again, then **Redeliver** the delivery of check 1. It gets `202`, with the body
 `enqueued krixis-<32 hexadecimal digits>`. The test repository has no entry in `KRIXIS_INTAKE_SETTINGS`, so the consumer
 retries the message 8 times, from 15 seconds to 15 minutes apart, about 46 minutes in all, then the message lands in
-`krixis-intake-dlq`. The logs of `krixis-worker` have a line with `"dead_letter": true` that names the reason
+`krixis-intake-dlq`. The logs of `krixis-runs` have a line with `"dead_letter": true` that names the reason
 ([how-to: ingress], Troubleshooting).
 
 **Check 3: the label produces a patch and decision records in R2, and a row in D1.** Wait for the `"dead_letter": true`
 line of check 2 first: a message that a retry delivers once the entry exists never reaches the dead-letter queue. Then
-add the entry of the test repository to `KRIXIS_INTAKE_SETTINGS`, deploy `krixis-worker` again, and redeliver the same
+add the entry of the test repository to `KRIXIS_INTAKE_SETTINGS`, deploy `krixis-runs` again, and redeliver the same
 delivery. The run starts.
 Once its row reaches `Delivered`, the bucket holds `runs/<run_id>/patches/<iteration>.patch` and
 `audit/<run_id>/decisions/<seq>-<gate>.json` ([R2 Layout](../specification.md#r2-layout)). Wrangler 4.170.0 lists no
-objects: list the keys in the dashboard, then read one, from `crates/krixis-worker`:
+objects: list the keys in the dashboard, then read one, from `crates/krixis-runs`:
 
 ```shell
 npx wrangler@4.170.0 d1 execute krixis-run-index --remote --config wrangler.deploy.jsonc --command "SELECT run_id, state, cost, revision FROM run_index"
@@ -430,7 +430,7 @@ exist yet, so secrets cannot be set in advance".
 **Problem**: A hard gate fails, and its log says that rustc was killed, or `signal: 9`.
 **Solution**: The sandbox ran out of memory. Check that the container of the copy sets `instance_type` `basic` (step 2).
 A larger repository may need a larger instance type: change `wrangler.jsonc`, the `SANDBOX_INSTANCE_TYPE` of the tests
-of `crates/krixis-worker/src/ports.rs`, and this guide together.
+of `crates/krixis-runs/src/ports.rs`, and this guide together.
 
 **Problem**: The seed or the prefetch fails with no space left on the device.
 **Solution**: The crates of the prefetch, the workspace and the build output share the 4 GB of disk of `basic`, and
