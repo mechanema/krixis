@@ -17,6 +17,7 @@ members = [
   "crates/krixis-sandbox-agent",
   "crates/krixis-sandbox-client",
   "crates/krixis-worker",
+  "crates/krixis-website",
 ]
 
 [workspace.package]

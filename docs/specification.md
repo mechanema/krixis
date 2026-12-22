@@ -472,6 +472,7 @@ crate of its own ([#33]), and the loop of the run's Durable Object in `krixis-or
 | `krixis-ingress`        | Ingress Worker: signature, kill switch, sender authorization, enqueue ([ADR-0003])  | Wasm            |
 | `krixis-worker`         | Queue consumer and run Durable Object                                               | Wasm            |
 | `krixis`                | Command-line tool and local runner ([#23])                                          | Native          |
+| `krixis-website`        | Website Worker: one page that explains Krixis, and a local server                   | Wasm and native |
 
 `krixis-worker` also hosts the cron jobs ([#16]): see [Operations](#audit-job-stuck-run-detector-and-kill-switch).
 
@@ -2266,12 +2267,15 @@ below the limit, on the Wasm module that `worker-build` writes:
 | ---------------- | ----------------------- | ---------------------- | ------------------- |
 | `krixis-worker`  | 3 MiB (3,145,728 bytes) | 1,958,893 bytes        | 701,485 bytes       |
 | `krixis-ingress` | 1 MiB (1,048,576 bytes) | 366,338 bytes          | 147,556 bytes       |
+| `krixis-website` | 1 MiB (1,048,576 bytes) | 355,060 bytes          | 168,786 bytes       |
 
 - The budget catches a regression early: a regex engine or a YAML parser adds hundreds of KiB. It leaves room for the
   planned work, such as the provider adapters of [#50]: 1.6 times the current size for `krixis-worker`.
 - [#86] added 159,295 bytes to `krixis-worker`, 56,346 bytes gzipped, against 1,799,598 bytes at release 0.5.0: the
   fallback decider, its transport and the loader of the compiled rubrics, which no code of the Worker called before.
 - The ingress budget is lower: the ingress answers every webhook delivery, and its role is fixed ([ADR-0003]).
+- `krixis-website` was measured on 2026-12-22. It embeds its font, 57,176 bytes, and its pages: its budget is the one of
+  the ingress, as it calls no other service.
 - `make wasm-size` builds each Worker with the `build.command` of its `wrangler.jsonc` (`worker-build` 0.9.0,
   `--release`). It measures `build/index_bg.wasm` and `build/index.js`, raw and gzip, and fails above the budget. The job
   `Worker Bundle Size` of the Rust CI workflow runs it and writes the table to its job summary. It runs no wrangler

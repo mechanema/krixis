@@ -22,7 +22,7 @@ the connection. The specification records what the check found, in [Containers](
 - A clone of Krixis that builds, with the `wasm32-unknown-unknown` target. See the
   [tutorial](../tutorials/getting-started.md). The build command of `crates/krixis-worker/wrangler.jsonc` installs
   `worker-build` 0.9.0 with `cargo install` the first time.
-- Node.js and npm, for `npx wrangler@4.170.0`, the version that `website/package.json` pins.
+- Node.js and npm, for `npx wrangler@4.170.0`, the version that the Makefile pins (`WRANGLER_VERSION`).
 - A running Docker-compatible engine with BuildKit, that runs `linux/amd64` images. On an arm64 host, the engine needs
   an emulation of `linux/amd64`, such as the `binfmt` or `rosetta` setting of colima.
 - Network access for the first start: npm for wrangler, Docker Hub for the base images and the egress sidecar,

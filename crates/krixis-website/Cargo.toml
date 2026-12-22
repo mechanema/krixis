@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "krixis-website"
+description = "The website of Krixis: one page served by a Cloudflare Worker, and a local server."
+autobenches = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+# cdylib: the Wasm module that worker-build wraps for wrangler. rlib: the local server and the tests.
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+bench = false
+name = "krixis-website"
+path = "src/main.rs"
+
+# The site calls no other service and holds no credential: it renders its pages and serves its files.
+[dependencies]
+# Compiles the pages of templates/ into the binary. No `config` feature: the templates sit in templates/, the default
+# directory, so no askama.toml is needed.
+askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
+# The router of the site, shared by the Worker and the local server. The version that krixis-sandbox-client pins,
+# without its default features: no hyper and no tokio in the Wasm module.
+axum = { version = "0.8.9", default-features = false }
+
+# The local server.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The HTTP/1 server of `axum::serve`, native only.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+# The runtime of the local server and of the tests. The version that krixis-sandbox-client pins.
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread"] }
+
+# The Cloudflare Worker.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `Service::call`, which hands a request of the Worker to the axum router.
+tower-service = "0.3.3"
+# workers-rs v0.9.0, the version of krixis-worker. Without the `http` feature, which is not additive: it changes the
+# return type of `Fetcher::fetch_request` in krixis-sandbox-client when `make wasm-check` builds both. `src/worker.rs`
+# converts the requests and the answers itself.
+worker = { version = "0.9.0" }
+
+[dev-dependencies]
+# `ServiceExt::oneshot`: the tests send one request to the router, without a socket. The version of the lock file.
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+
+[lints]
+workspace = true

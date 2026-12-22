@@ -1,0 +1,61 @@
+{#-
+SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+SPDX-License-Identifier: Apache-2.0
+
+The shell of every page: <head>, the header with the mark and the navigation, and the footer.
+
+The Content-Security-Policy of src/security.rs allows no script and no inline style: no <script>, no <style> and no
+style attribute here or in a page, only the classes of static/style.css. No canonical URL and no og:url: the site has
+no public hostname yet.
+-#}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{{ title }}</title>
+<meta name="description" content="{{ description }}">
+<meta name="color-scheme" content="light dark">
+<meta property="og:title" content="{{ title }}">
+<meta property="og:description" content="{{ description }}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Krixis">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="preload" href="/fonts/archivo-2.001-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/">
+      {#- The gate of assets/logo/mark.svg, drawn with classes so that it takes the colors of the theme. -#}
+      <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><circle class="mark-lamp" cx="50" cy="11" r="7"></circle><path class="mark-gate" d="M15 22H85V34H15ZM20 34H33V84H20ZM67 34H80V84H67Z"></path><path class="mark-belt" d="M6 84H94V92H6Z"></path></svg>
+      <span>Krixis</span>
+    </a>
+    <nav aria-label="Main">
+      <ul>
+        <li><a href="/#run">How a run works</a></li>
+        <li><a href="/#principles">Principles</a></li>
+        <li><a href="/#architecture">Architecture</a></li>
+        <li><a href="/#status">Roadmap</a></li>
+        <li><a href="https://github.com/mechanema/krixis">GitHub</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+<main id="main">
+{% block content %}{% endblock %}
+</main>
+<footer class="site">
+  <div class="wrap">
+    <p>Krixis is a <a href="https://github.com/mechanema">Mechanema</a> project, under the Apache-2.0 license.</p>
+    <ul>
+      <li><a href="https://github.com/mechanema/krixis/blob/main/docs/specification.md">Specification</a></li>
+      <li><a href="https://github.com/mechanema/krixis/blob/main/docs/roadmap.md">Roadmap</a></li>
+      <li><a href="https://github.com/mechanema/krixis">GitHub</a></li>
+    </ul>
+  </div>
+</footer>
+</body>
+</html>

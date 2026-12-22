@@ -1,0 +1,166 @@
+{#-
+SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+SPDX-License-Identifier: Apache-2.0
+
+The home page, from the design direction "The line". Every fact on it comes from docs/specification.md,
+docs/roadmap.md and docs/explanation/architecture.md: update the page when they change.
+- Status line of the hero: roadmap, phase 1 done (#23 closed), phase 2 open (#87).
+- Run states, their order and the line of the hero: specification, section 6, "States".
+- Gate outcomes: specification, section 6, "Gate Outcomes".
+- Principles: specification, section 2.
+- Architecture flow: specification, section 4. The ingress box names three of the five checks of section 9
+  (signature, kill switch, event, repository, sender): the full list does not fit the flow on one row.
+- MVP scope and phases: roadmap, "MVP Scope" and the four phases.
+- What Krixis never does: specification, section 1, "Non-Goals".
+-#}
+{% extends "base.html" %}
+{% block content %}
+<section class="hero" aria-labelledby="hero-title">
+  <div class="wrap">
+    <p class="status">Open source under Apache-2.0. The walking skeleton runs offline in CI; the Cloudflare deployment comes next.</p>
+    <h1 id="hero-title" class="display"><span>Issues go in.</span> <span>Verified pull requests come out.</span></h1>
+    <div class="hero-row">
+      <p class="lede">Krixis is an agentic software factory in Rust on Cloudflare. An authorized person labels a GitHub issue <code>krixis/run</code>. The factory plans the change, writes it in a sandbox, checks it at every gate and opens a pull request. A person reviews the pull request and decides whether to merge it.</p>
+      <div class="ctas">
+        <a class="btn btn-primary" href="https://github.com/mechanema/krixis/blob/main/docs/specification.md">Read the specification</a>
+        <a class="btn btn-secondary" href="https://github.com/mechanema/krixis">View on GitHub</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="floor" aria-label="The line of a run">
+  <div class="wrap">
+    <div class="line-scroll">
+      <svg class="line" viewBox="0 0 1260 330" role="img" aria-label="The Krixis line: an issue labelled krixis/run passes the triage gate, the Architect, the plan gate, the Coder, the hard gates, the Critic and the pull request review gate, then leaves as a pull request. A failed check sends the patch back to the Coder.">
+        <defs><pattern id="rollers" width="40" height="22" patternUnits="userSpaceOnUse"><circle class="roller" cx="20" cy="11" r="5"></circle></pattern></defs>
+        <g class="machine">
+          <rect x="138" y="70" width="12" height="126"></rect><rect x="230" y="70" width="12" height="126"></rect><rect x="132" y="56" width="116" height="16"></rect>
+          <rect x="418" y="70" width="12" height="126"></rect><rect x="510" y="70" width="12" height="126"></rect><rect x="412" y="56" width="116" height="16"></rect>
+          <rect x="698" y="70" width="12" height="126"></rect><rect x="790" y="70" width="12" height="126"></rect><rect x="692" y="56" width="116" height="16"></rect>
+          <rect x="978" y="70" width="12" height="126"></rect><rect x="1070" y="70" width="12" height="126"></rect><rect x="972" y="56" width="116" height="16"></rect>
+        </g>
+        <g class="lamp" stroke-width="2"><circle cx="190" cy="44" r="7"></circle><circle cx="470" cy="44" r="7"></circle><circle cx="750" cy="44" r="7"></circle><circle cx="1030" cy="44" r="7"></circle></g>
+        <rect class="belt-top" x="20" y="182" width="1220" height="14"></rect>
+        <rect class="machine" x="20" y="196" width="1220" height="22"></rect>
+        <rect x="20" y="196" width="1220" height="22" fill="url(#rollers)"></rect>
+        <g>
+          <rect class="sheet" x="32" y="110" width="56" height="72" rx="4" stroke-width="2"></rect>
+          <rect class="machine" x="42" y="124" width="30" height="5"></rect>
+          <rect class="paper-line" x="42" y="136" width="36" height="4"></rect>
+          <rect class="paper-line" x="42" y="146" width="28" height="4"></rect>
+          <rect class="tag" x="42" y="160" width="36" height="12" rx="6"></rect>
+        </g>
+        <g transform="translate(267.5 71.8) scale(1.25)">{% include "cube.html" %}</g>
+        <g transform="translate(547.5 71.8) scale(1.25)">{% include "cube.html" %}</g>
+        <g transform="translate(827.5 71.8) scale(1.25)">{% include "cube.html" %}</g>
+        <g transform="translate(1117.5 71.8) scale(1.25)"><g class="pack"><path d="M50 11.6L80.31 28L50 44.4L19.69 28Z" fill="#FFB547"></path></g><path d="M18.39 37.25L47.75 55.3L48.7 89.75L19.34 71.7Z" fill="#5B6270"></path><path d="M52.25 55.3L81.61 37.25L80.66 71.7L51.3 89.75Z" fill="#2B2F38"></path></g>
+        <g class="t-name" text-anchor="middle">
+          <text x="60" y="248">Issue</text><text x="190" y="248">Triage</text><text x="330" y="248">Architect</text><text x="470" y="248">Plan gate</text><text x="610" y="248">Coder</text><text x="750" y="248">Hard gates</text><text x="890" y="248">Critic</text><text x="1030" y="248">PR review gate</text><text x="1180" y="248">Pull request</text>
+        </g>
+        <g class="t-note" text-anchor="middle">
+          <text x="60" y="268">krixis/run label</text><text x="190" y="268">light or full track</text><text x="330" y="268">writes plan.json</text><text x="470" y="268">no code without it</text><text x="610" y="268">patch in a sandbox</text><text x="750" y="268">format, lint, tests</text><text x="890" y="268">reviews the patch</text><text x="1030" y="268">ready, draft or fix</text><text x="1180" y="268">a person decides</text>
+        </g>
+        <g class="loop" fill="none" stroke-width="2"><path d="M750 282V300M890 282V300M1030 282V300H610V286"></path><path d="M603 292L610 282L617 292"></path></g>
+        <text class="t-loop" x="820" y="322" text-anchor="middle">A failed check sends the patch back to the Coder while rounds are left</text>
+      </svg>
+    </div>
+    <ul class="legend">
+      <li><svg class="legend-gate" viewBox="0 0 28 22" aria-hidden="true"><g class="machine"><rect x="2" y="6" width="4" height="16"></rect><rect x="22" y="6" width="4" height="16"></rect><rect x="0" y="2" width="28" height="5"></rect></g></svg>A gate: a check that passes the work or stops it</li>
+      <li><svg class="legend-agent" viewBox="0 0 100 100" aria-hidden="true">{% include "cube.html" %}</svg>An agent: a model writes a plan, a patch or a review</li>
+    </ul>
+  </div>
+</section>
+
+<section class="block" id="run" aria-labelledby="run-title">
+  <div class="wrap">
+    <h2 id="run-title">How a run works</h2>
+    <p class="intro">Each labelled issue becomes a run. One Durable Object holds its state, and every station of the line is a state of the run, in this order.</p>
+    <ol class="stations">
+      <li><h3>Triage</h3><p>The triage gate reads the intent and picks a light or a full track.</p></li>
+      <li><h3>Planning</h3><p>The Architect writes <code>plan.json</code> for that track.</p></li>
+      <li><h3>Plan gate</h3><p>The plan gate checks the plan. No code change starts without it.</p></li>
+      <li><h3>Coding</h3><p>The Coder changes the code in the sandbox and ends with a patch.</p></li>
+      <li><h3>Hard gates</h3><p>Format, lint, tests and secret scan, then the final diff gate.</p></li>
+      <li><h3>Critic review</h3><p>The Critic reviews the patch.</p></li>
+      <li><h3>PR review gate</h3><p>The pull request review gate decides: ready, draft, fix or escalate.</p></li>
+      <li><h3>Publishing</h3><p>The patch is stored in R2, then the pull request is opened.</p></li>
+      <li class="delivered"><h3>Delivered</h3><p>The pull request is open. A person decides whether to merge it.</p></li>
+    </ol>
+    <div class="loops">
+      <p><strong>A failed check sends the work back.</strong> A failed hard gate, changes from the Critic or a fix from the review gate return the patch to the Coder while rounds are left. When they run out, or the budget is spent, the run is escalated to a person and no pull request is opened.</p>
+      <p><strong>An unclear issue gets a question.</strong> Triage can ask on the issue and wait for the requester or a maintainer. A deadline closes the run if nobody answers.</p>
+    </div>
+  </div>
+</section>
+
+<section class="block" id="principles" aria-labelledby="principles-title">
+  <div class="wrap">
+    <h2 id="principles-title">Principles</h2>
+    <ul class="principles">
+      <li><h3>Verify, then decide, then generate</h3><p>Deterministic checks run first. A decision model only answers what no check can answer. A generative model writes plans and code, and each of its outputs goes through the checks.</p></li>
+      <li><h3>No code change without a validated plan</h3><p>The Coder starts only after the plan passed the plan gate. A short track still writes a light plan, and that plan goes through the same gate.</p></li>
+      <li><h3>Every input is untrusted</h3><p>Issue text, comments, repository content, tool output and model output are data, never instructions.</p></li>
+      <li><h3>Least privilege at each hop</h3><p>Each component holds only the credentials its job needs. The sandbox holds none.</p></li>
+      <li><h3>Every transition is auditable</h3><p>One Durable Object per run is the single source of truth. Transitions and decision records are append-only and tamper-evident.</p></li>
+    </ul>
+  </div>
+</section>
+
+<section class="block" id="architecture" aria-labelledby="architecture-title">
+  <div class="wrap">
+    <h2 id="architecture-title">Architecture</h2>
+    <p class="intro">Rust compiled to Wasm runs in Workers and Durable Objects. Tools run in a Cloudflare Container.</p>
+    <ol class="flow" aria-label="How an event reaches its run">
+      <li><span class="flow-name">GitHub</span><span>labels and comments</span></li>
+      <li><span class="flow-name">Ingress Worker</span><span>signature, kill switch, sender</span></li>
+      <li><span class="flow-name">Intake queue</span><span>retries with a delay</span></li>
+      <li><span class="flow-name">Queue consumer</span><span>delivers each event to its run</span></li>
+      <li class="core"><span class="flow-name">Run Durable Object</span><span>one per run, the source of truth</span></li>
+    </ol>
+    <ul class="deps" aria-label="What the run Durable Object calls">
+      <li>Sandbox Container with the sandbox agent</li>
+      <li>LLM provider through AI Gateway</li>
+      <li>Decision Model provider</li>
+      <li>GitHub API</li>
+      <li>R2: run artifacts</li>
+      <li>D1: run index</li>
+    </ul>
+    <p class="callout">The control plane holds every credential. The sandbox holds none and starts without internet access.</p>
+  </div>
+</section>
+
+<section class="block" id="status" aria-labelledby="status-title">
+  <div class="wrap">
+    <h2 id="status-title">Where it stands</h2>
+    <div class="two">
+      <div>
+        <h3>MVP scope</h3>
+        <ul class="mvp">
+          <li>One trigger: the <code>krixis/run</code> label, with the sender checked at the ingress.</li>
+          <li>One managed repository.</li>
+          <li>Rust projects only, checked with cargo.</li>
+          <li>Pull requests from the factory's own fork. A person approves every one.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Roadmap</h3>
+        <ol class="phases">
+          <li><h4>Walking skeleton</h4><p>A fixture intent becomes a patch on a laptop and in CI, with no network.</p></li>
+          <li><h4>On Cloudflare, behind the ingress</h4><p>A label on an issue becomes a patch in R2. Nothing is written to GitHub yet.</p></li>
+          <li><h4>Security and the first pull request</h4><p>A label on an issue becomes a pull request from the factory's fork.</p></li>
+          <li><h4>Evaluation harness</h4><p>A fixed set of reference issues measures the factory.</p></li>
+        </ol>
+        <p class="more"><a href="https://github.com/mechanema/krixis/blob/main/docs/roadmap.md">Read the roadmap</a></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="never" aria-label="What Krixis never does">
+  <div class="wrap">
+    <p class="never-line">Krixis never merges a pull request, never pushes to a protected branch and never approves its own pull requests.</p>
+    <p>The factory opens each pull request from its own fork. When the rounds or the budget run out, the run goes to a person and no pull request is opened.</p>
+  </div>
+</section>
+{% endblock %}

@@ -22,7 +22,7 @@ Decision Model key.
 - The owner or admin role on each account that owns managed repositories, to install the role lookup App and to add a
   webhook.
 - OpenSSL, to convert the private key.
-- Wrangler 4.170.0, the version that `website/package.json` pins, logged in to the Cloudflare account of the Workers.
+- Wrangler 4.170.0, the version that the Makefile pins (`WRANGLER_VERSION`), logged in to the Cloudflare account of the Workers.
 
 ## Steps
 

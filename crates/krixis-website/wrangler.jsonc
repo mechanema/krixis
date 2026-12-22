@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: Copyright (C) Nicolas Lamirault <nicolas.lamirault@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+//
+// The Worker of the website: the axum router of src/lib.rs, compiled to WebAssembly. Run `make website-dev`, or
+// `npx wrangler@4.170.0 dev` in this directory. Checked against the configuration schema of wrangler 4.170.0, the
+// version that the Makefile pins (WRANGLER_VERSION), on 2026-12-22.
+{
+  "name": "krixis-website",
+  // worker-build writes the JavaScript shim and the Wasm module to ./build.
+  "main": "build/index.js",
+  // The latest date that the workerd runtime of the pinned wrangler supports (1.20261129.1), as krixis-worker.
+  "compatibility_date": "2026-11-29",
+  "build": {
+    "command": "cargo install --quiet --locked worker-build@0.9.0 && worker-build --release"
+  },
+  // Not public yet: no workers.dev URL and no preview URLs, both set explicitly. No routes and no custom domain either.
+  // Set them when the website gets a hostname.
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    // Traces stay off, set explicitly: a later compatibility date may turn them on with `enabled`.
+    "traces": {
+      "enabled": false
+    }
+  }
+  // No binding: the site reads no storage, holds no secret and calls no other service.
+}

@@ -9,7 +9,11 @@ DIR = $(shell pwd)
 
 # The crates that docs/specification.md, section 4 "Workspace", targets at Wasm, alone or with native.
 WASM_TARGET = wasm32-unknown-unknown
-WASM_CRATES = krixis-core krixis-policy krixis-decider krixis-agent krixis-orchestrator krixis-sandbox-client krixis-ingress krixis-worker
+WASM_CRATES = krixis-core krixis-policy krixis-decider krixis-agent krixis-orchestrator krixis-sandbox-client krixis-ingress krixis-worker krixis-website
+
+# The one version of wrangler that the repository uses: the how-to guides run `npx wrangler@4.170.0`, and the
+# wrangler.jsonc files are checked against its configuration schema. Change them together.
+WRANGLER_VERSION = 4.170.0
 
 # Colors for terminal output
 NO_COLOR=\033[0m
@@ -106,6 +110,18 @@ fmt: ## Format the code
 run: ## Run the krixis binary (pass arguments with ARGS="...")
 	@echo -e "$(INFO)$(INFO_COLOR)[Run] Processing $(NO_COLOR)"
 	@cargo run --package krixis -- $(ARGS)
+
+##@ Website
+
+.PHONY: website-run
+website-run: ## Serve the website with the local server on http://127.0.0.1:4321
+	@echo -e "$(INFO)$(INFO_COLOR)[Website] Serving on http://127.0.0.1:4321 $(NO_COLOR)"
+	@cargo run --package krixis-website
+
+.PHONY: website-dev
+website-dev: ## Build the website Worker and serve it with wrangler dev on http://localhost:8787 (needs Node.js)
+	@echo -e "$(INFO)$(INFO_COLOR)[Website] Serving the Worker with wrangler $(WRANGLER_VERSION) $(NO_COLOR)"
+	@cd crates/krixis-website && npx --yes wrangler@$(WRANGLER_VERSION) dev
 
 ##@ Quality
 

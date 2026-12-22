@@ -24,7 +24,7 @@ R2, in the state `Delivered`. It still reads GitHub: the tarball of the target c
 
 - A Cloudflare account on the Workers Paid plan, $5 a month. Containers are not available on the Free plan
   ([Containers: pricing], checked on 2026-12-10), and Wrangler says so (step 1).
-- Wrangler 4.170.0, the version that `website/package.json` pins, logged in to that account: every command below runs
+- Wrangler 4.170.0, the version that the Makefile pins (`WRANGLER_VERSION`), logged in to that account: every command below runs
   it with `npx wrangler@4.170.0`.
 - A running Docker-compatible engine: `wrangler deploy` builds the image of the sandbox for `linux/amd64` and pushes it
   to the registry of the account. On an arm64 host the build runs under emulation, about 5 minutes with no cache

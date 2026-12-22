@@ -24,7 +24,7 @@ this guide and fail when a value differs from the code.
 
 ## Prerequisites
 
-- Wrangler 4.170.0, the version that `website/package.json` pins, logged in to the Cloudflare account of the bucket,
+- Wrangler 4.170.0, the version that the Makefile pins (`WRANGLER_VERSION`), logged in to the Cloudflare account of the bucket,
   with the permission to edit the configuration of an R2 bucket ([R2 bucket locks]).
 - The bucket `krixis-artifacts`, which `crates/krixis-worker/wrangler.jsonc` binds as `ARTIFACTS`.
 
