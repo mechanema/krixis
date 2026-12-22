@@ -29,6 +29,8 @@ build/
 # wrangler: `npx wrangler dev` writes its local state in the directory of each wrangler.jsonc
 node_modules/
 .wrangler/
+# The cache of the Cloudflare tooling: the account it last used.
+.cloudflare/
 
 # The deployment copies of the wrangler.jsonc files: the ids and variables of one Cloudflare
 # account (docs/how-to/deploy-the-factory.md).

@@ -5,13 +5,17 @@
 // `npx wrangler@4.170.0 dev` in this directory. Checked against the configuration schema of wrangler 4.170.0, the
 // version that the Makefile pins (WRANGLER_VERSION), on 2026-12-22.
 {
+  // The name of the Worker on the Cloudflare account: Workers Builds fails when the two differ.
   "name": "krixis-website",
   // worker-build writes the JavaScript shim and the Wasm module to ./build.
   "main": "build/index.js",
   // The latest date that the workerd runtime of the pinned wrangler supports (1.20261129.1), as krixis-worker.
   "compatibility_date": "2026-11-29",
+  // The image of Workers Builds has no Rust toolchain: the script installs one when `cargo` is missing, then runs
+  // worker-build in this crate. Its trigger needs this directory, crates/krixis-website, as its root directory,
+  // `../../hack/worker-build.sh` as its build command and `npx wrangler@4.170.0 deploy` as its deploy command.
   "build": {
-    "command": "cargo install --quiet --locked worker-build@0.9.0 && worker-build --release"
+    "command": "../../hack/worker-build.sh"
   },
   // Not public yet: no workers.dev URL and no preview URLs, both set explicitly. No routes and no custom domain either.
   // Set them when the website gets a hostname.
