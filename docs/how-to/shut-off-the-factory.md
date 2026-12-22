@@ -19,7 +19,7 @@ The design is in the specification, sections [Kill Switch](../specification.md#k
 
 ## Prerequisites
 
-- Wrangler 4.170.0, the version that `website/package.json` pins, logged in to the Cloudflare account of the Workers,
+- Wrangler 4.170.0, the version that the Makefile pins (`WRANGLER_VERSION`), logged in to the Cloudflare account of the Workers,
   and a deployment whose `wrangler.jsonc` files set the `id` of the kill switch namespace
   ([Set up the ingress and the intake queue][how-to: ingress], step 8).
 - The owner of the factory's GitHub App, to suspend its installations and replace its private key.

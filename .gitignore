@@ -26,9 +26,8 @@ build/
 **/*.rs.bk
 *.pdb
 
-# Website (Astro, bun, wrangler)
+# wrangler: `npx wrangler dev` writes its local state in the directory of each wrangler.jsonc
 node_modules/
-.astro/
 .wrangler/
 
 # The deployment copies of the wrangler.jsonc files: the ids and variables of one Cloudflare

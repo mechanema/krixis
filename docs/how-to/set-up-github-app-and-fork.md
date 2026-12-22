@@ -24,7 +24,7 @@ cap.
   repository: Krixis refuses a fork owner that owns the managed repository.
 - The owner or admin role on each managed repository, to install the App and create a ruleset.
 - OpenSSL, to convert the private key.
-- Wrangler 4.170.0, the version that `website/package.json` pins, logged in to the Cloudflare account of the
+- Wrangler 4.170.0, the version that the Makefile pins (`WRANGLER_VERSION`), logged in to the Cloudflare account of the
   `krixis-worker` Worker.
 
 ## Steps

@@ -14,6 +14,8 @@ repos:
   - id: trailing-whitespace
     name: "📁 filesystem /📝 files - check whitespace"
     priority: 0
+    # The license of the Archivo font, kept as upstream wrote it, trailing space included.
+    exclude: ^crates/krixis-website/fonts/OFL-Archivo\.txt$
   - id: end-of-file-fixer
     name: "📁 filesystem /📝 files - check end of file"
     priority: 1

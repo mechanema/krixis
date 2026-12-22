@@ -227,7 +227,7 @@ mod tests {
     /// The how-to that applies the rules of the bucket.
     const HOW_TO: &str = include_str!("../../../docs/how-to/lock-the-audit-trail.md");
 
-    /// The pinned Wrangler of the how-to, as `website/package.json` pins it.
+    /// The pinned Wrangler of the how-to, as the Makefile pins it (`WRANGLER_VERSION`).
     const WRANGLER: &str = "npx wrangler@4.170.0";
 
     /// The arguments of each command of the how-to that starts with `command`.
