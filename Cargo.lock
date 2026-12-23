@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "krixis"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "clap",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-agent"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "krixis-core",
  "serde",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "proptest",
  "serde",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-decider"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "krixis-core",
  "pollster",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-ingress"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
  "hmac",
@@ -1013,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-orchestrator"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
  "krixis-agent",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-policy"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "krixis-core",
  "krixis-decider",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-rubrics"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "krixis-core",
  "krixis-decider",
@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-runs"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "krixis-agent",
@@ -1085,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-sandbox-agent"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "base64",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-sandbox-client"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "flate2",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "krixis-website"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "askama",
  "axum",
