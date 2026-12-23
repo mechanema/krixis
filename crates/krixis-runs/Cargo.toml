@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [package]
-name = "krixis-worker"
+name = "krixis-runs"
 description = "Queue consumer and run Durable Object of Krixis."
 version.workspace = true
 edition.workspace = true

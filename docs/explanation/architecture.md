@@ -63,7 +63,7 @@ A run goes through them in this order:
 1. GitHub sends a webhook to `krixis-ingress`, a Worker of its own. The ingress checks the signature, the kill
    switch, the event, the repository and the sender. Then it puts the intent on a queue and answers GitHub at once
    ([ADR-0003]).
-2. A queue consumer in `krixis-worker` delivers the intent to the run's Durable Object. The `run_id` names that
+2. A queue consumer in `krixis-runs` delivers the intent to the run's Durable Object. The `run_id` names that
    object, so a webhook delivered twice reaches the same run ([ADR-0001], proposed in [#20]).
 3. The Durable Object runs the state machine. The state machine is a pure function in `krixis-core`: it takes the
    state and an event, and returns the new state and a list of commands. The Durable Object stores the result, then
@@ -114,7 +114,7 @@ webhook secret and the allow-lists. As a Worker of its own, only the ingress bin
 that has none of these bindings, so they can neither read nor change who is allowed. The deployment shows which Worker
 binds what:
 
-![Krixis on Cloudflare: the krixis-ingress Worker with its own D1 and secrets, the intake queue, the krixis-worker Worker with the run Durable Object, the sandbox Container with no internet, R2, D1 and AI Gateway](../images/cloudflare-deployment.svg)
+![Krixis on Cloudflare: the krixis-ingress Worker with its own D1 and secrets, the intake queue, the krixis-runs Worker with the run Durable Object, the sandbox Container with no internet, R2, D1 and AI Gateway](../images/cloudflare-deployment.svg)
 
 ### Alternatives Considered
 

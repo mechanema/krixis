@@ -3,7 +3,7 @@
 
 //! The settings of the ingress: its own copy of `managed_repositories`, the static allow-list, the
 //! static maintainer list and the logins of the factory, read from the `KRIXIS_INGRESS_SETTINGS`
-//! variable as JSON text, as `krixis-worker` reads `KRIXIS_RUN_SETTINGS`.
+//! variable as JSON text, as `krixis-runs` reads `KRIXIS_RUN_SETTINGS`.
 //!
 //! Every list fails closed: an empty `managed_repositories` drops every trigger, an empty
 //! allow-list grants nothing, and an empty maintainer list makes no maintainer. The logins of the
@@ -23,7 +23,7 @@ pub const SETTINGS_VAR: &str = "KRIXIS_INGRESS_SETTINGS";
 #[serde(deny_unknown_fields)]
 pub struct IngressSettings {
     /// The repositories whose triggers the ingress keeps, as `owner/name`, compared without case.
-    /// It must equal `managed_repositories` of `krixis-worker`.
+    /// It must equal `managed_repositories` of `krixis-runs`.
     #[serde(default)]
     pub managed_repositories: Vec<Repository>,
     /// The logins that may start a run whatever their role: rule 1 of "Who may start a run".

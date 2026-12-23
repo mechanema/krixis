@@ -34,7 +34,7 @@ pub struct Input {
 /// The global kill switch (section 10).
 ///
 /// One Workers KV namespace holds it, bound as [`KillSwitch::BINDING`] by `krixis-ingress` and by
-/// `krixis-worker`, under the key [`KillSwitch::KEY`]. Both read it with
+/// `krixis-runs`, under the key [`KillSwitch::KEY`]. Both read it with
 /// [`KillSwitch::from_stored`], so one rule decides for the ingress and for every run (issue #16).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

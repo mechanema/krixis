@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The message of the intake queue: what `krixis-ingress` enqueues and the queue consumer of
-//! `krixis-worker` reads (issue #20).
+//! `krixis-runs` reads (issue #20).
 //!
 //! It holds the fields of `intent.json` that the ingress knows when it accepts a trigger (section 8
 //! of the specification, "`intent.json`"): the run id, the source, the delivery id, the repository,

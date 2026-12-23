@@ -67,7 +67,7 @@ pub trait IntakeQueue {
 }
 
 /// The global kill switch (issue #16): the key `state` of the Workers KV namespace that
-/// `krixis-worker` binds too, one source of truth for the ingress and every run.
+/// `krixis-runs` binds too, one source of truth for the ingress and every run.
 #[expect(
     async_fn_in_trait,
     reason = "no Send bound on purpose: the futures of the KV binding are not Send"

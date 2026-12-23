@@ -32,7 +32,7 @@ fails its calls and escalates; a suspended run waits, and resumes where it stopp
 
 ### 1. Turn the Kill Switch On
 
-From `crates/krixis-worker`, write any value but `off` to the key:
+From `crates/krixis-runs`, write any value but `off` to the key:
 
 ```shell
 npx wrangler@4.170.0 kv key put state on --binding KILL_SWITCH --remote
@@ -47,7 +47,7 @@ A change of a KV key takes 60 seconds or more to reach every location ([Workers 
 caches a read for 60 seconds. Wait two minutes, then check Workers Logs ([Workers Logs]):
 
 - each delivery of `krixis-ingress` logs `"outcome": "dropped"` with the reason `the kill switch is on`;
-- each run that was active logs `the run is now Suspended` from `krixis-worker`.
+- each run that was active logs `the run is now Suspended` from `krixis-runs`.
 
 A run that waits for a human stays in `AwaitingHuman`: it sends nothing. If its deadline passes while the switch is on,
 it moves to `Suspended` instead of closing.
@@ -73,7 +73,7 @@ new key before it deletes the last one, and a key never expires on its own.
 
 ### 4. Cut the Model Credentials
 
-- **The AI Gateway token**, the `AI_GATEWAY_TOKEN` secret of `krixis-worker`: a Cloudflare API token with the AI
+- **The AI Gateway token**, the `AI_GATEWAY_TOKEN` secret of `krixis-runs`: a Cloudflare API token with the AI
   Gateway `Run` permission ([AI Gateway: authentication]). Delete it where the API tokens of the account are managed.
   The AI Gateway documentation says nothing on revoking it, so check that a request with it now fails.
 - **The LLM provider keys** that AI Gateway stores (BYOK): revoke each one at its provider.
@@ -84,12 +84,12 @@ new key before it deletes the last one, and a key never expires on its own.
 Treat every secret as leaked. Generate new values, and store each one with `wrangler secret put`, from the directory of
 its Worker. These are the entries of `secrets.required` in the two `wrangler.jsonc` files:
 
-| Worker           | Secret                        | New value                                                                     |
-| ---------------- | ----------------------------- | ----------------------------------------------------------------------------- |
-| `krixis-worker`  | `AI_GATEWAY_TOKEN`            | A new token of the AI Gateway (step 4).                                       |
-| `krixis-worker`  | `GITHUB_APP_PRIVATE_KEY`      | The new key of the factory's App (step 3), converted to PKCS#8.               |
-| `krixis-ingress` | `GITHUB_WEBHOOK_SECRET`       | A new random secret, set on the webhook of each managed repository too.       |
-| `krixis-ingress` | `ROLE_LOOKUP_APP_PRIVATE_KEY` | A new key of the role lookup App, converted to PKCS#8, the old key deleted.   |
+| Worker           | Secret                        | New value                                                                   |
+| ---------------- | ----------------------------- | --------------------------------------------------------------------------- |
+| `krixis-runs`    | `AI_GATEWAY_TOKEN`            | A new token of the AI Gateway (step 4).                                     |
+| `krixis-runs`    | `GITHUB_APP_PRIVATE_KEY`      | The new key of the factory's App (step 3), converted to PKCS#8.             |
+| `krixis-ingress` | `GITHUB_WEBHOOK_SECRET`       | A new random secret, set on the webhook of each managed repository too.     |
+| `krixis-ingress` | `ROLE_LOOKUP_APP_PRIVATE_KEY` | A new key of the role lookup App, converted to PKCS#8, the old key deleted. |
 
 The conversions are in [Set up the GitHub App and the fork][how-to: GitHub App] and
 [Set up the ingress and the intake queue][how-to: ingress].
@@ -105,7 +105,7 @@ The conversions are in [Set up the GitHub App and the fork][how-to: GitHub App] 
       https://api.github.com/app/installations/<installation_id>/suspended
     ```
 
-3. From `crates/krixis-worker`, turn the switch off:
+3. From `crates/krixis-runs`, turn the switch off:
 
     ```shell
     npx wrangler@4.170.0 kv key put state off --binding KILL_SWITCH --remote

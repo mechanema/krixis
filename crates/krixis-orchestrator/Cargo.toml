@@ -16,7 +16,7 @@ publish.workspace = true
 workspace = true
 
 # Every dependency builds for wasm32-unknown-unknown and native, and none is the `worker` crate: the run's Durable
-# Object (krixis-worker) and the local runner (#23) share the loop, and each brings its storage, sandbox, artifact
+# Object (krixis-runs) and the local runner (#23) share the loop, and each brings its storage, sandbox, artifact
 # store, clock and HTTP transport.
 [dependencies]
 # The base64url of the GitHub App JWT, and the body of the PEM block of its private key. The version that

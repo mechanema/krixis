@@ -116,7 +116,7 @@ impl DataKind {
 }
 
 /// The R2 bucket of the run artifacts and the audit trail, the `ARTIFACTS` binding of
-/// `krixis-worker`.
+/// `krixis-runs`.
 pub const ARTIFACTS_BUCKET: &str = "krixis-artifacts";
 
 /// The prefix of the run artifacts in [`ARTIFACTS_BUCKET`].

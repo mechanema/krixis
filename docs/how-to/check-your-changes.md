@@ -85,7 +85,7 @@ If you changed a dependency or the code of a Worker, measure the size of the Wor
 make wasm-size
 ```
 
-It builds `krixis-worker` and `krixis-ingress` with the build command of their `wrangler.jsonc` (`worker-build` 0.9.0,
+It builds `krixis-runs` and `krixis-ingress` with the build command of their `wrangler.jsonc` (`worker-build` 0.9.0,
 `--release`), prints the size of each Wasm module and JavaScript shim, raw and gzip, and fails when a Wasm module is
 above its budget. The specification sets the budgets ("Bundle size"). The first run installs `worker-build` 0.9.0 with
 `cargo install`, and `worker-build` downloads wasm-bindgen, wasm-opt and esbuild into its cache. It runs no wrangler

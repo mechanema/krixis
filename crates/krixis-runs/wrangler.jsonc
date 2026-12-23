@@ -7,7 +7,7 @@
 // it to wrangler.deploy.jsonc, in this directory, which Git and the image build ignore, and sets
 // its own ids and variables there (docs/how-to/deploy-the-factory.md).
 {
-  "name": "krixis-worker",
+  "name": "krixis-runs",
   // worker-build writes the JavaScript shim and the Wasm module to ./build.
   "main": "build/index.js",
   // The latest date that the workerd runtime of the pinned wrangler supports (1.20261129.1).

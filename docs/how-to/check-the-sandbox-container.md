@@ -20,7 +20,7 @@ the connection. The specification records what the check found, in [Containers](
 ## Prerequisites
 
 - A clone of Krixis that builds, with the `wasm32-unknown-unknown` target. See the
-  [tutorial](../tutorials/getting-started.md). The build command of `crates/krixis-worker/wrangler.jsonc` installs
+  [tutorial](../tutorials/getting-started.md). The build command of `crates/krixis-runs/wrangler.jsonc` installs
   `worker-build` 0.9.0 with `cargo install` the first time.
 - Node.js and npm, for `npx wrangler@4.170.0`, the version that the Makefile pins (`WRANGLER_VERSION`).
 - A running Docker-compatible engine with BuildKit, that runs `linux/amd64` images. On an arm64 host, the engine needs
@@ -60,11 +60,11 @@ context, then `/var/run/docker.sock`. With colima, its `colima` context is enoug
 
 ### 2. Prepare the Local State
 
-From `crates/krixis-worker`, put the kill switch key and create the table of the run index, both in the local
+From `crates/krixis-runs`, put the kill switch key and create the table of the run index, both in the local
 simulation, as the comments of `wrangler.jsonc` say:
 
 ```shell
-cd crates/krixis-worker
+cd crates/krixis-runs
 npx wrangler@4.170.0 kv key put state off --binding KILL_SWITCH --local
 npx wrangler@4.170.0 d1 migrations apply krixis-run-index --local
 ```
@@ -279,12 +279,12 @@ and inspect them in the same command line:
 
 ```shell
 curl -sS -o /dev/null -X POST http://127.0.0.1:8787/dev/runs/krixis-52-check/sandbox/smoke &&
-  docker ps --format '{{.Image}}  {{.Names}}' --filter name=krixis-worker-RunObject &&
-  docker ps --format '{{.Names}}' --filter name=krixis-worker-RunObject | grep -v -- '-proxy$' |
+  docker ps --format '{{.Image}}  {{.Names}}' --filter name=krixis-runs-RunObject &&
+  docker ps --format '{{.Names}}' --filter name=krixis-runs-RunObject | grep -v -- '-proxy$' |
   xargs docker inspect --format '{{.HostConfig.NetworkMode}} {{json .Config.Cmd}} {{json .Config.Entrypoint}}'
 ```
 
-Two containers run: the sandbox, `workerd-<session>-krixis-worker-RunObject-<id>`, from `cloudflare-dev/runobject:<tag>`,
+Two containers run: the sandbox, `workerd-<session>-krixis-runs-RunObject-<id>`, from `cloudflare-dev/runobject:<tag>`,
 and its sidecar, the same name with `-proxy`, from `cloudflare/proxy-everything`. The inspect line of the sandbox shows
 `container:<id of the sidecar>`: it has no network of its own. Then the command of the agent behind `/usr/bin/tini`,
 and `null`: the image has no `ENTRYPOINT`.
@@ -299,7 +299,7 @@ an empty workspace.
 Press `Ctrl+C` in the terminal of `wrangler dev`. Then check what is left:
 
 ```shell
-docker ps -a --filter name=krixis-worker-RunObject
+docker ps -a --filter name=krixis-runs-RunObject
 docker image ls cloudflare-dev/runobject
 docker system df
 ```
@@ -308,8 +308,8 @@ No container should be left. The images stay, so that the next start reuses them
 `wrangler dev`, `cloudflare-dev/runobject:<tag>`, and `cloudflare/proxy-everything`. The build cache grows with each
 build: the run of 2026-12-09 added 2.3 GB to it. To remove an image, run `docker image rm cloudflare-dev/runobject:<tag>`.
 
-The local state of `wrangler dev` lives in `crates/krixis-worker/.wrangler/`, and the Worker build in
-`crates/krixis-worker/build/`. Git ignores both.
+The local state of `wrangler dev` lives in `crates/krixis-runs/.wrangler/`, and the Worker build in
+`crates/krixis-runs/build/`. Git ignores both.
 
 ## Verify It Works
 
@@ -322,7 +322,7 @@ The local state of `wrangler dev` lives in `crates/krixis-worker/.wrangler/`, an
   1.100.1, and counts `0` entries of `/usr/local/rust` that are not root's or that others can write; `build`, `test`,
   `fmt` and `clippy` exited with `0`, and the `stderr` of `build` shows `Compiling itoa v1.0.19`.
 - `egress_http_probe` exited with `1`, its output says that the address gave no answer, and `"egress_blocked": true`.
-- After `Ctrl+C`, `docker ps -a --filter name=krixis-worker-RunObject` lists no container.
+- After `Ctrl+C`, `docker ps -a --filter name=krixis-runs-RunObject` lists no container.
 
 ## Troubleshooting
 

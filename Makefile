@@ -9,7 +9,7 @@ DIR = $(shell pwd)
 
 # The crates that docs/specification.md, section 4 "Workspace", targets at Wasm, alone or with native.
 WASM_TARGET = wasm32-unknown-unknown
-WASM_CRATES = krixis-core krixis-policy krixis-decider krixis-agent krixis-orchestrator krixis-sandbox-client krixis-ingress krixis-worker krixis-website
+WASM_CRATES = krixis-core krixis-policy krixis-decider krixis-agent krixis-orchestrator krixis-sandbox-client krixis-ingress krixis-runs krixis-website
 
 # The one version of wrangler that the repository uses: the how-to guides run `npx wrangler@4.170.0`, and the
 # wrangler.jsonc files are checked against its configuration schema. Change them together.

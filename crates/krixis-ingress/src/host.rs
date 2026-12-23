@@ -13,7 +13,7 @@
 //! | `ROLE_LOOKUP_APP_CLIENT_ID`   | Variable | The client ID of the role lookup App: the `iss` of its JWT. |
 //! | `KRIXIS_INGRESS_SETTINGS`     | Variable | The lists, as JSON text ([`crate::settings`]).            |
 //! | `KILL_SWITCH`                 | KV       | The global kill switch, key `state`: only `off` lets      |
-//! |                               |          | triggers in. The namespace that `krixis-worker` binds too. |
+//! |                               |          | triggers in. The namespace that `krixis-runs` binds too.  |
 //! | `INTAKE`                      | Queue    | The producer side of the intake queue.                    |
 //!
 //! The ingress holds nothing else: no LLM key, no Decision Model key, never the key of the
@@ -22,7 +22,7 @@
 //! # Signing
 //!
 //! The key of the role lookup App is imported for each delivery as a non-extractable `CryptoKey`
-//! for `RSASSA-PKCS1-v1_5` with `SHA-256`, usable to sign only, as `krixis-worker` does for the
+//! for `RSASSA-PKCS1-v1_5` with `SHA-256`, usable to sign only, as `krixis-runs` does for the
 //! factory's App (`src/github.rs` there, mirrored here, not shared). The Workers runtime imports a
 //! private key as `pkcs8` or `jwk`, so the operator converts the PKCS#1 file of GitHub once.
 //!
@@ -31,7 +31,7 @@
 //! Each delivery logs one JSON line: the outcome, its status and its reason, at error level for an
 //! error. The headers of a delivery are logged only once its signature holds, cut to 64 bytes. No
 //! line holds the body, a token, the JWT or a secret. A kill switch that cannot be read adds the
-//! field `alert`, set to `krixis.kill_switch.unreadable`, as `krixis-worker` logs its alerts.
+//! field `alert`, set to `krixis.kill_switch.unreadable`, as `krixis-runs` logs its alerts.
 
 use core::fmt;
 
@@ -351,7 +351,7 @@ mod tests {
     use crate::settings::{IngressSettings, SETTINGS_VAR};
 
     const WRANGLER: &str = include_str!("../wrangler.jsonc");
-    const CONSUMER_WRANGLER: &str = include_str!("../../krixis-worker/wrangler.jsonc");
+    const CONSUMER_WRANGLER: &str = include_str!("../../krixis-runs/wrangler.jsonc");
 
     #[test]
     fn the_local_settings_parse_and_manage_no_repository() {
@@ -382,7 +382,7 @@ mod tests {
         assert!(
             WRANGLER.contains("\"queue\": \"krixis-intake\"")
                 && CONSUMER_WRANGLER.contains("\"queue\": \"krixis-intake\""),
-            "the ingress should produce to the queue that krixis-worker consumes"
+            "the ingress should produce to the queue that krixis-runs consumes"
         );
     }
 }
